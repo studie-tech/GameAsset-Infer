@@ -38,7 +38,7 @@ __device__ __forceinline__ float rmsnorm_pack_tail_inverse(float local_sum, floa
 template <int Rows, int kBlock>
 __global__ __launch_bounds__(kBlock) void rmsnorm_pack_tail_kernel(
     const __nv_bfloat162* __restrict__ input, const __nv_bfloat162* __restrict__ weight,
-    __nv_bfloat162* __restrict__ output, int width) {
+    __nv_bfloat162* __restrict__ output, int width, int out_k) {
     pdl::enter();
     constexpr int kPairsPerRow    = Rows / 2;
     constexpr int kPairsPerThread = kPairsPerRow / kBlock;
@@ -49,7 +49,7 @@ __global__ __launch_bounds__(kBlock) void rmsnorm_pack_tail_kernel(
     const std::int64_t input_base =
         static_cast<std::int64_t>(batch * width + tail + 1) * kPairsPerRow;
     const std::int64_t output_base =
-        static_cast<std::int64_t>(batch * (width - 1) + tail) * kPairsPerRow;
+        static_cast<std::int64_t>(batch * out_k + tail) * kPairsPerRow;
 
     __nv_bfloat162 values[kPairsPerThread];
     __nv_bfloat162 weights[kPairsPerThread];

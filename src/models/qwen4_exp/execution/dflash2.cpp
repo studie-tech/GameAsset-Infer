@@ -298,19 +298,25 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
         }
     }
     // The mask columns' final hidden, their head candidates and the selector's conditional path.
-    Tensor hidden = work_.alloc(DType::BF16, {H, K * B});
+    // K_out may be smaller than K = W - 1 (e.g. multi-row cap): transformer runs full W block,
+    // while head + selector only evaluate the first K_out mask positions per row.
+    const std::int32_t K_out = call.drafts.ne[0];
+    if (K_out < 1 || K_out > K) {
+        throw std::invalid_argument("Qwen4Exp DFlash2: proposal K_out out of range");
+    }
+    Tensor hidden = work_.alloc(DType::BF16, {H, K_out * B});
     ops::rmsnorm_pack_tail(residual, p_.final_norm, hidden, s);
     Tensor candidates = call.candidates;
-    Tensor ids_flat   = candidates.view({kCandidates, K * B});
-    Tensor scores     = work_.alloc(DType::FP32, {kCandidates, K * B});
+    Tensor ids_flat   = candidates.view({kCandidates, K_out * B});
+    Tensor scores     = work_.alloc(DType::FP32, {kCandidates, K_out * B});
     head_candidates(hidden, ids_flat, scores);
-    Tensor projected = work_.alloc(DType::BF16, {dim(config_.selector_rank), K * B});
+    Tensor projected = work_.alloc(DType::BF16, {dim(config_.selector_rank), K_out * B});
     project(hidden, p_.selector_hidden, projected, work_, s);
     Tensor drafts     = call.drafts;
     Tensor q          = call.proposal_q;
     Tensor confidence = call.confidence;
-    ops::candidate_selector_path(candidates, scores.view({kCandidates, K, B}),
-                                 projected.view({dim(config_.selector_rank), K, B}), call.anchors,
+    ops::candidate_selector_path(candidates, scores.view({kCandidates, K_out, B}),
+                                 projected.view({dim(config_.selector_rank), K_out, B}), call.anchors,
                                  p_.predecessor_codebook, p_.successor_codebook, call.frontiers, call.configs, drafts, q,
                                  confidence.data != nullptr ? &confidence : nullptr, work_, s, 0.0F, false,
                                  draft_temp_cap());

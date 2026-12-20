@@ -10,12 +10,13 @@ namespace {
 // Five BF16 pairs per thread at 5120 and 2560, four at 3072 (twelve warps) and at 2304 (nine warps).
 template <int Rows, int Threads>
 void launch(const Tensor& input, const Tensor& weight, Tensor& output, cudaStream_t stream) {
-    const dim3 grid(input.ne[1] - 1, input.ne[2]);
+    const int out_k = static_cast<int>(output.ne[1] / input.ne[2]);
+    const dim3 grid(out_k, input.ne[2]);
     CUDA_CHECK(pdl::launch_consumer({dim3(grid), dim3(Threads), 0, stream},
                                     rmsnorm_pack_tail_kernel<Rows, Threads>,
                                     static_cast<const __nv_bfloat162*>(input.data),
                                     static_cast<const __nv_bfloat162*>(weight.data),
-                                    static_cast<__nv_bfloat162*>(output.data), input.ne[1]));
+                                    static_cast<__nv_bfloat162*>(output.data), input.ne[1], out_k));
     CUDA_CHECK(cudaGetLastError());
 }
 

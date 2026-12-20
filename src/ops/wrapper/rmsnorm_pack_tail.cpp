@@ -44,9 +44,9 @@ void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, Tensor& output
     if (weight.ne[0] != rows || weight.ne[1] != 1 || weight.ne[2] != 1 || weight.ne[3] != 1) {
         throw std::invalid_argument("rmsnorm_pack_tail: weight must have shape [H]");
     }
-    if (output.ne[0] != rows || output.ne[1] != (width - 1) * batch || output.ne[2] != 1 ||
-        output.ne[3] != 1) {
-        throw std::invalid_argument("rmsnorm_pack_tail: output must have shape [H,(W-1)B]");
+    if (output.ne[0] != rows || output.ne[1] < batch || (output.ne[1] % batch) != 0 ||
+        (output.ne[1] / batch) > (width - 1) || output.ne[2] != 1 || output.ne[3] != 1) {
+        throw std::invalid_argument("rmsnorm_pack_tail: output must have shape [H,K*B] with 1<=K<=W-1");
     }
     if (overlaps(input, weight) || overlaps(input, output) || overlaps(weight, output)) {
         throw std::invalid_argument("rmsnorm_pack_tail: tensors must not overlap");

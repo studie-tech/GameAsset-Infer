@@ -43,7 +43,8 @@ void ProgramImpl::create_dflash2_drafter() {
 }
 
 execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t batch) {
-    const std::int32_t K = dflash_k_, W = K + 1;
+    const std::int32_t W     = dflash_k_ + 1;
+    const std::int32_t K_out = dflash2_proposal_k(batch);
     constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
     return {.anchors       = Tensor(dflash_device(dflash_io_.anchors), DType::I32, {batch}),
             .frontiers     = Tensor(dflash_device(dflash_io_.frontiers), DType::I32, {batch}),
@@ -54,16 +55,17 @@ execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t b
             .width         = W,
             .ids           = Tensor(dflash_device(dflash_io_.ids), DType::I32, {W, batch}),
             .positions     = Tensor(dflash_device(dflash_io_.positions), DType::I32, {W, batch}),
-            .drafts        = Tensor(dflash_device(dflash_io_.drafts), DType::I32, {K, batch}),
-            .candidates    = Tensor(dflash_device(dflash_io_.candidates), DType::I32, {C, K, batch}),
-            .proposal_q    = Tensor(dflash_device(dflash_io_.q), DType::FP32, {C, K, batch}),
-            .confidence    = Tensor(dflash_device(dflash_io_.confidence), DType::FP32, {K, batch})};
+            .drafts        = Tensor(dflash_device(dflash_io_.drafts), DType::I32, {K_out, batch}),
+            .candidates    = Tensor(dflash_device(dflash_io_.candidates), DType::I32, {C, K_out, batch}),
+            .proposal_q    = Tensor(dflash_device(dflash_io_.q), DType::FP32, {C, K_out, batch}),
+            .confidence    = Tensor(dflash_device(dflash_io_.confidence), DType::FP32, {K_out, batch})};
 }
 
 void ProgramImpl::dflash2_propose(std::span<const std::uint32_t> lanes, const std::function<void()>& while_drafting) {
     const cudaStream_t s = device_.stream;
     const auto batch     = static_cast<std::int32_t>(lanes.size());
-    const std::int32_t K = dflash_k_, W = K + 1;
+    const std::int32_t W = dflash_k_ + 1;
+    const std::int32_t K = dflash2_proposal_k(batch);
     // Each row's block starts at its unprocessed anchor; the ring holds every earlier position. The
     // selector draws a sampled row's drafts with its seed (verify uploads the configs again, with
     // grammar masks, after this round's synchronize).
@@ -126,14 +128,15 @@ std::pair<std::size_t, std::size_t> ProgramImpl::dflash2_verify_planes(std::int3
         copies   = copies || (from_ngram_[b] && !drafts_[b].empty());
         stitched = stitched || (!from_ngram_[b] && stitched_ngram_[b] && !drafts_[b].empty());
     }
+    const std::int32_t K_prop = dflash2_proposal_k(batch);
     // Row b's plane j stands at (b * K + j) * C in both layouts when batch == 1 or K is the proposal's.
-    if (!tree_round && !copies && !stitched && (batch == 1 || K == dflash_k_)) {
+    if (!tree_round && !copies && !stitched && (batch == 1 || K == K_prop)) {
         return {dflash_io_.candidates, dflash_io_.q};
     }
     if (!tree_round && !copies && !stitched) {
         for (const auto [from, to] : {std::pair{dflash_io_.candidates, dflash_io_.verify_candidates},
                                       std::pair{dflash_io_.q, dflash_io_.verify_q}}) {
-            CUDA_CHECK(cudaMemcpy2DAsync(dflash_device(to), 4ULL * C * K, dflash_device(from), 4ULL * C * dflash_k_,
+            CUDA_CHECK(cudaMemcpy2DAsync(dflash_device(to), 4ULL * C * K, dflash_device(from), 4ULL * C * K_prop,
                                          4ULL * C * K, static_cast<std::size_t>(batch), cudaMemcpyDeviceToDevice, s));
         }
         return {dflash_io_.verify_candidates, dflash_io_.verify_q};
@@ -149,7 +152,7 @@ std::pair<std::size_t, std::size_t> ProgramImpl::dflash2_verify_planes(std::int3
         const std::int32_t neural_n =
             from_ngram_[b] ? 0 : (stitched_ngram_[b] ? neural_draft_count_[b] : n);
         if (neural_n > 0) {
-            const std::size_t from = static_cast<std::size_t>(b) * dflash_k_ * C;
+            const std::size_t from = static_cast<std::size_t>(b) * K_prop * C;
             CUDA_CHECK(cudaMemcpyAsync(dflash_device(dflash_io_.verify_candidates + row),
                                        dflash_device(dflash_io_.candidates + from), 4ULL * C * neural_n,
                                        cudaMemcpyDeviceToDevice, s));

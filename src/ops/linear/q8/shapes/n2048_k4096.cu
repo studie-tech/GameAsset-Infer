@@ -41,7 +41,6 @@ Q8Launch select_q8_n2048_k4096(std::int32_t tokens) {
     if (tokens <= 8) return launch_q8_a16_sliced<Geometry, 8, C8>;
     if (tokens <= 16) return launch_q8_a16_sliced_r16_t16_w8_s2;
     if (tokens <= 32) return launch_q8_a16_sliced_r16_t32_w4_s1;
-    if (tokens <= 64) return launch_q8_a16_mma_r16_t32_k128_a1;
     if (tokens <= 128) return launch_q8_a16_mma_r32_t64_w16x32_k128_a1;
     if (tokens <= 192) return launch_q8_a16_mma_r64x32_t64_k128_a1;
     if (tokens <= 256) return launch_q8_a16_mma_r64x32_t96_k128_a1;

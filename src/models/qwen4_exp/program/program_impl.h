@@ -9663,6 +9663,9 @@ private:
     // it is submitted, before its wait.
     void dflash2_propose(std::span<const std::uint32_t> lanes, const std::function<void()>& while_drafting);
     // dflash2_propose's call over `batch` rows of the staged io (the proposal graph's body and the startup capture's).
+    [[nodiscard]] std::int32_t dflash2_proposal_k(std::int32_t batch) const noexcept {
+        return batch >= 4 ? std::min(kMultiRowMaxDrafts, dflash_k_) : dflash_k_;
+    }
     [[nodiscard]] execution::DFlash2ProposalCall dflash2_proposal_call(std::int32_t batch);
     // After a round's commit: each row's committed columns' features into its ring (`commit`: the
     // committed columns per row, already on the device at spec_layout_.commit).
