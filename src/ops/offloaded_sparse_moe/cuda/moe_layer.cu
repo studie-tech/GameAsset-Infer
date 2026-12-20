@@ -5595,8 +5595,12 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
         };
         if (fused_next_norm) {
             if (want_inv_rms) {
-                if (precombined_bf16 && !masked) {
-                    launch_vec8(combine_inject_vec8_kernel<false, false, CombineNextNorm::kInvRms, true>);
+                if (precombined_bf16) {
+                    if (masked) {
+                        launch_vec8(combine_inject_vec8_kernel<true, false, CombineNextNorm::kInvRms, true>);
+                    } else {
+                        launch_vec8(combine_inject_vec8_kernel<false, false, CombineNextNorm::kInvRms, true>);
+                    }
                 } else if (masked) {
                     launch_vec8(combine_inject_vec8_kernel<true, false, CombineNextNorm::kInvRms>);
                 } else {
@@ -5604,11 +5608,19 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
                 }
                 return;
             }
-            if (precombined_bf16 && !masked) {
+            if (precombined_bf16) {
                 if (next_norm_weight->dtype == DType::FP32) {
-                    launch_vec8(combine_inject_vec8_kernel<false, false, CombineNextNorm::kFp32, true>);
+                    if (masked) {
+                        launch_vec8(combine_inject_vec8_kernel<true, false, CombineNextNorm::kFp32, true>);
+                    } else {
+                        launch_vec8(combine_inject_vec8_kernel<false, false, CombineNextNorm::kFp32, true>);
+                    }
                 } else {
-                    launch_vec8(combine_inject_vec8_kernel<false, false, CombineNextNorm::kBf16, true>);
+                    if (masked) {
+                        launch_vec8(combine_inject_vec8_kernel<true, false, CombineNextNorm::kBf16, true>);
+                    } else {
+                        launch_vec8(combine_inject_vec8_kernel<false, false, CombineNextNorm::kBf16, true>);
+                    }
                 }
                 return;
             }
@@ -5628,16 +5640,24 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
             return;
         }
         if (mean_out != nullptr) {
-            if (precombined_bf16 && !masked) {
-                launch_vec8(combine_inject_vec8_kernel<false, true, CombineNextNorm::kNone, true>);
+            if (precombined_bf16) {
+                if (masked) {
+                    launch_vec8(combine_inject_vec8_kernel<true, true, CombineNextNorm::kNone, true>);
+                } else {
+                    launch_vec8(combine_inject_vec8_kernel<false, true, CombineNextNorm::kNone, true>);
+                }
             } else if (masked) {
                 launch_vec8(combine_inject_vec8_kernel<true, true, CombineNextNorm::kNone>);
             } else {
                 launch_vec8(combine_inject_vec8_kernel<false, true, CombineNextNorm::kNone>);
             }
         } else {
-            if (precombined_bf16 && !masked) {
-                launch_vec8(combine_inject_vec8_kernel<false, false, CombineNextNorm::kNone, true>);
+            if (precombined_bf16) {
+                if (masked) {
+                    launch_vec8(combine_inject_vec8_kernel<true, false, CombineNextNorm::kNone, true>);
+                } else {
+                    launch_vec8(combine_inject_vec8_kernel<false, false, CombineNextNorm::kNone, true>);
+                }
             } else if (masked) {
                 launch_vec8(combine_inject_vec8_kernel<true, false, CombineNextNorm::kNone>);
             } else {

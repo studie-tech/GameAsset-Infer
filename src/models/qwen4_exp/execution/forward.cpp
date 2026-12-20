@@ -1761,7 +1761,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         fast_.expert_a4_omma_narrow && source.activation == ops::offloaded_moe::ExpertActivation::kA4 &&
         source.omma_narrow;
     const bool fused_combine =
-        T > 8 && inject != nullptr && routing.mask.valid == nullptr &&
+        T > 8 && inject != nullptr &&
         (a4_fused_ok || a4r_fused_ok) &&
         (source.shape == ops::offloaded_moe::kQwen4_35BShape || source.shape == ops::offloaded_moe::kFlashNextShape) &&
         source.staging_slots == 0 && source.fetch.request == nullptr && source.cpu.max_jobs == 0 &&

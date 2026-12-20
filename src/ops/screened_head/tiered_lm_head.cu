@@ -30,7 +30,7 @@ using bf16 = __nv_bfloat16;
 
 constexpr int kHidden       = 2048;
 constexpr int kCtaGrid      = 240;
-constexpr int kMaxChunkCols = 32;
+constexpr int kMaxChunkCols = 40;
 
 inline void require(bool cond, const char* msg) {
     if (!cond) { throw std::invalid_argument(std::string("tiered_lm_head: ") + msg); }
@@ -559,6 +559,8 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
         float e1_0 = 0.0f, e1_1 = 0.0f, e1_2 = 0.0f, e1_3 = 0.0f;
         float f0_0 = 0.0f, f0_1 = 0.0f, f0_2 = 0.0f, f0_3 = 0.0f;
         float f1_0 = 0.0f, f1_1 = 0.0f, f1_2 = 0.0f, f1_3 = 0.0f;
+        float g0_0 = 0.0f, g0_1 = 0.0f, g0_2 = 0.0f, g0_3 = 0.0f;
+        float g1_0 = 0.0f, g1_1 = 0.0f, g1_2 = 0.0f, g1_3 = 0.0f;
 
 #pragma unroll 1
         for (int sg = 0; sg < 16; ++sg) {
@@ -618,11 +620,12 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
                         reinterpret_cast<uint4*>(&s_W[wid][lane][(sw_lane ^ 1) * 4])[0] =
                             *reinterpret_cast<const uint4*>(&wh[4]);
                         __syncwarp();
-                        uint32_t a0, a1, a2, a3, b0, b1, b0_hi = 0u, b1_hi = 0u, b0_2 = 0u, b1_2 = 0u, b0_3 = 0u, b1_3 = 0u;
+                        uint32_t a0, a1, a2, a3, b0, b1, b0_hi = 0u, b1_hi = 0u, b0_2 = 0u, b1_2 = 0u, b0_3 = 0u, b1_3 = 0u, b0_4 = 0u, b1_4 = 0u;
                         ldmatrix_x2(b0, b1, &s_X[xb_r][xoff + xb_c0]);
                         if constexpr (M_TILES >= 2) ldmatrix_x2(b0_hi, b1_hi, &s_X[8 + xb_r][xoff + xb_c0]);
                         if constexpr (M_TILES >= 3) ldmatrix_x2(b0_2, b1_2, &s_X[16 + xb_r][xoff + xb_c0]);
                         if constexpr (M_TILES >= 4) ldmatrix_x2(b0_3, b1_3, &s_X[24 + xb_r][xoff + xb_c0]);
+                        if constexpr (M_TILES >= 5) ldmatrix_x2(b0_4, b1_4, &s_X[32 + xb_r][xoff + xb_c0]);
                         ldmatrix_x4(a0, a1, a2, a3, &s_W[wid][ld_r][ld_c]);
                         mma_m16n8k16_f32_f16(c0_0, c0_1, c0_2, c0_3, a0, a1, a2, a3, b0, b1);
                         if constexpr (M_TILES >= 2)
@@ -631,6 +634,8 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
                             mma_m16n8k16_f32_f16(e0_0, e0_1, e0_2, e0_3, a0, a1, a2, a3, b0_2, b1_2);
                         if constexpr (M_TILES >= 4)
                             mma_m16n8k16_f32_f16(f0_0, f0_1, f0_2, f0_3, a0, a1, a2, a3, b0_3, b1_3);
+                        if constexpr (M_TILES >= 5)
+                            mma_m16n8k16_f32_f16(g0_0, g0_1, g0_2, g0_3, a0, a1, a2, a3, b0_4, b1_4);
                         ldmatrix_x4(a0, a1, a2, a3, &s_W[wid][16 + ld_r][ld_c]);
                         mma_m16n8k16_f32_f16(c1_0, c1_1, c1_2, c1_3, a0, a1, a2, a3, b0, b1);
                         if constexpr (M_TILES >= 2)
@@ -639,6 +644,8 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
                             mma_m16n8k16_f32_f16(e1_0, e1_1, e1_2, e1_3, a0, a1, a2, a3, b0_2, b1_2);
                         if constexpr (M_TILES >= 4)
                             mma_m16n8k16_f32_f16(f1_0, f1_1, f1_2, f1_3, a0, a1, a2, a3, b0_3, b1_3);
+                        if constexpr (M_TILES >= 5)
+                            mma_m16n8k16_f32_f16(g1_0, g1_1, g1_2, g1_3, a0, a1, a2, a3, b0_4, b1_4);
                     }
                     {
                         __half2 wh[8];
@@ -650,11 +657,12 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
                         reinterpret_cast<uint4*>(&s_W[wid][lane][(sw_lane ^ 1) * 4])[0] =
                             *reinterpret_cast<const uint4*>(&wh[4]);
                         __syncwarp();
-                        uint32_t a0, a1, a2, a3, b0, b1, b0_hi = 0u, b1_hi = 0u, b0_2 = 0u, b1_2 = 0u, b0_3 = 0u, b1_3 = 0u;
+                        uint32_t a0, a1, a2, a3, b0, b1, b0_hi = 0u, b1_hi = 0u, b0_2 = 0u, b1_2 = 0u, b0_3 = 0u, b1_3 = 0u, b0_4 = 0u, b1_4 = 0u;
                         ldmatrix_x2(b0, b1, &s_X[xb_r][xoff + 8 + xb_c0]);
                         if constexpr (M_TILES >= 2) ldmatrix_x2(b0_hi, b1_hi, &s_X[8 + xb_r][xoff + 8 + xb_c0]);
                         if constexpr (M_TILES >= 3) ldmatrix_x2(b0_2, b1_2, &s_X[16 + xb_r][xoff + 8 + xb_c0]);
                         if constexpr (M_TILES >= 4) ldmatrix_x2(b0_3, b1_3, &s_X[24 + xb_r][xoff + 8 + xb_c0]);
+                        if constexpr (M_TILES >= 5) ldmatrix_x2(b0_4, b1_4, &s_X[32 + xb_r][xoff + 8 + xb_c0]);
                         ldmatrix_x4(a0, a1, a2, a3, &s_W[wid][ld_r][ld_c]);
                         mma_m16n8k16_f32_f16(c0_0, c0_1, c0_2, c0_3, a0, a1, a2, a3, b0, b1);
                         if constexpr (M_TILES >= 2)
@@ -663,6 +671,8 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
                             mma_m16n8k16_f32_f16(e0_0, e0_1, e0_2, e0_3, a0, a1, a2, a3, b0_2, b1_2);
                         if constexpr (M_TILES >= 4)
                             mma_m16n8k16_f32_f16(f0_0, f0_1, f0_2, f0_3, a0, a1, a2, a3, b0_3, b1_3);
+                        if constexpr (M_TILES >= 5)
+                            mma_m16n8k16_f32_f16(g0_0, g0_1, g0_2, g0_3, a0, a1, a2, a3, b0_4, b1_4);
                         ldmatrix_x4(a0, a1, a2, a3, &s_W[wid][16 + ld_r][ld_c]);
                         mma_m16n8k16_f32_f16(c1_0, c1_1, c1_2, c1_3, a0, a1, a2, a3, b0, b1);
                         if constexpr (M_TILES >= 2)
@@ -671,6 +681,8 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
                             mma_m16n8k16_f32_f16(e1_0, e1_1, e1_2, e1_3, a0, a1, a2, a3, b0_2, b1_2);
                         if constexpr (M_TILES >= 4)
                             mma_m16n8k16_f32_f16(f1_0, f1_1, f1_2, f1_3, a0, a1, a2, a3, b0_3, b1_3);
+                        if constexpr (M_TILES >= 5)
+                            mma_m16n8k16_f32_f16(g1_0, g1_1, g1_2, g1_3, a0, a1, a2, a3, b0_4, b1_4);
                     }
                 }
             }
@@ -693,7 +705,13 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
         if constexpr (M_TILES >= 4) {
             if (M > 24) {
                 __syncthreads();
-                flush_top32(vgid, valid_w, ws2_3b, 24, M - 24, f0_0, f0_1, f0_2, f0_3, f1_0, f1_1, f1_2, f1_3);
+                flush_top32(vgid, valid_w, ws2_3b, 24, min(8, M - 24), f0_0, f0_1, f0_2, f0_3, f1_0, f1_1, f1_2, f1_3);
+            }
+        }
+        if constexpr (M_TILES >= 5) {
+            if (M > 32) {
+                __syncthreads();
+                flush_top32(vgid, valid_w, ws2_3b, 32, M - 32, g0_0, g0_1, g0_2, g0_3, g1_0, g1_1, g1_2, g1_3);
             }
         }
         __syncthreads();
@@ -715,6 +733,8 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
         float e1_0 = 0.0f, e1_1 = 0.0f, e1_2 = 0.0f, e1_3 = 0.0f;
         float f0_0 = 0.0f, f0_1 = 0.0f, f0_2 = 0.0f, f0_3 = 0.0f;
         float f1_0 = 0.0f, f1_1 = 0.0f, f1_2 = 0.0f, f1_3 = 0.0f;
+        float g0_0 = 0.0f, g0_1 = 0.0f, g0_2 = 0.0f, g0_3 = 0.0f;
+        float g1_0 = 0.0f, g1_1 = 0.0f, g1_2 = 0.0f, g1_3 = 0.0f;
 
 #pragma unroll 1
         for (int sg = 0; sg < 16; ++sg) {
@@ -741,11 +761,12 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
                     {
                         store16_u1_sW(u & 0xFFFFu, &s_W[wid][lane][0], sw_lane);
                         __syncwarp();
-                        uint32_t a0, a1, a2, a3, b0, b1, b0_hi = 0u, b1_hi = 0u, b0_2 = 0u, b1_2 = 0u, b0_3 = 0u, b1_3 = 0u;
+                        uint32_t a0, a1, a2, a3, b0, b1, b0_hi = 0u, b1_hi = 0u, b0_2 = 0u, b1_2 = 0u, b0_3 = 0u, b1_3 = 0u, b0_4 = 0u, b1_4 = 0u;
                         ldmatrix_x2(b0, b1, &s_X[xb_r][xoff + xb_c0]);
                         if constexpr (M_TILES >= 2) ldmatrix_x2(b0_hi, b1_hi, &s_X[8 + xb_r][xoff + xb_c0]);
                         if constexpr (M_TILES >= 3) ldmatrix_x2(b0_2, b1_2, &s_X[16 + xb_r][xoff + xb_c0]);
                         if constexpr (M_TILES >= 4) ldmatrix_x2(b0_3, b1_3, &s_X[24 + xb_r][xoff + xb_c0]);
+                        if constexpr (M_TILES >= 5) ldmatrix_x2(b0_4, b1_4, &s_X[32 + xb_r][xoff + xb_c0]);
                         ldmatrix_x4(a0, a1, a2, a3, &s_W[wid][ld_r][ld_c]);
                         mma_m16n8k16_f32_f16(c0_0, c0_1, c0_2, c0_3, a0, a1, a2, a3, b0, b1);
                         if constexpr (M_TILES >= 2)
@@ -754,6 +775,8 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
                             mma_m16n8k16_f32_f16(e0_0, e0_1, e0_2, e0_3, a0, a1, a2, a3, b0_2, b1_2);
                         if constexpr (M_TILES >= 4)
                             mma_m16n8k16_f32_f16(f0_0, f0_1, f0_2, f0_3, a0, a1, a2, a3, b0_3, b1_3);
+                        if constexpr (M_TILES >= 5)
+                            mma_m16n8k16_f32_f16(g0_0, g0_1, g0_2, g0_3, a0, a1, a2, a3, b0_4, b1_4);
                         ldmatrix_x4(a0, a1, a2, a3, &s_W[wid][16 + ld_r][ld_c]);
                         mma_m16n8k16_f32_f16(c1_0, c1_1, c1_2, c1_3, a0, a1, a2, a3, b0, b1);
                         if constexpr (M_TILES >= 2)
@@ -762,15 +785,18 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
                             mma_m16n8k16_f32_f16(e1_0, e1_1, e1_2, e1_3, a0, a1, a2, a3, b0_2, b1_2);
                         if constexpr (M_TILES >= 4)
                             mma_m16n8k16_f32_f16(f1_0, f1_1, f1_2, f1_3, a0, a1, a2, a3, b0_3, b1_3);
+                        if constexpr (M_TILES >= 5)
+                            mma_m16n8k16_f32_f16(g1_0, g1_1, g1_2, g1_3, a0, a1, a2, a3, b0_4, b1_4);
                     }
                     {
                         store16_u1_sW(u >> 16, &s_W[wid][lane][0], sw_lane);
                         __syncwarp();
-                        uint32_t a0, a1, a2, a3, b0, b1, b0_hi = 0u, b1_hi = 0u, b0_2 = 0u, b1_2 = 0u, b0_3 = 0u, b1_3 = 0u;
+                        uint32_t a0, a1, a2, a3, b0, b1, b0_hi = 0u, b1_hi = 0u, b0_2 = 0u, b1_2 = 0u, b0_3 = 0u, b1_3 = 0u, b0_4 = 0u, b1_4 = 0u;
                         ldmatrix_x2(b0, b1, &s_X[xb_r][xoff + 8 + xb_c0]);
                         if constexpr (M_TILES >= 2) ldmatrix_x2(b0_hi, b1_hi, &s_X[8 + xb_r][xoff + 8 + xb_c0]);
                         if constexpr (M_TILES >= 3) ldmatrix_x2(b0_2, b1_2, &s_X[16 + xb_r][xoff + 8 + xb_c0]);
                         if constexpr (M_TILES >= 4) ldmatrix_x2(b0_3, b1_3, &s_X[24 + xb_r][xoff + 8 + xb_c0]);
+                        if constexpr (M_TILES >= 5) ldmatrix_x2(b0_4, b1_4, &s_X[32 + xb_r][xoff + 8 + xb_c0]);
                         ldmatrix_x4(a0, a1, a2, a3, &s_W[wid][ld_r][ld_c]);
                         mma_m16n8k16_f32_f16(c0_0, c0_1, c0_2, c0_3, a0, a1, a2, a3, b0, b1);
                         if constexpr (M_TILES >= 2)
@@ -779,6 +805,8 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
                             mma_m16n8k16_f32_f16(e0_0, e0_1, e0_2, e0_3, a0, a1, a2, a3, b0_2, b1_2);
                         if constexpr (M_TILES >= 4)
                             mma_m16n8k16_f32_f16(f0_0, f0_1, f0_2, f0_3, a0, a1, a2, a3, b0_3, b1_3);
+                        if constexpr (M_TILES >= 5)
+                            mma_m16n8k16_f32_f16(g0_0, g0_1, g0_2, g0_3, a0, a1, a2, a3, b0_4, b1_4);
                         ldmatrix_x4(a0, a1, a2, a3, &s_W[wid][16 + ld_r][ld_c]);
                         mma_m16n8k16_f32_f16(c1_0, c1_1, c1_2, c1_3, a0, a1, a2, a3, b0, b1);
                         if constexpr (M_TILES >= 2)
@@ -787,6 +815,8 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
                             mma_m16n8k16_f32_f16(e1_0, e1_1, e1_2, e1_3, a0, a1, a2, a3, b0_2, b1_2);
                         if constexpr (M_TILES >= 4)
                             mma_m16n8k16_f32_f16(f1_0, f1_1, f1_2, f1_3, a0, a1, a2, a3, b0_3, b1_3);
+                        if constexpr (M_TILES >= 5)
+                            mma_m16n8k16_f32_f16(g1_0, g1_1, g1_2, g1_3, a0, a1, a2, a3, b0_4, b1_4);
                     }
                 }
             }
@@ -813,7 +843,13 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
         if constexpr (M_TILES >= 4) {
             if (M > 24) {
                 __syncthreads();
-                flush_top32(vgid, row_valid, row_sc, 24, M - 24, f0_0, f0_1, f0_2, f0_3, f1_0, f1_1, f1_2, f1_3);
+                flush_top32(vgid, row_valid, row_sc, 24, min(8, M - 24), f0_0, f0_1, f0_2, f0_3, f1_0, f1_1, f1_2, f1_3);
+            }
+        }
+        if constexpr (M_TILES >= 5) {
+            if (M > 32) {
+                __syncthreads();
+                flush_top32(vgid, row_valid, row_sc, 32, M - 32, g0_0, g0_1, g0_2, g0_3, g1_0, g1_1, g1_2, g1_3);
             }
         }
         __syncthreads();
@@ -862,6 +898,16 @@ tiered_tc_top32_m32(const __half2* __restrict__ X_had_h2, const float* __restric
                     const uint4* __restrict__ W_q1, const __half* __restrict__ W_rs1,
                     const int32_t* __restrict__ W_cold_ids, uint64_t* __restrict__ cta_top32, int M, int V_r) {
     run_tiered_tc_top32<4>(X_had_h2, X_sc, W_q3_hot, W_s3_hot, W_hot_ids, hot_total, ws2_3b, W_q1, W_rs1, W_cold_ids,
+                           cta_top32, M, V_r);
+}
+
+__global__ void __launch_bounds__(128, 3)
+tiered_tc_top32_m40(const __half2* __restrict__ X_had_h2, const float* __restrict__ X_sc,
+                    const uint4* __restrict__ W_q3_hot, const uint32_t* __restrict__ W_s3_hot,
+                    const int32_t* __restrict__ W_hot_ids, int hot_total, float ws2_3b,
+                    const uint4* __restrict__ W_q1, const __half* __restrict__ W_rs1,
+                    const int32_t* __restrict__ W_cold_ids, uint64_t* __restrict__ cta_top32, int M, int V_r) {
+    run_tiered_tc_top32<5>(X_had_h2, X_sc, W_q3_hot, W_s3_hot, W_hot_ids, hot_total, ws2_3b, W_q1, W_rs1, W_cold_ids,
                            cta_top32, M, V_r);
 }
 
@@ -1329,8 +1375,12 @@ void tiered_lm_head_compact(const Tensor& x, const Tensor& bf16_head, const Weig
             tiered_tc_top32_m24<<<kCtaGrid, 128, 0, stream>>>(x_had_h2, x_sc, w_q3_hot, w_s3_hot, w_hot_ids,
                                                               tiered.hot_rows, tiered.ws2_3b, w_q1_cold, w_rs1_cold,
                                                               w_cold_ids, cta_top32, M, tiered.padded_rows);
-        } else {
+        } else if (M <= 32) {
             tiered_tc_top32_m32<<<kCtaGrid, 128, 0, stream>>>(x_had_h2, x_sc, w_q3_hot, w_s3_hot, w_hot_ids,
+                                                              tiered.hot_rows, tiered.ws2_3b, w_q1_cold, w_rs1_cold,
+                                                              w_cold_ids, cta_top32, M, tiered.padded_rows);
+        } else {
+            tiered_tc_top32_m40<<<kCtaGrid, 128, 0, stream>>>(x_had_h2, x_sc, w_q3_hot, w_s3_hot, w_hot_ids,
                                                               tiered.hot_rows, tiered.ws2_3b, w_q1_cold, w_rs1_cold,
                                                               w_cold_ids, cta_top32, M, tiered.padded_rows);
         }

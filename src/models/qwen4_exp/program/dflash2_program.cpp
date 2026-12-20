@@ -42,9 +42,17 @@ void ProgramImpl::create_dflash2_drafter() {
         static_cast<float*>(screened_audit_logits_.p));
 }
 
+static bool dflash_trim_w_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("INFERNIX_DFLASH_TRIM_W");
+        return env != nullptr && env[0] == '1' && env[1] == '\0';
+    }();
+    return enabled;
+}
+
 execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t batch) {
-    const std::int32_t W     = dflash_k_ + 1;
     const std::int32_t K_out = dflash2_proposal_k(batch);
+    const std::int32_t W     = dflash_trim_w_enabled() ? (K_out + 1) : (dflash_k_ + 1);
     constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
     return {.anchors       = Tensor(dflash_device(dflash_io_.anchors), DType::I32, {batch}),
             .frontiers     = Tensor(dflash_device(dflash_io_.frontiers), DType::I32, {batch}),
@@ -64,8 +72,8 @@ execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t b
 void ProgramImpl::dflash2_propose(std::span<const std::uint32_t> lanes, const std::function<void()>& while_drafting) {
     const cudaStream_t s = device_.stream;
     const auto batch     = static_cast<std::int32_t>(lanes.size());
-    const std::int32_t W = dflash_k_ + 1;
     const std::int32_t K = dflash2_proposal_k(batch);
+    const std::int32_t W = dflash_trim_w_enabled() ? (K + 1) : (dflash_k_ + 1);
     // Each row's block starts at its unprocessed anchor; the ring holds every earlier position. The
     // selector draws a sampled row's drafts with its seed (verify uploads the configs again, with
     // grammar masks, after this round's synchronize).

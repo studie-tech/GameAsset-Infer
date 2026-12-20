@@ -806,7 +806,6 @@ void hc_up_collapse(const Tensor& m, const Weight& up, const Tensor& normalized,
     if (T <= 16) return launch<q8_instances::MmaR32T16>(m, up, normalized, x, stream);
     if (T <= 24) return launch<q8_instances::MmaR32T24>(m, up, normalized, x, stream);
     if (T <= 32) return launch<q8_instances::MmaR32T16>(m, up, normalized, x, stream);
-    if (T <= 48) return launch<q8_instances::MmaR32T24>(m, up, normalized, x, stream);
     if (T <= 64) {
         if (hidden % 32 == 0) {
             return launch<q8_instances::MmaR64x32T64K64A2>(m, up, normalized, x, stream);
