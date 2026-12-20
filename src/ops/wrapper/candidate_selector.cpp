@@ -81,7 +81,7 @@ void require_nonoverlap(const Tensor& candidate_ids, const Tensor& unary_scores,
 std::size_t candidate_selector_path_workspace_capacity_bytes(int min_steps, int max_steps,
                                                              int min_batch, int max_batch) {
     if (min_steps < 1 || max_steps > 15 || max_steps < min_steps || min_batch < 1 ||
-        max_batch > 8 || max_batch < min_batch)
+        max_batch > 16 || max_batch < min_batch)
         throw std::invalid_argument("selector workspace: invalid K/B interval");
     WorkspaceLayoutBuilder layout;
     for (int k = min_steps; k <= max_steps; ++k)
@@ -96,7 +96,7 @@ std::size_t candidate_selector_path_workspace_capacity_bytes(int min_steps, int 
 std::size_t candidate_selector_tree_workspace_capacity_bytes(std::int32_t main_depth,
                                                              std::int32_t min_batch,
                                                              std::int32_t max_batch) {
-    if (main_depth < 1 || main_depth > 15 || min_batch < 1 || max_batch > 8 ||
+    if (main_depth < 1 || main_depth > 15 || min_batch < 1 || max_batch > 16 ||
         max_batch < min_batch)
         throw std::invalid_argument("selector tree workspace: invalid K/B interval");
     WorkspaceLayoutBuilder layout;
@@ -127,7 +127,7 @@ void candidate_selector_tree(const Tensor& candidate_ids, const Tensor& unary_sc
     if (kSteps != shape.main_depth) {
         throw std::invalid_argument("candidate_selector_tree: K must equal the tree's main depth");
     }
-    if (batch_size < 1 || batch_size > 8) {
+    if (batch_size < 1 || batch_size > 16) {
         throw std::invalid_argument("candidate_selector_tree: B must be in [1,8]");
     }
     require_tensor(candidate_ids, DType::I32, kCandidates, kSteps, batch_size, 1, "candidate_ids");
@@ -191,7 +191,7 @@ void candidate_tree(const Tensor& candidate_ids, const Tensor& unary_scores,
     if (kSteps != shape.main_depth) {
         throw std::invalid_argument("candidate_tree: K must equal the tree's main depth");
     }
-    if (batch_size < 1 || batch_size > 8) {
+    if (batch_size < 1 || batch_size > 16) {
         throw std::invalid_argument("candidate_tree: B must be in [1,8]");
     }
     require_tensor(candidate_ids, DType::I32, kCandidates, kSteps, batch_size, 1, "candidate_ids");
@@ -251,7 +251,7 @@ void candidate_chain_tree(const Tensor& candidate_ids, const Tensor& laws, const
         // drawn before any sibling.
         throw std::invalid_argument("candidate_chain_tree: a proposed chain cannot build transport trees");
     }
-    if (batch_size < 1 || batch_size > 8) {
+    if (batch_size < 1 || batch_size > 16) {
         throw std::invalid_argument("candidate_chain_tree: B must be in [1,8]");
     }
     if (ranks < 1 || ranks > kCandidates) {
@@ -315,7 +315,7 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
     const std::int32_t kSteps     = candidate_ids.ne[1];
     if (kSteps < 1 || kSteps > 15)
         throw std::invalid_argument("candidate_selector_path: K must be in [1,15]");
-    if (batch_size < 1 || batch_size > 8) {
+    if (batch_size < 1 || batch_size > 16) {
         throw std::invalid_argument("candidate_selector_path: B must be in [1,8]");
     }
     require_tensor(candidate_ids, DType::I32, kCandidates, kSteps, batch_size, 1, "candidate_ids");

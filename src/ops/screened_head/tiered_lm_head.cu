@@ -1221,7 +1221,7 @@ TieredLmHeadWeights build_tiered_lm_head(const Tensor& bf16_head, const Weight& 
 }
 
 std::size_t tiered_lm_head_workspace_bytes(std::int32_t max_columns) {
-    require(max_columns >= 1 && max_columns <= kScreenedHeadMaxColumns, "max_columns must be in [1, 64]");
+    require(max_columns >= 1 && max_columns <= kScreenedHeadMaxColumns, "max_columns must be in [1, 128]");
     const auto align256 = [](std::size_t n) noexcept { return (n + 255ULL) & ~255ULL; };
     const std::size_t m = static_cast<std::size_t>(std::min(max_columns, kMaxChunkCols));
     return align256(m * 1024ULL * sizeof(__half2)) + align256(m * sizeof(float)) +

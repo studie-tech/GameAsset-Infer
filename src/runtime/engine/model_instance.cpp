@@ -76,7 +76,7 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
         throw std::invalid_argument("Engine kv_capacity mode is invalid");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1,8]");
+        throw std::invalid_argument("Engine max_concurrency must be in [1,16]");
     }
     // The scheduler's prefill/decode clock share: a fraction, and only meaningful as one.
     if (!(options.decode_share >= 0.0 && options.decode_share <= 1.0)) {
@@ -284,7 +284,7 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
         throw std::invalid_argument("Engine purpose is invalid");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1,8]");
+        throw std::invalid_argument("Engine max_concurrency must be in [1,16]");
     }
     // The Engine resolves --spec auto from the artifact's drafters first (resolve_auto_speculative_backend);
     // an unresolved one means it could not read them.

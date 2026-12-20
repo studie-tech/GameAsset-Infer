@@ -1221,7 +1221,7 @@ public:
         r_             = dim(c_.qsa.compress_ratio);
         draft_min_logprob_ = options_.draft_min_p > 0.0 ? std::log(options_.draft_min_p)
                                                         : -std::numeric_limits<double>::infinity();
-        dflash2_rows_ = static_cast<std::int32_t>(temporary_switches::integer("INFERNIX_TMP_DFLASH2_ROWS", 8, 2, 8));
+        dflash2_rows_ = static_cast<std::int32_t>(temporary_switches::integer("INFERNIX_TMP_DFLASH2_ROWS", 16, 2, 16));
         // TEMPORARY (INFERNIX_TMP_SCREENED_TURN_BOUNDARY=0): the A/B arm that keeps the approximate screened head
         // on the reasoning -> content boundary (the behaviour before 2026-12-04).
         screened_turn_boundary_ =
@@ -3020,7 +3020,7 @@ public:
                                 (batch == 2 ? (mtp_ || dflash2_) : (dflash2_ && batch > 2 && batch <= dflash2_rows_));
         std::int32_t pair_k = 0;
         if (pair_round) {
-            pair_k = dflash2_ ? std::min(kDFlashPairMaxDrafts, neural_k())
+            pair_k = dflash2_ ? std::min(batch >= 4 ? kMultiRowMaxDrafts : kDFlashPairMaxDrafts, neural_k())
                               : (batch == 2 ? choose_pair_draft_length(lanes_[lanes[0]], lanes_[lanes[1]])
                                             : std::min(kMultiRowMaxDrafts, neural_k()));
         } else if (mtp_ && batch >= 3 && options_.pair_speculation && kMultiRowDrafts > 0.5) {
@@ -9547,7 +9547,7 @@ private:
         std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_PAIR_MAX_DRAFTS", 7.0)), 0,
                    kPairMaxDraftsCapacity);
     static inline const std::int32_t kMultiRowMaxDrafts =
-        std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_MULTIROW_MAX_DRAFTS", 5.0)), 0,
+        std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_MULTIROW_MAX_DRAFTS", 4.0)), 0,
                    kPairMaxDraftsCapacity);
     static constexpr std::int32_t kPairNgramMaxDrafts     = 31;
     static constexpr std::int32_t kMultiRowNgramMaxDrafts = 21;
@@ -9565,7 +9565,7 @@ private:
     // pair width, INFERNIX_PAIR_DRAFT_COST below for one verified column of the round), each fitted
     // on this device; the draft cost replaced the 0.47 the 5090's cost model paid.
     static inline const double kPairWidthCost        = policy_double("INFERNIX_PAIR_WIDTH_COST", 0.16);
-    static inline const double kMultiRowWidthCost    = policy_double("INFERNIX_MULTIROW_WIDTH_COST", 0.05);
+    static inline const double kMultiRowWidthCost    = policy_double("INFERNIX_MULTIROW_WIDTH_COST", 0.20);
     static inline const double kDFlashPairDraftCost =
         policy_double("INFERNIX_PAIR_DRAFT_COST", 0.12);
     static inline const double kDFlashPairProposalCost =
@@ -9575,7 +9575,7 @@ private:
     // TEMPORARY (INFERNIX_TMP_DFLASH2_ROWS=<n>, 4 by default), until its A/B: dflash2-pairs' rounds for up to n
     // rows (DFlash2 at C = 2: +28 % decode; with shared calibrated width up to kMultiRowMaxDrafts at C = 3..4,
     // multi-row rounds verify one DFlash2 proposal across all active rows instead of falling back to W = 1).
-    std::int32_t dflash2_rows_ = 8;
+    std::int32_t dflash2_rows_ = 16;
     // The screened head stays off the first token after the reasoning close (and a request's first):
     // INFERNIX_TMP_SCREENED_TURN_BOUNDARY=0 turns the rule off (A/B).
     bool screened_turn_boundary_ = true;

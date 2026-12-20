@@ -150,7 +150,7 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
         throw std::invalid_argument(
             "dynamic grouped conv prepare: eps must be positive and finite");
     }
-    if (batch_size < 1 || batch_size > 8) {
+    if (batch_size < 1 || batch_size > 16) {
         throw std::invalid_argument("dynamic grouped conv prepare: B must be in [1,8]");
     }
     require_tensor(residual, DType::BF16, hidden, width, batch_size, 1, kPrepareOp, "residual");
@@ -204,7 +204,7 @@ void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_w
             "linear dynamic grouped conv add: (H, C) must be (5120, 4096|17408), (2560, 4096|7680), "
             "(3072, 4096|9216), (2304, 4096|6912) or (2048, 2048|6144)");
     }
-    if (batch_size < 1 || batch_size > 8) {
+    if (batch_size < 1 || batch_size > 16) {
         throw std::invalid_argument("linear dynamic grouped conv add: B must be in [1,8]");
     }
     require_tensor(x, DType::BF16, input_rows, width, batch_size, 1, kAddOp, "x");

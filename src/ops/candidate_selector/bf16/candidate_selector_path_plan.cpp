@@ -4,7 +4,7 @@
 
 namespace infernix::ops::detail {
 SelectorRoute candidate_selector_path_route(int steps, int batch) {
-    if (steps < 1 || steps > 15 || batch < 1 || batch > 8)
+    if (steps < 1 || steps > 15 || batch < 1 || batch > 16)
         throw std::invalid_argument("invalid selector K/B");
     // GB10 Direct/Lattice crossover (48 SMs, measured cold-graph, greedy+stochastic, K1..15 B1..8):
     // Direct launches `batch` CTAs, so it saturates the device once batch >= 4 and wins at every K

@@ -52,7 +52,7 @@ struct ScreenedHeadPolicy {
 };
 
 // Columns a screened head serves in one call (1..64).
-inline constexpr std::int32_t kScreenedHeadMaxColumns = 64;
+inline constexpr std::int32_t kScreenedHeadMaxColumns = 128;
 // The ranks screened_head_top returns per column (1..16).
 inline constexpr std::int32_t kScreenedHeadMaxRanks = 16;
 

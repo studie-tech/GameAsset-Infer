@@ -184,7 +184,7 @@ void launch_nvfp4_n12288_k2048_conv_snapshot(const Tensor& x, const Weight& weig
                                              const Tensor& snapshot_base_slots, Tensor& query,
                                              Tensor& key, Tensor& value, Tensor& z,
                                              cudaStream_t stream, WorkspaceArena* workspace) {
-    if (x.ne[1] < 1 || x.ne[1] > 8) {
+    if (x.ne[1] < 1 || x.ne[1] > 16) {
         throw std::invalid_argument(
             "NVFP4 [12288,2048] fused GDN convolution covers 1..8 sequences");
     }
