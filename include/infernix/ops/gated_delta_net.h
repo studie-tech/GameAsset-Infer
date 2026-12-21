@@ -135,6 +135,35 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
 // The widest call gated_delta_net_replay_record_conv takes.
 inline constexpr std::int32_t kGdnReplayConvMaxWidth = 32;
 
+inline constexpr std::int32_t kGdnMaxDeferredSlots = 32;
+
+// Device-resident state for fusing the previous verification round's recurrent fold into the
+// next round's recurrent_record_conv_kernel (eliminates one full 629 MB FP32 state read/round).
+struct GdnDeferredFoldDevice {
+    std::int32_t cur_bank;
+    std::int32_t pad_[3];
+    std::int32_t pending_cols[kGdnMaxDeferredSlots];
+    std::int32_t pending_row[kGdnMaxDeferredSlots];
+    std::int32_t pending_width[kGdnMaxDeferredSlots];
+    std::int32_t pending_bank[kGdnMaxDeferredSlots];
+};
+
+struct GdnDeferredFoldRecordView {
+    const GdnDeferredFoldDevice* device = nullptr;
+    const void* all_key_bank0           = nullptr;
+    const void* all_value_bank0         = nullptr;
+    const void* all_gate_bank0          = nullptr;
+    std::int64_t bank_bytes             = 0;
+    std::int32_t layer_index            = 0;
+    std::int32_t record_capacity        = 0;
+};
+
+void gdn_deferred_fold_stage(GdnDeferredFoldDevice* deferred, const Tensor& slots, const Tensor& commit_columns,
+                             std::int32_t rows, std::int32_t width, cudaStream_t stream);
+void gdn_deferred_fold_clear(GdnDeferredFoldDevice* deferred, const Tensor& slots, std::int32_t rows,
+                             cudaStream_t stream);
+void gdn_deferred_fold_reset(GdnDeferredFoldDevice* deferred, cudaStream_t stream);
+
 /**
  * gated_delta_net_replay_record with its inputs' causal convolution and gates evaluated inside the same kernel:
  * bit for bit the composition causal_conv1d_silu_from_states_split (q, k and v from qkv's [q | k | v] channels and
@@ -151,7 +180,8 @@ void gated_delta_net_replay_record_conv(const Tensor& qkv, const Tensor& conv_we
                                         const Tensor& a, const Tensor& b, const Tensor& A_log, const Tensor& dt_bias,
                                         bool a_direct, float scale, const Tensor& ssm_states,
                                         const Tensor& initial_state_slots, Tensor& key_record, Tensor& value_record,
-                                        Tensor& gate_record, Tensor& out, cudaStream_t stream);
+                                        Tensor& gate_record, Tensor& out, cudaStream_t stream,
+                                        const GdnDeferredFoldRecordView* deferred = nullptr);
 
 // How the tree form of gated_delta_net_replay_record computes its outputs.
 enum class GdnTreeRecordRoute : std::uint8_t {

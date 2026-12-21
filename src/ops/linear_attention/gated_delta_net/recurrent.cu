@@ -16,7 +16,7 @@ namespace {
 
 static_assert(sizeof(GdnReplayFoldKernelRow) == 16);
 static_assert(alignof(GdnReplayFoldKernelRow) == 16);
-static_assert(sizeof(GdnReplayFoldKernelRows) == 128);
+static_assert(sizeof(GdnReplayFoldKernelRows) == 256);
 static_assert(alignof(GdnReplayFoldKernelRows) == 16);
 static_assert(std::is_trivially_copyable_v<GdnReplayFoldKernelRows>);
 
@@ -151,7 +151,7 @@ template <class Geometry, class State>
 void launch_replay_fold_fixed(const GdnReplayRecords& records,
                               LinearAttentionStateAllLayersView states,
                               const GdnReplayFoldKernelRows& rows, const GdnReplayFoldDeviceRows* device_rows,
-                              std::int32_t active_rows, cudaStream_t stream) {
+                              std::int32_t active_rows, cudaStream_t stream, bool fold_conv, bool conv_only) {
     FoldAccess<Geometry, State> access{
         static_cast<const __nv_bfloat16*>(records.key.data),
         static_cast<const __nv_bfloat16*>(records.value.data),
@@ -165,6 +165,7 @@ void launch_replay_fold_fixed(const GdnReplayRecords& records,
         records.spec.width,
         rows,
     };
+    access.fold_conv = fold_conv;
     std::int32_t max_valid = records.spec.width;
     if (device_rows != nullptr) {
         access.device_slots  = device_rows->slots;
@@ -175,6 +176,14 @@ void launch_replay_fold_fixed(const GdnReplayRecords& records,
         for (std::int32_t r = 0; r < active_rows; ++r) {
             if (rows.row[r].commit_columns > max_valid) { max_valid = rows.row[r].commit_columns; }
         }
+    }
+    if (conv_only) {
+        const dim3 grid(static_cast<unsigned>(Geometry::kConvChannels / 128),
+                        static_cast<unsigned>(active_rows),
+                        static_cast<unsigned>(Geometry::kLayers));
+        recurrent_fold_conv_only_kernel<Geometry, State><<<grid, dim3(128, 1, 1), 0, stream>>>(access);
+        CUDA_CHECK(cudaGetLastError());
+        return;
     }
     if (max_valid <= kFoldWindow &&
         (reinterpret_cast<std::uintptr_t>(records.value.data) & 15U) == 0U) {
@@ -196,9 +205,10 @@ void launch_replay_fold_fixed(const GdnReplayRecords& records,
 template <class Geometry>
 void launch_replay_fold_geometry(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                                  const GdnReplayFoldKernelRows& rows, const GdnReplayFoldDeviceRows* device_rows,
-                                 std::int32_t active_rows, cudaStream_t stream) {
+                                 std::int32_t active_rows, cudaStream_t stream, bool fold_conv, bool conv_only) {
     with_state_type(states.recurrent_layer0, [&]<class State>() {
-        launch_replay_fold_fixed<Geometry, State>(records, states, rows, device_rows, active_rows, stream);
+        launch_replay_fold_fixed<Geometry, State>(records, states, rows, device_rows, active_rows, stream, fold_conv,
+                                                  conv_only);
     });
 }
 
@@ -271,7 +281,8 @@ void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, 
 
 void launch_recurrent_record_conv(const RecordConvInputs& inputs, std::int32_t qk_heads, float scale,
                                   const Tensor& ssm_states, const Tensor& initial_state_slots, Tensor& key_record,
-                                  Tensor& value_record, Tensor& gate_record, Tensor& out, cudaStream_t stream) {
+                                  Tensor& value_record, Tensor& gate_record, Tensor& out, cudaStream_t stream,
+                                  const GdnDeferredFoldRecordView* deferred) {
     const std::int32_t value_heads = out.ne[1], width = out.ne[2], rows = out.ne[3];
     const auto heads               = head_map::of(qk_heads, value_heads);
     const dim3 grid(static_cast<unsigned>(value_heads), static_cast<unsigned>(rows),
@@ -312,6 +323,16 @@ void launch_recurrent_record_conv(const RecordConvInputs& inputs, std::int32_t q
             static_cast<const float*>(inputs.a_log.data),
             static_cast<const float*>(inputs.dt_bias.data),
             inputs.qkv.ne[0],
+            deferred != nullptr && deferred->device != nullptr ? static_cast<State*>(ssm_states.data) : nullptr,
+            deferred != nullptr ? deferred->device : nullptr,
+            deferred != nullptr ? static_cast<const __nv_bfloat16*>(deferred->all_key_bank0) : nullptr,
+            deferred != nullptr ? static_cast<const __nv_bfloat16*>(deferred->all_value_bank0) : nullptr,
+            deferred != nullptr ? reinterpret_cast<const uint2*>(deferred->all_gate_bank0) : nullptr,
+            deferred != nullptr ? deferred->bank_bytes / static_cast<std::int64_t>(sizeof(__nv_bfloat16)) : 0,
+            deferred != nullptr ? deferred->bank_bytes / static_cast<std::int64_t>(sizeof(__nv_bfloat16)) : 0,
+            deferred != nullptr ? deferred->bank_bytes / static_cast<std::int64_t>(sizeof(uint2)) : 0,
+            deferred != nullptr ? deferred->layer_index : 0,
+            deferred != nullptr ? deferred->record_capacity : 0,
         };
         const auto dispatch = [&]<int MaxWidth>() {
             if (inputs.a_direct) {
@@ -383,18 +404,22 @@ namespace {
 
 void launch_replay_fold_any(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                             const GdnReplayFoldKernelRows& rows, const GdnReplayFoldDeviceRows* device_rows,
-                            std::int32_t active_rows, cudaStream_t stream) {
+                            std::int32_t active_rows, cudaStream_t stream, bool fold_conv, bool conv_only) {
     if (matches_fold_geometry<FoldGeometry48x48>(records)) {
-        return launch_replay_fold_geometry<FoldGeometry48x48>(records, states, rows, device_rows, active_rows, stream);
+        return launch_replay_fold_geometry<FoldGeometry48x48>(records, states, rows, device_rows, active_rows, stream,
+                                                              fold_conv, conv_only);
     }
     if (matches_fold_geometry<FoldGeometry30x32>(records)) {
-        return launch_replay_fold_geometry<FoldGeometry30x32>(records, states, rows, device_rows, active_rows, stream);
+        return launch_replay_fold_geometry<FoldGeometry30x32>(records, states, rows, device_rows, active_rows, stream,
+                                                              fold_conv, conv_only);
     }
     if (matches_fold_geometry<FoldGeometry36x48>(records)) {
-        return launch_replay_fold_geometry<FoldGeometry36x48>(records, states, rows, device_rows, active_rows, stream);
+        return launch_replay_fold_geometry<FoldGeometry36x48>(records, states, rows, device_rows, active_rows, stream,
+                                                              fold_conv, conv_only);
     }
     if (matches_fold_geometry<FoldGeometry36x64>(records)) {
-        return launch_replay_fold_geometry<FoldGeometry36x64>(records, states, rows, device_rows, active_rows, stream);
+        return launch_replay_fold_geometry<FoldGeometry36x64>(records, states, rows, device_rows, active_rows, stream,
+                                                              fold_conv, conv_only);
     }
     throw std::invalid_argument("GDN replay fold launcher received an unregistered geometry");
 }
@@ -403,13 +428,43 @@ void launch_replay_fold_any(const GdnReplayRecords& records, LinearAttentionStat
 
 void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                         const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
-                        cudaStream_t stream) {
-    launch_replay_fold_any(records, states, rows, nullptr, active_rows, stream);
+                        cudaStream_t stream, bool fold_conv) {
+    launch_replay_fold_any(records, states, rows, nullptr, active_rows, stream, fold_conv, false);
 }
 
 void launch_replay_fold_device(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                                const GdnReplayFoldDeviceRows& rows, std::int32_t active_rows, cudaStream_t stream) {
-    launch_replay_fold_any(records, states, GdnReplayFoldKernelRows{}, &rows, active_rows, stream);
+    launch_replay_fold_any(records, states, GdnReplayFoldKernelRows{}, &rows, active_rows, stream, true, false);
+}
+
+void launch_replay_fold_conv_only_device(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
+                                         const GdnReplayFoldDeviceRows& rows, std::int32_t active_rows,
+                                         cudaStream_t stream) {
+    launch_replay_fold_any(records, states, GdnReplayFoldKernelRows{}, &rows, active_rows, stream, true, true);
 }
 
 } // namespace infernix::ops::detail::gated_delta_net
+
+namespace infernix::ops {
+
+void gdn_deferred_fold_stage(GdnDeferredFoldDevice* deferred, const Tensor& slots, const Tensor& commit_columns,
+                             std::int32_t rows, std::int32_t width, cudaStream_t stream) {
+    detail::gated_delta_net::stage_deferred_fold_kernel<<<1, 32, 0, stream>>>(
+        deferred, static_cast<const std::int32_t*>(slots.data),
+        static_cast<const std::int32_t*>(commit_columns.data), rows, width);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gdn_deferred_fold_clear(GdnDeferredFoldDevice* deferred, const Tensor& slots, std::int32_t rows,
+                             cudaStream_t stream) {
+    detail::gated_delta_net::clear_deferred_fold_kernel<<<1, 32, 0, stream>>>(
+        deferred, static_cast<const std::int32_t*>(slots.data), rows);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gdn_deferred_fold_reset(GdnDeferredFoldDevice* deferred, cudaStream_t stream) {
+    detail::gated_delta_net::reset_deferred_fold_kernel<<<1, 32, 0, stream>>>(deferred);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace infernix::ops

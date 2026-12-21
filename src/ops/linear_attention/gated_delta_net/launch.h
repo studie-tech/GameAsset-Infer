@@ -20,7 +20,7 @@ struct alignas(16) GdnReplayFoldKernelRow {
 };
 
 struct alignas(16) GdnReplayFoldKernelRows {
-    GdnReplayFoldKernelRow row[8];
+    GdnReplayFoldKernelRow row[16];
 };
 
 void launch_recurrent(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
@@ -72,7 +72,8 @@ struct RecordConvInputs {
 
 void launch_recurrent_record_conv(const RecordConvInputs& inputs, std::int32_t qk_heads, float scale,
                                   const Tensor& ssm_states, const Tensor& initial_state_slots, Tensor& key_record,
-                                  Tensor& value_record, Tensor& gate_record, Tensor& out, cudaStream_t stream);
+                                  Tensor& value_record, Tensor& gate_record, Tensor& out, cudaStream_t stream,
+                                  const GdnDeferredFoldRecordView* deferred = nullptr);
 
 // Verification-tree replay (see recurrent_tree_walk_kernel; with closed_form,
 // recurrent_tree_closed_form_kernel); valid_columns is required.
@@ -85,7 +86,7 @@ void launch_recurrent_tree_record(const Tensor& q, const Tensor& k, const Tensor
 
 void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                         const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
-                        cudaStream_t stream);
+                        cudaStream_t stream, bool fold_conv = true);
 
 // The fold with in-place rows read from the device when the kernel runs (GdnReplayFoldPlan::execute_device).
 struct GdnReplayFoldDeviceRows {
@@ -95,5 +96,8 @@ struct GdnReplayFoldDeviceRows {
 
 void launch_replay_fold_device(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                                const GdnReplayFoldDeviceRows& rows, std::int32_t active_rows, cudaStream_t stream);
+void launch_replay_fold_conv_only_device(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
+                                         const GdnReplayFoldDeviceRows& rows, std::int32_t active_rows,
+                                         cudaStream_t stream);
 
 } // namespace infernix::ops::detail::gated_delta_net

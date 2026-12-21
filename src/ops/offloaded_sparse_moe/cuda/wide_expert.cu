@@ -1061,9 +1061,11 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
     const bool cpu = source.cpu.max_jobs > 0 && x.ne[1] <= source.cpu.max_columns;
     const bool resident_tail_skip = !cpu && (source.tail_skip_rank > 0 || source.draft_prune_threshold > 0.0F) &&
                                     source.staging_slots == 0 && source.fetch.request == nullptr && x.ne[1] >= 2 &&
-                                    (x.ne[1] <= kMaxColumns || (source.routing_weights != nullptr &&
-                                                                 source.activation == ExpertActivation::kA4 &&
-                                                                 workspace.x_plane != nullptr));
+                                    (x.ne[1] <= kMaxColumns ||
+                                     (source.routing_weights != nullptr &&
+                                      ((source.activation == ExpertActivation::kA4 && workspace.x_plane != nullptr) ||
+                                       (source.activation == ExpertActivation::kA16 &&
+                                        source.narrow_a16 == NarrowA16::kA4Residual))));
     const bool absorb_narrow_tail = false;
     const bool map_tokens = source.activation == ExpertActivation::kA4 && source.wide_a16 != WideA16::kLossless &&
                             entries == static_cast<int>(x.ne[1]) * top_k && workspace.entry_map != nullptr;

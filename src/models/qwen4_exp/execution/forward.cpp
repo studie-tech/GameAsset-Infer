@@ -1153,10 +1153,22 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
         const std::int32_t Wd = batch.width, B = batch.batch;
         auto layer    = state_.gdn->layer_view(index);
         Tensor o_rows = o.view({DV, NV, Wd, B});
+        ops::GdnDeferredFoldRecordView deferred_view{};
+        const ops::GdnDeferredFoldRecordView* deferred_ptr = nullptr;
+        if (batch.verify->deferred_gdn_fold != nullptr && batch.verify->gdn_record_bank_bytes > 0) {
+            deferred_view.device          = batch.verify->deferred_gdn_fold;
+            deferred_view.all_key_bank0   = batch.verify->gdn.key.data;
+            deferred_view.all_value_bank0 = batch.verify->gdn.value.data;
+            deferred_view.all_gate_bank0  = batch.verify->gdn.gate.data;
+            deferred_view.bank_bytes      = batch.verify->gdn_record_bank_bytes;
+            deferred_view.layer_index     = static_cast<std::int32_t>(index);
+            deferred_view.record_capacity = batch.verify->gdn.spec.record_capacity;
+            deferred_ptr                  = &deferred_view;
+        }
         ops::gated_delta_net_replay_record_conv(qkv.view({C, Wd, B}), p.convolution, layer.conv, ab.slice(0, 0, NV),
                                                 ab.slice(0, NV, NV), p.a_log, p.dt_bias, g.a_direct, scale,
                                                 layer.recurrent, batch.slots, records.key, records.value, records.gate,
-                                                o_rows, s);
+                                                o_rows, s, deferred_ptr);
     } else if (batch.verify != nullptr) {
         // Speculative verification: the convolution and recurrence run from the live states
         // without changing them, and the recurrence's inputs are recorded for the commit fold.

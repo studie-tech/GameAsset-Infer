@@ -374,14 +374,15 @@ void gated_delta_net_replay_record_conv(const Tensor& qkv, const Tensor& conv_we
                                         const Tensor& a, const Tensor& b, const Tensor& A_log, const Tensor& dt_bias,
                                         bool a_direct, float scale, const Tensor& ssm_states,
                                         const Tensor& initial_state_slots, Tensor& key_record, Tensor& value_record,
-                                        Tensor& gate_record, Tensor& out, cudaStream_t stream) {
+                                        Tensor& gate_record, Tensor& out, cudaStream_t stream,
+                                        const GdnDeferredFoldRecordView* deferred) {
     validate_replay_record_conv(qkv, conv_weight, conv_states, a, b, A_log, dt_bias, scale, ssm_states,
                                 initial_state_slots, key_record, value_record, gate_record, out);
     const detail::gated_delta_net::RecordConvInputs inputs{qkv, conv_weight, conv_states, a, b, A_log, dt_bias,
                                                            a_direct};
     detail::gated_delta_net::launch_recurrent_record_conv(inputs, key_record.ne[1], scale, ssm_states,
                                                           initial_state_slots, key_record, value_record, gate_record,
-                                                          out, stream);
+                                                          out, stream, deferred);
 }
 
 void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tensor& v,
@@ -445,6 +446,30 @@ void GdnReplayFoldPlan::execute_device(const Tensor& slots, const Tensor& commit
     const detail::gated_delta_net::GdnReplayFoldDeviceRows device{selector(slots, "slots"),
                                                                   selector(commit_columns, "commit_columns")};
     detail::gated_delta_net::launch_replay_fold_device(records_, states_, device, rows, stream);
+}
+
+void GdnReplayFoldPlan::execute_conv_only_device(const Tensor& slots, const Tensor& commit_columns, std::int32_t rows,
+                                                 cudaStream_t stream) const {
+    if (rows < 1 || rows > records_.spec.record_capacity) {
+        throw std::invalid_argument("gdn_replay_fold: active row count is out of range");
+    }
+    const auto selector = [rows](const Tensor& t, const char* what) {
+        if (t.data == nullptr || t.dtype != DType::I32 || !t.is_contiguous() || t.numel() < rows) {
+            throw std::invalid_argument(std::string("gdn_replay_fold: ") + what +
+                                        " must be a contiguous I32 device tensor of at least the active rows");
+        }
+        return static_cast<const std::int32_t*>(t.data);
+    };
+    const detail::gated_delta_net::GdnReplayFoldDeviceRows device{selector(slots, "slots"),
+                                                                  selector(commit_columns, "commit_columns")};
+    detail::gated_delta_net::launch_replay_fold_conv_only_device(records_, states_, device, rows, stream);
+}
+
+void GdnReplayFoldPlan::execute_recurrent_only(std::span<const GdnReplayFoldRow> rows, cudaStream_t stream) const {
+    const detail::gated_delta_net::GdnReplayFoldKernelRows packed =
+        validate_fold_rows(records_, states_, rows);
+    detail::gated_delta_net::launch_replay_fold(records_, states_, packed,
+                                                static_cast<std::int32_t>(rows.size()), stream, /*fold_conv=*/false);
 }
 
 } // namespace infernix::ops

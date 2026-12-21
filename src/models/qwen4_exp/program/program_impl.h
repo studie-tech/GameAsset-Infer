@@ -502,7 +502,7 @@ struct DeviceLayout {
     IoLayout io;
     SpecLayout spec;
     MtpIo mtp_io;
-    std::size_t gdn_bytes = 0, ple = 0, tails = 0, kv = 0, records_bytes = 0, ple_records = 0, qsa_records = 0;
+    std::size_t gdn_bytes = 0, ple = 0, tails = 0, kv = 0, records_bytes = 0, records_extra_bytes = 0, ple_records = 0, qsa_records = 0;
     // The vq2/k4v2 exact window of every KV layer and lane (prefix::KvWindowGeometry; zero otherwise).
     std::size_t window = 0;
     std::size_t logits32 = 0, logits16 = 0, token_counts = 0, work = 0, staging = 0;
@@ -846,6 +846,11 @@ public:
                                                                         .key_dim         = dim(c.gdn.key_head_dim),
                                                                         .value_dim       = dim(c.gdn.value_head_dim)});
             d.records_bytes = records_builder.finish(256);
+            bool defer_gdn  = !c.lossless && lanes <= ops::kGdnMaxDeferredSlots;
+            if (const char* env = std::getenv("INFERNIX_DEFERRED_GDN_FOLD")) {
+                if (env[0] == '0' && env[1] == '\0') { defer_gdn = false; }
+            }
+            if (defer_gdn) { d.records_extra_bytes = d.records_bytes + sizeof(ops::GdnDeferredFoldDevice); }
             d.ple_records   = 2ULL * width * W * lanes;
             d.qsa_records   = 2ULL * di * W * lanes * c.attention_layers;
             const std::size_t cells = static_cast<std::size_t>(lanes) * W;
@@ -979,7 +984,7 @@ public:
         b.kv_max    = d.kv;
         b.workspace = d.work;
         b.staging   = d.staging;
-        b.state     = d.gdn_bytes + d.ple + d.tails + d.window + d.records_bytes + d.ple_records + d.qsa_records +
+        b.state     = d.gdn_bytes + d.ple + d.tails + d.window + d.records_bytes + d.records_extra_bytes + d.ple_records + d.qsa_records +
                   (d.mtp ? d.mtp_column_bytes * lanes * (W + 2) + 2ULL * di * W * lanes : 0) + d.dflash_features +
                   d.dflash_ring + d.drafter_pool;
         b.io = d.io.bytes + d.logits32 + d.logits16 +
@@ -3401,6 +3406,7 @@ public:
         // A replayed round reads its rows after the launch, while the GPU embeds and runs layer 0,
         // and releases them to the gate before ple_embed (design §12.3, n-gram S4b); a round that
         // warms or captures its graph reads them first.
+        flush_pending_gdn_fold();
         // A round whose rows are all in the host cache reads nothing, so it stages them first.
         const bool screened   = screened_round(round_lanes, batch);
         DecodeGraph& graph    = decode_graph(batch, screened);
@@ -4598,6 +4604,9 @@ private:
     }
 
     void release(std::uint32_t index) noexcept {
+        try {
+            if (gdn_has_pending_fold_ && gdn_pending_slots_[index]) { flush_pending_gdn_fold(); }
+        } catch (...) {}
         Lane& lane = lanes_[index];
         if (step_.active && step_.lane == index) { step_abandon(); }
         if (continuing_calls_ != 0) {
@@ -5250,6 +5259,7 @@ private:
                 (width == 1024 || width == 2048 || width == 4096) &&
                 chunk == nullptr && vision == nullptr && gate == nullptr &&
                 next_waits_[0].empty() && next_waits_[1].empty() && (logit_columns == 0 || logit_columns == 1);
+            flush_pending_gdn_fold();
             if (can_graph_prefill) {
                 const std::size_t w_idx = width == 1024 ? 0U : (width == 2048 ? 1U : 2U);
                 const std::size_t slot_idx = logit_columns == 0 ? 0U : (screened ? 2U : 1U);
@@ -6051,25 +6061,40 @@ private:
         return table[static_cast<std::size_t>(batch - 1) * max_width_ + (W - 1)];
     }
     // A verification round's forward over batch x W columns (monolithic or head/tail split).
+    [[nodiscard]] bool can_defer_gdn_fold(std::int32_t W, bool tree) const noexcept {
+        if (!deferred_gdn_fold_ || tree || W > ops::kGdnReplayConvMaxWidth) { return false; }
+        const auto& g = c_.gdn;
+        return g.key_heads == 16 && (g.value_heads == 32 || g.value_heads == 48) &&
+               g.key_head_dim == 128 && g.value_head_dim == 128;
+    }
     void verify_graph_body(std::int32_t batch, std::int32_t W, bool screened, bool tree = false,
                            ForwardPart part = ForwardPart::Full) {
         const execution::ForwardVerify view = verify_view(batch, W, tree);
         if (use_direct_ple()) {
             forward_call(batch, W, batch * W, &view, nullptr, nullptr, nullptr, false, /*decode_round=*/true, screened,
                          part);
-            return;
+        } else {
+            const execution::NgramRowGate gate = row_gate();
+            forward_call(batch, W, batch * W, &view, nullptr, nullptr, &gate, false, /*decode_round=*/true, screened,
+                         part);
         }
-        const execution::NgramRowGate gate = row_gate();
-        forward_call(batch, W, batch * W, &view, nullptr, nullptr, &gate, false, /*decode_round=*/true, screened,
-                     part);
+        if (can_defer_gdn_fold(W, tree) && (part == ForwardPart::Full || part == ForwardPart::Tail)) {
+            auto* io = static_cast<std::byte*>(io_device_.p);
+            const Tensor slots(io + io_layout_.slots, DType::I32, {batch});
+            ops::gdn_deferred_fold_clear(gdn_deferred_fold_ptr(), slots, batch, device_.stream);
+        }
     }
     DecodeGraph& commit_graph(std::int32_t batch, std::int32_t W) {
         return commit_graphs_[static_cast<std::size_t>(batch - 1) * max_width_ + (W - 1)];
     }
+    DecodeGraph& deferred_commit_graph(std::int32_t batch, std::int32_t W) {
+        return deferred_commit_graphs_[static_cast<std::size_t>(batch - 1) * max_width_ + (W - 1)];
+    }
     // A verification round's commit (commit_verified): the GDN fold, the QSA tails and the PLE convolution
     // commit of each row's committed columns (and on DFlash2 without MTP the drafter's context), every row's
     // count and slot read on the device; `rows` (an eager commit) gives the fold its rows on the host instead.
-    void commit_body(std::int32_t batch, std::int32_t W, std::span<const ops::GdnReplayFoldRow> rows = {}) {
+    void commit_body(std::int32_t batch, std::int32_t W, std::span<const ops::GdnReplayFoldRow> rows = {},
+                     bool defer_gdn = false) {
         const cudaStream_t s = device_.stream;
         auto* io             = static_cast<std::byte*>(io_device_.p);
         const Tensor commit_columns(spec_device(spec_layout_.commit), DType::I32, {batch});
@@ -6079,7 +6104,12 @@ private:
         Tensor tails(tails_backing_.p, DType::BF16, {di_, r_ - 1, dim(options_.max_concurrency), layers});
         Tensor ple_states(ple_backing_.p, DType::BF16, {width_, span_, dim(options_.max_concurrency)});
         if (rows.empty()) {
-            fold(W).execute_device(slots, commit_columns, batch, s);
+            if (defer_gdn) {
+                fold(W).execute_conv_only_device(slots, commit_columns, batch, s);
+                ops::gdn_deferred_fold_stage(gdn_deferred_fold_ptr(), slots, commit_columns, batch, W, s);
+            } else {
+                fold(W).execute_device(slots, commit_columns, batch, s);
+            }
         } else {
             fold(W).execute(rows, s);
         }
@@ -6428,13 +6458,27 @@ private:
 
     // ---------------------------------------------------------------- speculative verification
     void allocate_verification(std::int32_t lanes, std::uint64_t& allocated) {
-        allocate(records_backing_, plan_.records_bytes, allocated);
-        records_ = GdnReplayRecords(DeviceSpan{records_backing_.p, records_backing_.bytes}, plan_.records);
+        deferred_gdn_fold_ = !c_.lossless && lanes <= ops::kGdnMaxDeferredSlots;
+        if (const char* env = std::getenv("INFERNIX_DEFERRED_GDN_FOLD")) {
+            if (env[0] == '0' && env[1] == '\0') { deferred_gdn_fold_ = false; }
+        }
+        const std::size_t record_alloc = deferred_gdn_fold_ ? 2ULL * plan_.records_bytes : plan_.records_bytes;
+        allocate(records_backing_, record_alloc, allocated);
+        records_ = GdnReplayRecords(DeviceSpan{records_backing_.p, plan_.records_bytes}, plan_.records);
+        if (deferred_gdn_fold_) {
+            records_bank1_ = GdnReplayRecords(
+                DeviceSpan{static_cast<std::byte*>(records_backing_.p) + plan_.records_bytes, plan_.records_bytes},
+                plan_.records);
+            allocate(gdn_deferred_fold_, sizeof(ops::GdnDeferredFoldDevice), allocated);
+            CUDA_CHECK(cudaMemset(gdn_deferred_fold_.p, 0, sizeof(ops::GdnDeferredFoldDevice)));
+        }
         allocate(ple_records_, plan_.ple_records, allocated);
         allocate(qsa_records_, plan_.qsa_records, allocated);
         folds_.resize(static_cast<std::size_t>(max_width_) + 1);
+        folds_bank1_.resize(static_cast<std::size_t>(max_width_) + 1);
         verify_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_);
         commit_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_);
+        deferred_commit_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_);
         if (screened_head_) { screened_verify_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_); }
         if (options_.univer_trees) {
             tree_verify_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_);
@@ -6462,12 +6506,20 @@ private:
     std::int32_t* spec_host(std::size_t offset) const { return static_cast<std::int32_t*>(spec_host_.data()) + offset; }
     std::int32_t* spec_device(std::size_t offset) const { return static_cast<std::int32_t*>(spec_device_.p) + offset; }
 
+    ops::GdnDeferredFoldDevice* gdn_deferred_fold_ptr() const noexcept {
+        return static_cast<ops::GdnDeferredFoldDevice*>(gdn_deferred_fold_.p);
+    }
+
     execution::ForwardVerify verify_view(std::int32_t batch, std::int32_t width, bool tree = false) const {
         execution::ForwardVerify v;
         v.gdn           = records_.narrowed(width);
         v.ple_inputs    = Tensor(ple_records_.p, DType::BF16, {width_, width, batch});
         v.qsa_keys      = Tensor(qsa_records_.p, DType::BF16, {di_, width, batch, dim(c_.attention_layers)});
         v.valid_columns = (tree || batch > 1 || width > 8) ? spec_device(spec_layout_.valid) : nullptr;
+        if (can_defer_gdn_fold(width, tree)) {
+            v.deferred_gdn_fold     = gdn_deferred_fold_ptr();
+            v.gdn_record_bank_bytes = static_cast<std::int64_t>(plan_.records_bytes);
+        }
         if (tree) {
             v.tree_rows = Tensor(spec_device(spec_layout_.tree_rows), DType::I32,
                                  {ops::kSpeculativeTreeRowWords, batch});
@@ -6475,10 +6527,25 @@ private:
         return v;
     }
 
-    const ops::GdnReplayFoldPlan& fold(std::int32_t width) {
-        auto& plan = folds_.at(static_cast<std::size_t>(width));
-        if (!plan) { plan.emplace(records_.narrowed(width), gdn_->all_layers_view()); }
+    const ops::GdnReplayFoldPlan& fold(std::int32_t width, int bank = 0) {
+        auto& vec  = bank == 0 ? folds_ : folds_bank1_;
+        auto& rec  = bank == 0 ? records_ : records_bank1_;
+        auto& plan = vec.at(static_cast<std::size_t>(width));
+        if (!plan) { plan.emplace(rec.narrowed(width), gdn_->all_layers_view()); }
         return *plan;
+    }
+
+    void flush_pending_gdn_fold() {
+        if (!gdn_has_pending_fold_) { return; }
+        fold(gdn_pending_width_, gdn_pending_bank_)
+            .execute_recurrent_only(
+                std::span<const ops::GdnReplayFoldRow>(gdn_pending_rows_.data(),
+                                                       static_cast<std::size_t>(gdn_pending_batch_)),
+                device_.stream);
+        ops::gdn_deferred_fold_reset(gdn_deferred_fold_ptr(), device_.stream);
+        gdn_has_pending_fold_ = false;
+        gdn_pending_slots_.fill(false);
+        gdn_cur_bank_ = 0;
     }
 
     // One verification round: every row's anchor and drafts (rows with fewer drafts are padded with
@@ -6782,6 +6849,28 @@ private:
         to.fill(W);
         const bool direct_ple    = use_direct_ple();
         const std::uint32_t word = next_gate_word();
+        const bool round_defer = can_defer_gdn_fold(W, tree_round);
+        if (gdn_has_pending_fold_) {
+            bool all_in_batch = round_defer;
+            if (all_in_batch) {
+                for (std::size_t slot = 0; slot < gdn_pending_slots_.size(); ++slot) {
+                    if (!gdn_pending_slots_[slot]) { continue; }
+                    bool found = false;
+                    for (std::int32_t b = 0; b < batch; ++b) {
+                        if (lanes[b] == slot) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        all_in_batch = false;
+                        break;
+                    }
+                }
+            }
+            if (!all_in_batch) { flush_pending_gdn_fold(); }
+        }
+        last_verify_deferred_ = round_defer;
         const bool screened      = screened_round(lanes, batch * W);
         const std::uint32_t split = verify_split_layer();
         DecodeGraph& graph        = verify_graph(batch, W, screened, tree_round);
@@ -6826,6 +6915,10 @@ private:
                 });
             }
             replay(*tail, [&] { verify_graph_body(batch, W, screened, tree_round, ForwardPart::Tail); });
+        }
+        if (round_defer && gdn_has_pending_fold_) {
+            gdn_has_pending_fold_ = false;
+            gdn_pending_slots_.fill(false);
         }
         if (batch == 1 && !c_.lossless && options_.ngram_draft_tokens > 0 && max_width_ > 1) {
             const Lane& lane = lanes_[lanes[0]];
@@ -7329,8 +7422,27 @@ private:
         // from the device, instead of separate launches on the host's turnaround each round (design §19.3.34).
         const bool graphed          = !c_.lossless;
         const bool context_in_graph = graphed && dflash2_ && !mtp_;
+        const bool use_deferred     = graphed && last_verify_deferred_;
         if (graphed) {
-            replay(commit_graph(batch, W), [&] { commit_body(batch, W); });
+            if (use_deferred) {
+                replay(deferred_commit_graph(batch, W), [&] { commit_body(batch, W, {}, /*defer_gdn=*/true); });
+                gdn_pending_batch_ = batch;
+                gdn_pending_width_ = W;
+                gdn_pending_bank_  = gdn_cur_bank_;
+                gdn_pending_slots_.fill(false);
+                bool any_pos = false;
+                for (std::int32_t row = 0; row < batch; ++row) {
+                    gdn_pending_rows_[row] = fold_rows[row];
+                    if (fold_rows[row].commit_columns > 0) {
+                        gdn_pending_slots_[static_cast<std::size_t>(fold_rows[row].destination_state_slot)] = true;
+                        any_pos = true;
+                    }
+                }
+                gdn_has_pending_fold_ = any_pos;
+                gdn_cur_bank_ ^= 1;
+            } else {
+                replay(commit_graph(batch, W), [&] { commit_body(batch, W); });
+            }
         } else {
             commit_body(batch, W, std::span<const ops::GdnReplayFoldRow>(fold_rows.data(), static_cast<std::size_t>(batch)));
         }
@@ -9428,7 +9540,7 @@ private:
     std::vector<DecodeGraph> verify_graphs_; // (batch - 1) * max_width_ + width - 1
     std::vector<DecodeGraph> verify_tail_graphs_;
     // A verification round's commit (commit_verified), indexed as verify_graphs_.
-    std::vector<DecodeGraph> commit_graphs_;
+    std::vector<DecodeGraph> commit_graphs_, deferred_commit_graphs_;
     // screened-lm-head (screened_round): the screened rounds' decode and verification graphs, indexed as
     // graphs_ and verify_graphs_.
     bool screened_head_ = false;
@@ -9796,11 +9908,20 @@ private:
         const double q0       = main_est / (main_est + static_cast<double>(alt_occ));
         return static_cast<float>(std::clamp(q0, 0.50, 0.90));
     }
-    DeviceBuffer records_backing_, ple_records_, qsa_records_, spec_device_;
+    DeviceBuffer records_backing_, gdn_deferred_fold_, ple_records_, qsa_records_, spec_device_;
     PinnedHostBuffer spec_host_{1};
     SpecLayout spec_layout_;
-    GdnReplayRecords records_;
-    std::vector<std::optional<ops::GdnReplayFoldPlan>> folds_;
+    GdnReplayRecords records_, records_bank1_;
+    std::vector<std::optional<ops::GdnReplayFoldPlan>> folds_, folds_bank1_;
+    bool deferred_gdn_fold_    = false;
+    bool last_verify_deferred_ = false;
+    bool gdn_has_pending_fold_ = false;
+    int gdn_cur_bank_          = 0;
+    int gdn_pending_bank_      = 0;
+    std::int32_t gdn_pending_width_ = 0;
+    std::int32_t gdn_pending_batch_ = 0;
+    std::array<bool, kMaximumConcurrency> gdn_pending_slots_{};
+    std::array<ops::GdnReplayFoldRow, kMaximumConcurrency> gdn_pending_rows_{};
     std::array<std::vector<std::int32_t>, kMaximumConcurrency> drafts_;
     // The n-gram gate of verification rounds (design §12.3): the pinned ready word, its last
     // published value (strictly increasing, never 0) and per-lane device wait statistics.

@@ -170,6 +170,9 @@ void ProgramImpl::capture_graph_set() {
                     }
                 }
                 take(commit_graph(batch, W), [&] { commit_body(batch, W); });
+                if (can_defer_gdn_fold(W, false)) {
+                    take(deferred_commit_graph(batch, W), [&] { commit_body(batch, W, {}, /*defer_gdn=*/true); });
+                }
                 if (mtp_ && dflash2_) {
                     take(dflash_context_graphs_[static_cast<std::size_t>(batch - 1) * max_width_ + (W - 1)],
                          [&] { drafter_->materialize(dflash2_context_call(batch, W)); });
@@ -203,6 +206,7 @@ void ProgramImpl::capture_graph_set() {
                    DiagnosticLevel::Error);
         throw;
     }
+    if (deferred_gdn_fold_) { ops::gdn_deferred_fold_reset(gdn_deferred_fold_ptr(), device_.stream); }
     graph_set_.capturing  = false;
     graph_set_.at_startup = true;
     const std::size_t free_after = free_now();

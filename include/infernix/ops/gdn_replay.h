@@ -63,6 +63,9 @@ public:
      * commit_columns[b]}.
      */
     void execute_device(const Tensor& slots, const Tensor& commit_columns, std::int32_t rows, cudaStream_t stream) const;
+    void execute_conv_only_device(const Tensor& slots, const Tensor& commit_columns, std::int32_t rows,
+                                  cudaStream_t stream) const;
+    void execute_recurrent_only(std::span<const GdnReplayFoldRow> rows, cudaStream_t stream) const;
 
 private:
     GdnReplayRecords records_;

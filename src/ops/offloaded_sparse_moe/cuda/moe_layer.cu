@@ -3732,8 +3732,9 @@ void launch_pass(int columns, const bf16* x, const MoeDispatch& dispatch, const 
         auto* h_plane = reinterpret_cast<std::uint16_t*>(layout.h_rows);
         if (source.narrow_a16 == moe::NarrowA16::kA4Residual) {
             if (source.shape == moe::kQwen4_35BShape) {
+                const bool use_persistent = wide && layout.narrow_jobs != nullptr && layout.pass_narrow != nullptr;
                 launch_expert_pass_a4r_omma(x, dispatch, source, top_k, job_records, flags, base, jobs, h_plane,
-                                            outputs, stream, phase, part);
+                                            layout, pass_index, use_persistent, outputs, stream, phase, part);
             } else {
                 launch_expert_pass_a4r(x, dispatch, source, top_k, job_records, flags, base, jobs, h_plane, outputs,
                                        stream, phase, part);

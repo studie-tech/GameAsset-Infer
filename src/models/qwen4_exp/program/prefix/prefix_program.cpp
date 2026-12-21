@@ -828,6 +828,7 @@ void ProgramImpl::prefix_publish(Lane& lane, std::uint32_t frontier) {
 
 // A tap or endpoint snapshot of the lane's state at its frontier F = state_tokens (Host-born).
 void ProgramImpl::prefix_capture(Lane& lane, std::uint32_t index, pc::SnapshotKind kind, bool hand_over_tail) {
+    flush_pending_gdn_fold();
     const std::uint32_t F = lane.state_tokens;
     const std::uint32_t k = F / kBlock;
     if (F == 0 || lane.prefix.path.size() < k) { return; }

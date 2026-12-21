@@ -28,7 +28,7 @@ static_assert(kStateDim % kBlockDv == 0);
 // (saturate_fp16_state), and every transition between runs in FP32.
 __device__ __forceinline__ void load_qk_lane(float (&reg)[kQkPerLane], const float* base,
                                              std::uint32_t dqk_base) {
-    store_vec(reg, load_vec<float4>(base + dqk_base));
+    store_vec(reg, __ldcs(reinterpret_cast<const float4*>(base + dqk_base)));
 }
 
 struct Fp16x4Pack {
@@ -59,7 +59,7 @@ __device__ __forceinline__ void load_qk_lane(float (&reg)[kQkPerLane], const __n
 
 __device__ __forceinline__ void store_qk_lane(const float (&reg)[kQkPerLane], float* base,
                                               std::uint32_t dqk_base) {
-    store_vec(base + dqk_base, load_vec<float4>(reg));
+    __stcs(reinterpret_cast<float4*>(base + dqk_base), load_vec<float4>(reg));
 }
 
 __device__ __forceinline__ void store_qk_lane(const float (&reg)[kQkPerLane], __half* base,
@@ -527,6 +527,39 @@ struct RecordConvAccess {
     const float* a_log;
     const float* dt_bias;
     std::int32_t conv_channels;
+    // Optional deferred fold of the previous round's committed recurrent steps.
+    State* ssm_states_write                   = nullptr;
+    const GdnDeferredFoldDevice* deferred     = nullptr;
+    const __nv_bfloat16* all_key_bank0        = nullptr;
+    const __nv_bfloat16* all_value_bank0      = nullptr;
+    const uint2* all_gate_bank0               = nullptr;
+    std::int64_t key_bank_stride              = 0;
+    std::int64_t value_bank_stride            = 0;
+    std::int64_t gate_bank_stride             = 0;
+    std::int32_t layer_index                  = 0;
+    std::int32_t record_capacity              = 0;
+};
+
+struct DeferredFoldPrevAccess {
+    const __nv_bfloat16* key_base;
+    const __nv_bfloat16* value_base;
+    const uint2* gate_base;
+    head_map heads;
+
+    __device__ __forceinline__ const __nv_bfloat16* key_ptr(const RecurrentCoordinates& coord,
+                                                            std::int32_t token) const {
+        return key_base + (static_cast<std::int64_t>(token) * heads.H_qk + coord.qk_head) * kStateDim;
+    }
+
+    __device__ __forceinline__ const __nv_bfloat16* value_ptr(const RecurrentCoordinates& coord,
+                                                              std::int32_t token) const {
+        return value_base + (static_cast<std::int64_t>(token) * heads.H_v + coord.value_head) * kStateDim;
+    }
+
+    __device__ __forceinline__ RawGatePair load_gate(const RecurrentCoordinates& coord,
+                                                     std::int32_t token) const {
+        return load_record_gate(gate_base, static_cast<std::int64_t>(token) * heads.H_v + coord.value_head);
+    }
 };
 
 template <int MaxWidth = kRecordConvMaxWidth>
@@ -646,6 +679,7 @@ struct FoldAccess {
     const std::int32_t* device_slots  = nullptr;
     const std::int32_t* device_commit = nullptr;
     std::int32_t slot_count           = 0;
+    bool fold_conv                    = true;
 
     __device__ __forceinline__ GdnReplayFoldKernelRow row_of(std::int32_t batch) const {
         if (device_commit == nullptr) { return rows.row[batch]; }
@@ -1025,7 +1059,7 @@ template <bool ADirect, class State, int MaxWidth = kRecordConvMaxWidth>
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, MaxWidth <= 16 ? 6 : 4)
     recurrent_record_conv_kernel(const __grid_constant__ RecordConvAccess<State> access) {
     __shared__ __align__(16) RecordConvShared<MaxWidth> shared;
-    const RecordAccess<false, State>& record = access.record;
+    RecordAccess<false, State> record        = access.record;
     const RecurrentCoordinates coord         = record.coordinates();
     const std::int32_t width                 = record.width;
     const int thread                         = coord.warp * kWarpSize + coord.lane;
@@ -1036,11 +1070,41 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, MaxWidth <= 16 ? 6 : 4)
     const int value_local_row = thread % kBlockDv;
     const int value_row       = coord.state_tile * kBlockDv + value_local_row;
     const std::int64_t vc = 2 * key_channels + static_cast<std::int64_t>(coord.value_head) * kStateDim + value_row;
+    const std::int32_t slot                  = record.initial_slots[coord.batch];
     __align__(16) float state[kDvPerWarp][kQkPerLane];
-    // As in recurrent_record_kernel; the convolution history likewise was last written by the preceding fold.
     load_state_tile(state, record.state_read_base(coord), coord);
+    if (access.deferred != nullptr) {
+        const std::int32_t p_cols = (slot >= 0 && slot < kGdnMaxDeferredSlots) ? access.deferred->pending_cols[slot] : 0;
+        if (p_cols > 0) {
+            const std::int32_t p_row   = access.deferred->pending_row[slot];
+            const std::int32_t p_width = access.deferred->pending_width[slot];
+            const std::int32_t p_bank  = access.deferred->pending_bank[slot];
+            const std::int64_t col0 =
+                (static_cast<std::int64_t>(access.layer_index) * access.record_capacity + p_row) * p_width;
+            const DeferredFoldPrevAccess prev{
+                access.all_key_bank0 + static_cast<std::int64_t>(p_bank) * access.key_bank_stride +
+                    col0 * record.heads.H_qk * kStateDim,
+                access.all_value_bank0 + static_cast<std::int64_t>(p_bank) * access.value_bank_stride +
+                    col0 * record.heads.H_v * kStateDim,
+                access.all_gate_bank0 + static_cast<std::int64_t>(p_bank) * access.gate_bank_stride +
+                    col0 * record.heads.H_v,
+                record.heads,
+            };
+            run_recurrent_sequence<true, FoldEffects>(state, prev, coord, p_cols);
+            State* write_base = access.ssm_states_write +
+                                static_cast<std::int64_t>(slot) * record.state_slot_stride +
+                                static_cast<std::int64_t>(coord.value_head) * kStateDim * kStateDim;
+            store_state_tile(state, write_base, coord);
+        }
+        const std::int32_t cur_bank = access.deferred->cur_bank;
+        if (cur_bank != 0) {
+            record.key_record += static_cast<std::int64_t>(cur_bank) * access.key_bank_stride;
+            record.value_record += static_cast<std::int64_t>(cur_bank) * access.value_bank_stride;
+            record.gate_record += static_cast<std::int64_t>(cur_bank) * access.gate_bank_stride;
+        }
+    }
     const __nv_bfloat16* history =
-        access.conv_states + static_cast<std::int64_t>(record.initial_slots[coord.batch]) * 3 * C;
+        access.conv_states + static_cast<std::int64_t>(slot) * 3 * C;
     const ConvChannel qch = load_conv_channel(access.conv_weight, history, C, qc);
     const ConvChannel kch = load_conv_channel(access.conv_weight, history, C, kc);
     pdl::enter_streaming();
@@ -1427,13 +1491,15 @@ __global__ void __launch_bounds__(kWarpSize* kFoldWarps, 2)
         }
     }
 
-    RecurrentCoordinates history = coord;
-    history.warp %= kNumWarps;
-    const int conv_block =
-        static_cast<int>(blockIdx.x) * (kFoldWarps / kNumWarps) + static_cast<int>(threadIdx.y) / kNumWarps;
-    history.value_head = static_cast<std::uint32_t>(conv_block / 8);
-    history.state_tile = conv_block % 8;
-    access.publish_final_conv_history(history, row, valid);
+    if (access.fold_conv) {
+        RecurrentCoordinates history = coord;
+        history.warp %= kNumWarps;
+        const int conv_block =
+            static_cast<int>(blockIdx.x) * (kFoldWarps / kNumWarps) + static_cast<int>(threadIdx.y) / kNumWarps;
+        history.value_head = static_cast<std::uint32_t>(conv_block / 8);
+        history.state_tile = conv_block % 8;
+        access.publish_final_conv_history(history, row, valid);
+    }
 }
 
 template <class Geometry, class State>
@@ -1448,7 +1514,64 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 8)
     pdl::enter_streaming();
     run_recurrent_sequence<true, FoldEffects>(state, access, coord, valid);
     access.store_final_state(coord, row, state);
+    if (access.fold_conv) { access.publish_final_conv_history(coord, row, valid); }
+}
+
+template <class Geometry, class State>
+__global__ void __launch_bounds__(128, 8)
+    recurrent_fold_conv_only_kernel(const __grid_constant__ FoldAccess<Geometry, State> access) {
+    const std::int32_t batch = static_cast<std::int32_t>(blockIdx.y);
+    const std::int32_t layer = static_cast<std::int32_t>(blockIdx.z);
+    const GdnReplayFoldKernelRow row = access.row_of(batch);
+    const std::int32_t valid         = row.commit_columns;
+    if (valid <= 0) { return; }
+    const std::int32_t tile_block = static_cast<std::int32_t>(blockIdx.x);
+    RecurrentCoordinates coord{};
+    coord.lane       = static_cast<int>(threadIdx.x & 31);
+    coord.warp       = static_cast<int>(threadIdx.x >> 5);
+    coord.batch      = batch;
+    coord.layer      = layer;
+    coord.value_head = static_cast<std::uint32_t>(tile_block / 8);
+    coord.state_tile = tile_block % 8;
     access.publish_final_conv_history(coord, row, valid);
+}
+
+__global__ void stage_deferred_fold_kernel(GdnDeferredFoldDevice* deferred, const std::int32_t* slots,
+                                           const std::int32_t* commit_columns, std::int32_t rows,
+                                           std::int32_t width) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const std::int32_t cur = deferred->cur_bank;
+    if (tid < rows) {
+        const std::int32_t slot = slots[tid];
+        const std::int32_t cols = commit_columns[tid];
+        if (slot >= 0 && slot < kGdnMaxDeferredSlots) {
+            if (cols > 0 && cols <= width) {
+                deferred->pending_cols[slot]  = cols;
+                deferred->pending_row[slot]   = tid;
+                deferred->pending_width[slot] = width;
+                deferred->pending_bank[slot]  = cur;
+            } else {
+                deferred->pending_cols[slot] = 0;
+            }
+        }
+    }
+    __syncwarp();
+    if (tid == 0) { deferred->cur_bank = cur ^ 1; }
+}
+
+__global__ void clear_deferred_fold_kernel(GdnDeferredFoldDevice* deferred, const std::int32_t* slots,
+                                           std::int32_t rows) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < rows) {
+        const std::int32_t slot = slots[tid];
+        if (slot >= 0 && slot < kGdnMaxDeferredSlots) { deferred->pending_cols[slot] = 0; }
+    }
+}
+
+__global__ void reset_deferred_fold_kernel(GdnDeferredFoldDevice* deferred) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < kGdnMaxDeferredSlots) { deferred->pending_cols[tid] = 0; }
+    if (tid == 0) { deferred->cur_bank = 0; }
 }
 
 } // namespace infernix::ops::detail::gated_delta_net

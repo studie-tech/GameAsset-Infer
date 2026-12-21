@@ -145,6 +145,8 @@ struct ForwardVerify {
     Tensor qsa_keys;      // BF16 [Di, W, B, attention layers]: the raw index keys
     const std::int32_t* valid_columns = nullptr; // optional device I32 [B]: live columns (1 + extent) per row
     Tensor tree_rows;     // optional I32 [kSpeculativeTreeRowWords, B]: 2-branch root-fork speculative trees
+    const ops::GdnDeferredFoldDevice* deferred_gdn_fold = nullptr;
+    std::int64_t gdn_record_bank_bytes                  = 0;
 };
 
 // Visual embeddings of a call's image columns (design §19.3.2): they replace those columns' token

@@ -1518,16 +1518,161 @@ __global__ void __launch_bounds__(OmmaShape<G>::kThreads, kOmmaA4RMinBlocks)
                                         static_cast<bf16*>(source.fused_combine_bf16), top_k);
 }
 
+template <class G>
+__global__ void __launch_bounds__(OmmaShape<G>::kThreads, kOmmaA4RMinBlocks)
+    gate_up_omma_a4r_persistent_kernel(const bf16* __restrict__ x, MoeDispatch dispatch, MoeExpertSource source,
+                                       int top_k, const std::uint8_t* const* job_records,
+                                       const std::int32_t* narrow_jobs, const std::int32_t* pass_narrow, int pass_index,
+                                       std::uint16_t* __restrict__ h_plane) {
+    using S = OmmaShape<G>;
+    __shared__ GateUpOmmaA4RShared<G> sm;
+    if (threadIdx.x == 0) {
+        cta_mbarrier_init(&sm.mbar[0], 1);
+        cta_mbarrier_init(&sm.mbar[1], 1);
+    }
+    cta_mbarrier_fence_init();
+    __syncthreads();
+    std::uint32_t mbar_phase = 0U;
+    pdl::wait_for_dependencies();
+    const auto* __restrict__ x_r  = pdl::after_wait_restrict(x);
+    const auto* __restrict__ jr_r = pdl::after_wait_restrict(job_records);
+    const auto* __restrict__ nj_r = pdl::after_wait_restrict(narrow_jobs);
+    const auto* __restrict__ pn_r = pdl::after_wait_restrict(pass_narrow);
+    const int n_begin             = pn_r[pass_index];
+    const int n_count             = pn_r[pass_index + 1] - n_begin;
+    const int total_tasks         = n_count * S::kGateUpSlices;
+    for (int task = static_cast<int>(blockIdx.x); task < total_tasks; task += static_cast<int>(gridDim.x)) {
+        const int job              = nj_r[n_begin + task / S::kGateUpSlices];
+        const int slice            = task % S::kGateUpSlices;
+        const int expert           = dispatch.jobs[job];
+        const std::uint8_t* record = pass_record(PassPhase::All, source, expert, jr_r, job);
+        if (record == nullptr) { continue; }
+        const moe::ExpertScales scales = source.scales[expert];
+        const int first = dispatch.offsets[expert], count = dispatch.offsets[expert + 1] - first;
+        if (count <= 0 || moe::wide_route(count, scales)) { continue; }
+        gate_up_omma_a4r_slice<G>(sm, x_r, dispatch, top_k, record, scales, first, count, slice, h_plane, mbar_phase);
+        fence_reads_before_async_refill();
+        __syncthreads();
+    }
+    pdl::trigger_dependents();
+}
+
+template <class G, bool FusedCombine = false>
+__global__ void __launch_bounds__(OmmaShape<G>::kThreads, kOmmaA4RMinBlocks)
+    down_omma_a4r_persistent_kernel(MoeDispatch dispatch, MoeExpertSource source,
+                                    const std::uint8_t* const* __restrict__ job_records,
+                                    const std::int32_t* __restrict__ narrow_jobs,
+                                    const std::int32_t* __restrict__ pass_narrow, int pass_index,
+                                    const std::uint16_t* h_plane, bf16* __restrict__ outputs, int top_k) {
+    using S = OmmaShape<G>;
+    __shared__ DownOmmaA4RShared<G> sm;
+    if (threadIdx.x == 0) {
+        cta_mbarrier_init(&sm.mbar[0], 1);
+        cta_mbarrier_init(&sm.mbar[1], 1);
+    }
+    cta_mbarrier_fence_init();
+    __syncthreads();
+    std::uint32_t mbar_phase = 0U;
+
+    const int tid         = static_cast<int>(threadIdx.x);
+    const int n_begin     = pass_narrow[pass_index];
+    const int n_count     = pass_narrow[pass_index + 1] - n_begin;
+    const int total_tasks = n_count * S::kDownTiles;
+    const int task0       = static_cast<int>(blockIdx.x);
+
+    bool preloaded0            = false;
+    const std::uint8_t* rec0   = nullptr;
+    int first0 = 0, count0 = 0, tile0 = 0;
+    moe::ExpertScales scales0{};
+    if (task0 < total_tasks) {
+        const int job = narrow_jobs[n_begin + task0 / S::kDownTiles];
+        tile0         = task0 % S::kDownTiles;
+        const int exp = dispatch.jobs[job];
+        rec0          = pass_record(PassPhase::All, source, exp, job_records, job);
+        if (rec0 != nullptr) {
+            scales0 = source.scales[exp];
+            first0  = dispatch.offsets[exp];
+            count0  = dispatch.offsets[exp + 1] - first0;
+            if (count0 <= 0 || moe::wide_route(count0, scales0)) {
+                rec0 = nullptr;
+            } else {
+                if (tid == 0) {
+                    const std::uint8_t* rg_base =
+                        rec0 + G::kGateUpBytes + static_cast<std::size_t>(4 * tile0) * S::kDownRgBytes;
+                    const std::uint64_t weight_policy = l2_evict_first_policy();
+                    cta_mbarrier_arrive_expect_tx(&sm.mbar[0], static_cast<std::uint32_t>(4 * S::kDownWarpStageB));
+#pragma unroll
+                    for (int w = 0; w < S::kWarps; ++w) {
+                        const std::uint8_t* src = rg_base + static_cast<std::size_t>(w) * S::kDownRgBytes;
+                        omma_bulk_load_hinted(sm.w[0][w], src, S::kDownWarpStageB, &sm.mbar[0], weight_policy);
+                    }
+                }
+                preloaded0 = true;
+            }
+        }
+    }
+    pdl::wait_for_dependencies();
+    const auto* __restrict__ h_r = pdl::after_wait_restrict(h_plane);
+    auto* fused_bf16             = static_cast<bf16*>(source.fused_combine_bf16);
+    if (task0 < total_tasks && rec0 != nullptr) {
+        down_omma_a4r_tile<G, FusedCombine>(sm, dispatch, rec0, scales0, first0, count0, tile0, h_r, outputs,
+                                            preloaded0, mbar_phase, source.routing_weights, fused_bf16, top_k);
+        fence_reads_before_async_refill();
+        __syncthreads();
+    }
+    for (int task = task0 + static_cast<int>(gridDim.x); task < total_tasks; task += static_cast<int>(gridDim.x)) {
+        const int job              = narrow_jobs[n_begin + task / S::kDownTiles];
+        const int tile             = task % S::kDownTiles;
+        const int expert           = dispatch.jobs[job];
+        const std::uint8_t* record = pass_record(PassPhase::All, source, expert, job_records, job);
+        if (record == nullptr) { continue; }
+        const moe::ExpertScales scales = source.scales[expert];
+        const int first = dispatch.offsets[expert], count = dispatch.offsets[expert + 1] - first;
+        if (count <= 0 || moe::wide_route(count, scales)) { continue; }
+        down_omma_a4r_tile<G, FusedCombine>(sm, dispatch, record, scales, first, count, tile, h_r, outputs, false,
+                                            mbar_phase, source.routing_weights, fused_bf16, top_k);
+        fence_reads_before_async_refill();
+        __syncthreads();
+    }
+}
+
 // Fast-path two-term OMMA W4A16 narrow decode for Qwen4-35B (uses OMMA FP32 accumulation,
 // omma_rcp_nr reciprocal quantization, and omma_swiglu_bf16; not bit-identical to exact int64
 // canon::a4r_row_output on E2M1 rounding ties).
 void launch_expert_pass_a4r_omma(const bf16* x, const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                                  const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
-                                 std::uint16_t* h_plane, bf16* outputs, cudaStream_t stream, PassPhase phase,
+                                 std::uint16_t* h_plane, const moe::wide::ExpertsWorkspace& layout, int pass_index,
+                                 bool use_persistent, bf16* outputs, cudaStream_t stream, PassPhase phase,
                                  PassPart part) {
     using G                    = moe::Qwen4_35BExperts;
     using S                    = OmmaShape<G>;
     const bool unstaged_direct = source.staging_slots == 0 && source.fetch.request == nullptr && phase == PassPhase::All;
+    if (use_persistent && unstaged_direct && layout.narrow_jobs != nullptr && layout.pass_narrow != nullptr &&
+        pass_index >= 0) {
+        const int persistent_ctas = persistent_omma_sm_count() * kOmmaA4RMinBlocks;
+        if (part != PassPart::Down) {
+            CUDA_CHECK(pdl::launch_with(pdl::Dependency::Programmatic,
+                                        {dim3(persistent_ctas), dim3(S::kThreads), 0, stream},
+                                        gate_up_omma_a4r_persistent_kernel<G>, x, dispatch, source, top_k, job_records,
+                                        layout.narrow_jobs, layout.pass_narrow, pass_index, h_plane));
+            check_launch("A4R OMMA gate/up persistent");
+        }
+        if (part == PassPart::GateUp) { return; }
+        const auto dep = part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic;
+        if (source.fused_combine_bf16 != nullptr && source.routing_weights != nullptr) {
+            CUDA_CHECK(pdl::launch_with(dep, {dim3(persistent_ctas), dim3(S::kThreads), 0, stream},
+                                        down_omma_a4r_persistent_kernel<G, true>, dispatch, source, job_records,
+                                        layout.narrow_jobs, layout.pass_narrow, pass_index,
+                                        static_cast<const std::uint16_t*>(h_plane), outputs, top_k));
+        } else {
+            CUDA_CHECK(pdl::launch_with(dep, {dim3(persistent_ctas), dim3(S::kThreads), 0, stream},
+                                        down_omma_a4r_persistent_kernel<G, false>, dispatch, source, job_records,
+                                        layout.narrow_jobs, layout.pass_narrow, pass_index,
+                                        static_cast<const std::uint16_t*>(h_plane), outputs, top_k));
+        }
+        check_launch("A4R OMMA down persistent");
+        return;
+    }
     if (part != PassPart::Down) {
         const auto gu_dep = unstaged_direct ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized;
         CUDA_CHECK(pdl::launch_with(gu_dep, {dim3(S::kGateUpSlices, jobs), dim3(S::kThreads), 0, stream},

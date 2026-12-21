@@ -96,7 +96,7 @@ const Nvfp4LinearShape kNvfp4N9856K2048{
     nullptr,
     uses_a4,
     launch_nvfp4_a4_pair_r64,
-    52,
+    33,
     nvfp4_linear_a16_gemv_rht16<Geometry, Gemv>};
 
 void launch_nvfp4_n9856_k2048_split(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
@@ -108,7 +108,7 @@ void launch_nvfp4_n9856_k2048_split(const Tensor& x, const Weight& weight, Tenso
          static_cast<__nv_bfloat16*>(k.data), static_cast<__nv_bfloat16*>(v.data),
          static_cast<__nv_bfloat16*>(iq.data), static_cast<__nv_bfloat16*>(ik.data)}};
     if ((allows_a4_residual(policy) || has_route(routes, LinearRoutes::Nvfp4A4Pair)) &&
-        x.ne[1] >= 52 && workspace != nullptr) {
+        x.ne[1] >= 33 && workspace != nullptr) {
         auto scope = workspace->scope();
         static const bool single_term_prefill = [] {
             const char* env = std::getenv("INFERNIX_PREFILL_NVFP4_A4_TERMS");
