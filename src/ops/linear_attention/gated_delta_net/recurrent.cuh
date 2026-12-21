@@ -538,6 +538,7 @@ struct RecordConvAccess {
     std::int64_t gate_bank_stride             = 0;
     std::int32_t layer_index                  = 0;
     std::int32_t record_capacity              = 0;
+    const std::int32_t* valid_columns         = nullptr;
 };
 
 struct DeferredFoldPrevAccess {
@@ -1061,7 +1062,10 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, MaxWidth <= 16 ? 6 : 4)
     __shared__ __align__(16) RecordConvShared<MaxWidth> shared;
     RecordAccess<false, State> record        = access.record;
     const RecurrentCoordinates coord         = record.coordinates();
-    const std::int32_t width                 = record.width;
+    const std::int32_t row_width             = record.width;
+    const std::int32_t width                 = access.valid_columns != nullptr
+                                                 ? min(row_width, max(std::int32_t{1}, access.valid_columns[coord.batch]))
+                                                 : row_width;
     const int thread                         = coord.warp * kWarpSize + coord.lane;
     const std::int64_t C                     = access.conv_channels;
     const std::int64_t key_channels          = static_cast<std::int64_t>(record.heads.H_qk) * kStateDim;
@@ -1109,7 +1113,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, MaxWidth <= 16 ? 6 : 4)
     const ConvChannel kch = load_conv_channel(access.conv_weight, history, C, kc);
     pdl::enter_streaming();
 
-    const __nv_bfloat16* x = access.qkv + static_cast<std::int64_t>(coord.batch) * width * C;
+    const __nv_bfloat16* x = access.qkv + static_cast<std::int64_t>(coord.batch) * row_width * C;
     __nv_bfloat16 q0 = qch.s0, q1 = qch.s1, q2 = qch.s2, k0 = kch.s0, k1 = kch.s1, k2 = kch.s2;
     for (std::int32_t t = 0; t < width; ++t) {
         const __nv_bfloat16 xq  = x[t * C + qc];
@@ -1147,6 +1151,15 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, MaxWidth <= 16 ? 6 : 4)
     __syncthreads();
     const RecordConvSharedAccess<State, MaxWidth> inputs{record, shared, record.scale};
     run_recurrent_sequence<true, RecordEffects>(state, inputs, coord, width);
+    if (width < row_width) {
+        const __nv_bfloat16 zero = __float2bfloat16(0.0f);
+        for (std::int32_t t = width; t < row_width; ++t) {
+            const std::int64_t col = record.column(coord, t);
+            __nv_bfloat16* out_head =
+                record.out + (col * record.heads.H_v + coord.value_head) * kStateDim + coord.state_tile * kBlockDv;
+            if (coord.lane < kBlockDv && coord.warp == 0) { out_head[coord.lane] = zero; }
+        }
+    }
 }
 
 // One step of a verification-tree walk: the column it computes, where its starting state comes

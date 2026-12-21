@@ -48,8 +48,12 @@ namespace infernix::ops::offloaded_moe {
 #endif
 
 // The route of one expert in one call: a function of its column count and its stored scales only.
+INFERNIX_WIDE_HD bool wide_route_n(int columns, const ExpertScales& scales, int max_narrow) {
+    return columns > max_narrow && scales.input_gate == scales.input_up;
+}
+
 INFERNIX_WIDE_HD bool wide_route(int columns, const ExpertScales& scales) {
-    return columns > kMaxColumns && scales.input_gate == scales.input_up;
+    return wide_route_n(columns, scales, kMaxColumns);
 }
 
 // The pitch of frames, staging slots and landings (MoeExpertSource::frame_stride; prefetch slots

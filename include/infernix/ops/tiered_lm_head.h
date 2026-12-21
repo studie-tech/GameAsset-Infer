@@ -67,7 +67,9 @@ struct TieredLmHeadWeights {
 // Outputs match ScreenedCompactOut: ids I32 [cap, T] (cap >= 32), logits FP32 [cap, T], counts I32 [T].
 void tiered_lm_head_compact(const Tensor& x, const Tensor& bf16_head, const Weight& q8_head,
                             const TieredLmHeadWeights& tiered, const ScreenedHeadPolicy& policy, Tensor& ids,
-                            Tensor& logits, Tensor& counts, WorkspaceArena& work, cudaStream_t stream);
+                            Tensor& logits, Tensor& counts, WorkspaceArena& work, cudaStream_t stream,
+                            const std::int32_t* valid_columns = nullptr, std::int32_t batch = 0,
+                            std::int32_t row_width = 0);
 
 // Same Pass-1 + Pass-2 exact rescore over Top-64 candidates, followed by a deterministic Top-16
 // descending sort on the exact rescored logits (matching ops::linear_topk's [16, T] contract for

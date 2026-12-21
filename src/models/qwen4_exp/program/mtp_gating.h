@@ -940,17 +940,18 @@ inline void build_lite_tree_row(ops::SpeculativeTreeRow& row, std::int32_t main_
 // (`row_rates[b][j]`), and round verification cost `cost_fn(w)` at shared width `w`, return
 // the shared cap `best_k` in `[0, max_ext]` maximizing batch-wide expected committed tokens
 // per unit round time. Ties keep the smaller `w` to save verification compute.
-template <class CostFn>
+template <std::size_t MaxK, class CostFn>
 [[nodiscard]] inline std::int32_t choose_dcut_batch_cap(
     std::int32_t batch, std::span<const std::int32_t> row_extents,
-    std::span<const std::array<double, 8>> row_rates, CostFn&& cost_fn) noexcept {
+    std::span<const std::array<double, MaxK>> row_rates, CostFn&& cost_fn) noexcept {
     if (batch <= 0 || row_extents.size() < static_cast<std::size_t>(batch) ||
         row_rates.size() < static_cast<std::size_t>(batch)) {
         return 0;
     }
     std::int32_t max_ext = 0;
+    constexpr std::int32_t kCap = static_cast<std::int32_t>(MaxK);
     for (std::int32_t b = 0; b < batch; ++b) {
-        max_ext = std::max(max_ext, std::clamp(row_extents[b], 0, 8));
+        max_ext = std::max(max_ext, std::clamp(row_extents[b], 0, kCap));
     }
     if (batch <= 1 || max_ext <= 1) { return max_ext; }
     std::int32_t best = 0;
@@ -959,7 +960,7 @@ template <class CostFn>
         double expected_tokens = 0.0;
         for (std::int32_t b = 0; b < batch; ++b) {
             expected_tokens += 1.0;
-            const std::int32_t lim = std::min(std::clamp(row_extents[b], 0, 8), w);
+            const std::int32_t lim = std::min(std::clamp(row_extents[b], 0, kCap), w);
             double reach           = 1.0;
             for (std::int32_t j = 0; j < lim; ++j) {
                 reach *= std::clamp(row_rates[b][static_cast<std::size_t>(j)], 0.0, 1.0);

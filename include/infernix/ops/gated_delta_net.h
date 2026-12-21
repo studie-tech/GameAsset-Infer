@@ -181,7 +181,8 @@ void gated_delta_net_replay_record_conv(const Tensor& qkv, const Tensor& conv_we
                                         bool a_direct, float scale, const Tensor& ssm_states,
                                         const Tensor& initial_state_slots, Tensor& key_record, Tensor& value_record,
                                         Tensor& gate_record, Tensor& out, cudaStream_t stream,
-                                        const GdnDeferredFoldRecordView* deferred = nullptr);
+                                        const GdnDeferredFoldRecordView* deferred = nullptr,
+                                        const std::int32_t* valid_columns = nullptr);
 
 // How the tree form of gated_delta_net_replay_record computes its outputs.
 enum class GdnTreeRecordRoute : std::uint8_t {

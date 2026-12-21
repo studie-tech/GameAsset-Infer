@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace infernix::ops::detail {
@@ -112,7 +113,15 @@ bool q8_a8_problem(std::int32_t n, std::int32_t k) noexcept {
 }
 
 bool q8_a8_admits(std::int32_t n, std::int32_t k, std::int32_t tokens) noexcept {
-    return tokens >= kQ8A8MinTokens && q8_a8_problem(n, k);
+    static const std::int32_t min_tokens = [] {
+        const char* env = std::getenv("INFERNIX_Q8_A8_MIN_TOKENS");
+        if (env != nullptr && env[0] != '\0') {
+            const long v = std::strtol(env, nullptr, 10);
+            if (v >= 16 && v <= 1024) { return static_cast<std::int32_t>(v); }
+        }
+        return kQ8A8MinTokens;
+    }();
+    return tokens >= min_tokens && q8_a8_problem(n, k);
 }
 
 std::size_t q8_a8_workspace_capacity_bytes(std::int32_t n, std::int32_t k, std::int32_t max_tokens) {

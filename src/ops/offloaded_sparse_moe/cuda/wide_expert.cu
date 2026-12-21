@@ -12,6 +12,7 @@
 #include <cuda_bf16.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -19,6 +20,19 @@ namespace infernix::ops::offloaded_moe::wide {
 namespace {
 
 constexpr int kPlanThreads     = 1024;
+
+inline int a4_narrow_max_columns(const MoeExpertSource& source, int tokens) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("INFERNIX_OMMA_MAX16");
+        return env != nullptr && env[0] == '1' && env[1] == '\0';
+    }();
+    if (enabled && source.activation == ExpertActivation::kA4 && source.staging_slots == 0 &&
+        source.fetch.request == nullptr && source.shape.intermediate <= 512 && tokens <= 128) {
+        return 14;
+    }
+    return kMaxColumns;
+}
+
 constexpr int kQuantizeThreads = 256;
 
 std::size_t round256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
@@ -40,7 +54,7 @@ __global__ void __launch_bounds__(kPlanThreads)
                 const std::uint8_t** __restrict__ job_records, std::int32_t* __restrict__ tiles,
                 std::int32_t* __restrict__ pass_tiles, std::int32_t* __restrict__ narrow_jobs,
                 std::int32_t* __restrict__ pass_narrow, std::int32_t* __restrict__ entry_map, int entry_map_ints,
-                bool absorb_narrow_tail = false) {
+                bool absorb_narrow_tail = false, int narrow_max_cols = kMaxColumns) {
     __shared__ int scan[kPlanThreads];
     __shared__ int base;
     __shared__ int narrow_base;
@@ -95,7 +109,7 @@ __global__ void __launch_bounds__(kPlanThreads)
             const bool on_gpu = !tail && (cpu_flags == nullptr || cpu_flags[job] == 0);
             if (!tail) {
                 const ExpertScales sc = source.scales[expert];
-                if (wide_route(columns, sc) ||
+                if (wide_route_n(columns, sc, narrow_max_cols) ||
                     (absorb_narrow_tail && on_gpu && columns > 0 && sc.input_gate == sc.input_up)) {
                     n = (columns + kTileColumns - 1) / kTileColumns;
                 } else if (on_gpu) {
@@ -1074,7 +1088,8 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
                                                 resident_tail_skip ? workspace.cpu_flags : nullptr, workspace.job_records,
                                                 workspace.tiles, workspace.pass_tiles, workspace.narrow_jobs,
                                                 workspace.pass_narrow, map_tokens ? workspace.entry_map : nullptr,
-                                                map_tokens ? entries * 2 : 0, absorb_narrow_tail);
+                                                map_tokens ? entries * 2 : 0, absorb_narrow_tail,
+                                                a4_narrow_max_columns(source, static_cast<int>(x.ne[1])));
     check_launch("plan");
     if (source.activation == ExpertActivation::kA16 && source.wide_a16 == WideA16::kA8) {
         // W4A16 on 8-bit activations: every token's codes are already in the x region (moe_experts encodes them
@@ -1215,7 +1230,8 @@ void prepare_xplane(const Tensor& x, const MoeDispatch& dispatch, const MoeExper
                                                 cpu ? workspace.cpu_flags : nullptr,
                                                 resident_tail_skip ? workspace.cpu_flags : nullptr, workspace.job_records,
                                                 workspace.tiles, workspace.pass_tiles, workspace.narrow_jobs,
-                                                workspace.pass_narrow, workspace.entry_map, entries * 2);
+                                                workspace.pass_narrow, workspace.entry_map, entries * 2, false,
+                                                a4_narrow_max_columns(source, tokens));
     check_launch("plan xplane");
     const int map_blocks = std::max(1, std::min<int>(max_jobs, persistent_ctas()));
     map_entries_kernel<<<map_blocks, kQuantizeThreads, 0, stream>>>(dispatch, workspace.pass_tiles,

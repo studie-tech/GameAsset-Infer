@@ -417,9 +417,14 @@ Parameters::Parameters(const Model& source) : model(source) {
                              output_head_q8->weight.qtype == QType::Q8_G32_FP16;
         const bool ok_bf16 = !output_head_q8 && output_head.data != nullptr && output_head.dtype == DType::BF16;
         if (ok_q8 || ok_bf16) {
+            std::int32_t hot_rows = ops::kTieredLmHeadHotRows;
+            if (const char* henv = std::getenv("INFERNIX_TIERED_HOT_ROWS"); henv != nullptr && henv[0] != '\0') {
+                const long v = std::strtol(henv, nullptr, 10);
+                if (v >= ops::kTieredLmHeadTopK) { hot_rows = static_cast<std::int32_t>(v); }
+            }
             output_head_tiered = ops::build_tiered_lm_head(
                 ok_bf16 ? output_head : Tensor{}, ok_q8 ? output_head_q8->weight : Weight{},
-                static_cast<std::int32_t>(source.resources().public_token_count), nullptr);
+                static_cast<std::int32_t>(source.resources().public_token_count), nullptr, hot_rows);
         }
     }
     final_mixer     = prepare.hc(w.final_mixer);

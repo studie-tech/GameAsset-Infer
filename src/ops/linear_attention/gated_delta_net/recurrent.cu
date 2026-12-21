@@ -282,7 +282,8 @@ void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, 
 void launch_recurrent_record_conv(const RecordConvInputs& inputs, std::int32_t qk_heads, float scale,
                                   const Tensor& ssm_states, const Tensor& initial_state_slots, Tensor& key_record,
                                   Tensor& value_record, Tensor& gate_record, Tensor& out, cudaStream_t stream,
-                                  const GdnDeferredFoldRecordView* deferred) {
+                                  const GdnDeferredFoldRecordView* deferred,
+                                  const std::int32_t* valid_columns) {
     const std::int32_t value_heads = out.ne[1], width = out.ne[2], rows = out.ne[3];
     const auto heads               = head_map::of(qk_heads, value_heads);
     const dim3 grid(static_cast<unsigned>(value_heads), static_cast<unsigned>(rows),
@@ -333,6 +334,7 @@ void launch_recurrent_record_conv(const RecordConvInputs& inputs, std::int32_t q
             deferred != nullptr ? deferred->bank_bytes / static_cast<std::int64_t>(sizeof(uint2)) : 0,
             deferred != nullptr ? deferred->layer_index : 0,
             deferred != nullptr ? deferred->record_capacity : 0,
+            valid_columns,
         };
         const auto dispatch = [&]<int MaxWidth>() {
             if (inputs.a_direct) {

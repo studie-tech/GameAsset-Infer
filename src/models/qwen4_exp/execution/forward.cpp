@@ -181,7 +181,9 @@ void screened_text_head_logits(const Parameters& parameters, const Tensor& x, co
 
 void screened_text_head_compact(const Parameters& parameters, const Tensor& x,
                                 const ops::ScreenedHeadPolicy& policy, const ForwardBatch::ScreenedCompactOut& out,
-                                WorkspaceArena& work, cudaStream_t s) {
+                                WorkspaceArena& work, cudaStream_t s,
+                                const std::int32_t* valid_columns = nullptr, std::int32_t batch = 0,
+                                std::int32_t row_width = 0) {
     if ((!parameters.output_head_screen && !parameters.output_head_tiered) ||
         (parameters.output_head_q8 && parameters.output_head_q8->is_ggml())) {
         throw std::logic_error("Qwen4Exp forward: a screened head round needs the head's screen and a BF16 or Q8 head");
@@ -193,7 +195,7 @@ void screened_text_head_compact(const Parameters& parameters, const Tensor& x,
     if (parameters.output_head_tiered && parameters.output_head_tiered->valid()) {
         if (parameters.output_head_q8) {
             ops::tiered_lm_head_compact(x, Tensor{}, parameters.output_head_q8->weight, *parameters.output_head_tiered,
-                                        policy, ids, logits, counts, work, s);
+                                        policy, ids, logits, counts, work, s, valid_columns, batch, row_width);
         } else {
             ops::tiered_lm_head_compact(x, parameters.output_head, Weight{}, *parameters.output_head_tiered, policy,
                                         ids, logits, counts, work, s);
@@ -845,7 +847,11 @@ void Forward::finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits
     }
     if (batch.screened_compact != nullptr) {
         const ops::ScreenedHeadPolicy policy = screened_policy(/*proposal=*/false, last, s);
-        screened_text_head_compact(parameters_, last, policy, *batch.screened_compact, work_, s);
+        const std::int32_t* vc = (batch.verify != nullptr && batch.logit_columns.ne[0] == batch.batch * batch.width)
+                                     ? batch.verify->valid_columns
+                                     : nullptr;
+        screened_text_head_compact(parameters_, last, policy, *batch.screened_compact, work_, s, vc, batch.batch,
+                                   batch.width);
     } else if (batch.screened_head) {
         const ops::ScreenedHeadPolicy policy = screened_policy(/*proposal=*/false, last, s);
         screened_text_head_logits(parameters_, last, policy, *logits, work_, s);
@@ -1168,7 +1174,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
         ops::gated_delta_net_replay_record_conv(qkv.view({C, Wd, B}), p.convolution, layer.conv, ab.slice(0, 0, NV),
                                                 ab.slice(0, NV, NV), p.a_log, p.dt_bias, g.a_direct, scale,
                                                 layer.recurrent, batch.slots, records.key, records.value, records.gate,
-                                                o_rows, s, deferred_ptr);
+                                                o_rows, s, deferred_ptr, batch.verify->valid_columns);
     } else if (batch.verify != nullptr) {
         // Speculative verification: the convolution and recurrence run from the live states
         // without changing them, and the recurrence's inputs are recorded for the commit fold.

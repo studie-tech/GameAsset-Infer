@@ -73,7 +73,8 @@ struct RecordConvInputs {
 void launch_recurrent_record_conv(const RecordConvInputs& inputs, std::int32_t qk_heads, float scale,
                                   const Tensor& ssm_states, const Tensor& initial_state_slots, Tensor& key_record,
                                   Tensor& value_record, Tensor& gate_record, Tensor& out, cudaStream_t stream,
-                                  const GdnDeferredFoldRecordView* deferred = nullptr);
+                                  const GdnDeferredFoldRecordView* deferred = nullptr,
+                                  const std::int32_t* valid_columns = nullptr);
 
 // Verification-tree replay (see recurrent_tree_walk_kernel; with closed_form,
 // recurrent_tree_closed_form_kernel); valid_columns is required.

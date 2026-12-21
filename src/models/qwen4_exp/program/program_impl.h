@@ -3316,6 +3316,28 @@ public:
                                                          std::span<const std::int32_t>(extents.data(), rows));
                     for (std::int32_t b = 0; b < batch; ++b) {
                         if (!from_ngram_[b] && extents[b] > shared_k) { extents[b] = shared_k; }
+                        if (batch >= 3 && !from_ngram_[b] && kHeteroMinReach > 0.0 && extents[b] > 1) {
+                            const Lane& lane = lanes_[lanes[b]];
+                            const std::int32_t n = extents[b];
+                            const std::span<const float> conf_span(
+                                dflash_confidence_[b].data(), static_cast<std::size_t>(n));
+                            double e_prev = 1.0, reach = 1.0;
+                            std::int32_t keep = 0;
+                            for (std::int32_t j = 0; j < n; ++j) {
+                                const double e_cur = runtime::speculative::expected_draft_tokens(
+                                    lane.dflash_calibration, conf_span, j + 1);
+                                const double delta = std::max(0.0, e_cur - e_prev);
+                                const double rate  = reach > 1e-9 ? std::clamp(delta / reach, 0.0, 1.0) : 0.0;
+                                reach *= rate;
+                                e_prev = e_cur;
+                                if (reach >= kHeteroMinReach || j == 0) {
+                                    keep = j + 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            extents[b] = keep;
+                        }
                     }
                 }
                 for (std::int32_t b = 0; b < batch; ++b) {
@@ -9647,14 +9669,12 @@ private:
     static constexpr double kCostGapRatio  = 3.0;
     // Two-row and multi-row rounds: up to kPairMaxDrafts / kMultiRowMaxDrafts drafts per row, each
     // costing kPairWidthCost plain rounds.
-    static constexpr std::int32_t kPairMaxDraftsCapacity = 8;
-    // DFlash2 pair rounds' drafts per row: 8 on GB10 (2026-10-29, dense8 pp2048+tg128 fp8 KV, c = 2:
-    // 47.9 / 58.8 / 63.6 / 67.9 decode t/s at 2 / 4 / 6 / 8 against MTP's 53.8 - each wider pair still
-    // pays; the proposal's 7 drafts cap the effective width). The 5090 measured 2 (design 19.3.5);
-    // overridable per workload as for kPairMaxDrafts.
+    static constexpr std::int32_t kPairMaxDraftsCapacity       = 8;
+    static constexpr std::int32_t kDFlashPairMaxDraftsCapacity = 15;
+    // DFlash2 pair rounds' drafts per row: up to 15 with block-16 DFlash2 drafters on GB10.
     static inline const std::int32_t kDFlashPairMaxDrafts =
         std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_DFLASH_PAIR_MAX_DRAFTS", 8.0)), 0,
-                   kPairMaxDraftsCapacity);
+                   kDFlashPairMaxDraftsCapacity);
     static inline const std::int32_t kPairMaxDrafts =
         std::clamp(static_cast<std::int32_t>(policy_double("INFERNIX_PAIR_MAX_DRAFTS", 7.0)), 0,
                    kPairMaxDraftsCapacity);
@@ -9678,6 +9698,7 @@ private:
     // on this device; the draft cost replaced the 0.47 the 5090's cost model paid.
     static inline const double kPairWidthCost        = policy_double("INFERNIX_PAIR_WIDTH_COST", 0.16);
     static inline const double kMultiRowWidthCost    = policy_double("INFERNIX_MULTIROW_WIDTH_COST", 0.20);
+    static inline const double kHeteroMinReach       = policy_double("INFERNIX_HETERO_MIN_REACH", 0.0);
     static inline const double kDFlashPairDraftCost =
         policy_double("INFERNIX_PAIR_DRAFT_COST", 0.12);
     static inline const double kDFlashPairProposalCost =
@@ -9832,7 +9853,7 @@ private:
         if (batch <= 0) { return 0; }
         if (batch == 1) { return extents[0]; }
         std::array<std::int32_t, kMaximumConcurrency> dcut_extents{};
-        std::array<std::array<double, 8>, kMaximumConcurrency> dcut_rates{};
+        std::array<std::array<double, kDFlashPairMaxDraftsCapacity>, kMaximumConcurrency> dcut_rates{};
         std::int32_t max_neural_ext = 0;
         std::int32_t max_ngram_ext  = 0;
         for (std::int32_t b = 0; b < batch; ++b) {
@@ -9840,7 +9861,7 @@ private:
                 max_ngram_ext = std::max(max_ngram_ext, extents[b]);
                 continue;
             }
-            const std::int32_t n = std::clamp(extents[b], 0, kPairMaxDraftsCapacity);
+            const std::int32_t n = std::clamp(extents[b], 0, kDFlashPairMaxDraftsCapacity);
             dcut_extents[b]      = n;
             max_neural_ext       = std::max(max_neural_ext, n);
             const Lane& lane     = lanes_[lanes[b]];
@@ -9879,7 +9900,7 @@ private:
         };
         std::int32_t best = choose_dcut_batch_cap(
             batch, std::span<const std::int32_t>(dcut_extents.data(), static_cast<std::size_t>(batch)),
-            std::span<const std::array<double, 8>>(dcut_rates.data(), static_cast<std::size_t>(batch)),
+            std::span<const std::array<double, kDFlashPairMaxDraftsCapacity>>(dcut_rates.data(), static_cast<std::size_t>(batch)),
             cost_fn);
         if (++pair_policy_rounds_ % kProbeInterval == 0) { best = std::min(best + 1, max_neural_ext); }
         return best;
