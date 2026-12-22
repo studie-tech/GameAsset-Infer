@@ -130,7 +130,9 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
         ((reinterpret_cast<std::uintptr_t>(k.data) & (fp8_kv ? 7U : 15U)) == 0) &&
         ((reinterpret_cast<std::uintptr_t>(v.data) & (fp8_kv ? 7U : 15U)) == 0);
 
-    if (aligned_kv && d == dsa_flash_detail::kD && heads == dsa_flash_detail::kH) {
+    if (aligned_kv && d == dsa_flash_detail::kD && heads > 0 &&
+        (heads % dsa_flash_detail::kH == 0)) {
+        const std::int32_t h_groups    = heads / dsa_flash_detail::kH;
         const std::int32_t active_keys = idx != nullptr ? topk : n;
         const std::int32_t max_toks    = batch_split_attention ? 16 : 8;
         const bool use_splitk =
@@ -139,10 +141,10 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
             const std::int32_t max_k_splits = (active_keys + 63) / 64;
             std::int32_t splits;
             if (batch_split_attention) {
-                // Device-aware wave-exact split-K: 48 CTAs (cap 32) on GB10; scales up to 64 splits on B300/GB300.
                 const std::int32_t sms = current_device_sm_count();
                 const std::int32_t max_splits = sms > 64 ? 64 : 32;
-                const std::int32_t wave_splits = std::max<std::int32_t>(2, (sms + tokens - 1) / tokens);
+                const std::int32_t base_ctas = tokens * h_groups;
+                const std::int32_t wave_splits = std::max<std::int32_t>(2, (sms + base_ctas - 1) / base_ctas);
                 splits = std::min<std::int32_t>({max_splits, max_k_splits, wave_splits});
             } else {
                 splits = std::min<std::int32_t>(16, max_k_splits);
@@ -152,7 +154,8 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
             Tensor part_m = workspace->alloc(DType::FP32, {heads, tokens, splits});
             Tensor part_l = workspace->alloc(DType::FP32, {heads, tokens, splits});
             const pdl::LaunchConfig cfg{
-                dim3(static_cast<std::uint32_t>(tokens), static_cast<std::uint32_t>(splits)),
+                dim3(static_cast<std::uint32_t>(tokens), static_cast<std::uint32_t>(splits),
+                     static_cast<std::uint32_t>(h_groups)),
                 dim3(dsa_flash_detail::kThreads), 0, stream};
             auto kernel = fp8_kv ? dsa_flash_mqa_256x16_kernel<true, true>
                                  : dsa_flash_mqa_256x16_kernel<true, false>;
@@ -162,7 +165,7 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
                 idx != nullptr ? static_cast<const std::int32_t*>(idx->data) : nullptr,
                 start_position, static_cast<__nv_bfloat16*>(out.data),
                 static_cast<float*>(part_o.data), static_cast<float*>(part_m.data),
-                static_cast<float*>(part_l.data), tokens, n, topk, splits, scale));
+                static_cast<float*>(part_l.data), heads, tokens, n, topk, splits, scale));
             const pdl::LaunchConfig merge_cfg{
                 dim3(static_cast<std::uint32_t>(tokens), static_cast<std::uint32_t>(heads)),
                 dim3(dsa_flash_detail::kD), 0, stream};
@@ -170,11 +173,12 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
                 pdl::Dependency::Serialized, merge_cfg, dsa_flash_mqa_splitk_merge_kernel,
                 static_cast<const float*>(part_o.data), static_cast<const float*>(part_m.data),
                 static_cast<const float*>(part_l.data),
-                static_cast<__nv_bfloat16*>(out.data), tokens, splits));
+                static_cast<__nv_bfloat16*>(out.data), heads, tokens, splits));
             return;
         }
         const pdl::LaunchConfig cfg{
-            dim3(static_cast<std::uint32_t>(tokens)), dim3(dsa_flash_detail::kThreads), 0, stream};
+            dim3(static_cast<std::uint32_t>(tokens), 1U, static_cast<std::uint32_t>(h_groups)),
+            dim3(dsa_flash_detail::kThreads), 0, stream};
         auto kernel = fp8_kv ? dsa_flash_mqa_256x16_kernel<false, true>
                              : dsa_flash_mqa_256x16_kernel<false, false>;
         CUDA_CHECK(pdl::launch_with(
@@ -182,7 +186,7 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
             static_cast<const __nv_bfloat16*>(q.data), k.data, v.data, ks_ptr, vs_ptr,
             idx != nullptr ? static_cast<const std::int32_t*>(idx->data) : nullptr,
             start_position, static_cast<__nv_bfloat16*>(out.data), nullptr, nullptr, nullptr,
-            tokens, n, topk, 1, scale));
+            heads, tokens, n, topk, 1, scale));
         return;
     }
 

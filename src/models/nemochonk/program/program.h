@@ -44,7 +44,7 @@ struct QuoteImpl;
 struct ResumeStateImpl;
 }  // namespace detail
 
-inline constexpr std::size_t kMaximumConcurrency = 8;
+inline constexpr std::size_t kMaximumConcurrency = 16;
 
 struct PhysicalUsageSnapshot {
     runtime::ContextResourceUsage occupied;

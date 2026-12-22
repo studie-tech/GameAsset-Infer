@@ -164,7 +164,7 @@ std::uint64_t forward_workspace_bytes(const Config& c, std::uint32_t T,
 
     // MoE: the shortcut, the latent routing path, the shared expert, the router pairs, and
     // GPU-grouped prefill scratch (chunked internally at <= 16384 for A4, <= 2048 for BF16).
-    const std::uint64_t moe_chunk_bf16 = std::min<std::uint64_t>(columns, 2048ULL);
+    const std::uint64_t moe_chunk_bf16 = std::min<std::uint64_t>(columns, current_device_sm_count() > 64 ? 8192ULL : 2048ULL);
     const std::uint64_t moe_chunk_a4   = std::min<std::uint64_t>(columns, 16384ULL);
     const std::uint64_t moe_scratch_bf16 =
         moe_chunk_bf16 * static_cast<std::uint64_t>(t.moe.top_k) *
@@ -2068,7 +2068,8 @@ public:
             return false;
         }
         if (rows > 1 && !options.fast_paths.batched_decode) { return false; }
-        if (rows > 4 && !options.fast_paths.mtp_rows) { return false; }
+        const bool large_gpu = current_device_sm_count() > 64;
+        if (rows > 4 && !options.fast_paths.mtp_rows && !(large_gpu && rows <= 8)) { return false; }
 
         std::array<std::uint32_t, kMaximumConcurrency> lane_ids{};
         std::array<execution::SequenceState*, kMaximumConcurrency> st_ptrs{};
@@ -2085,7 +2086,9 @@ public:
         if (rows == 1) {
             if (options.mtp_draft_tokens_auto) { K_cap = std::min<std::uint32_t>(K_cap, 3U); }
         } else if (rows == 2) {
-            K_cap = std::min<std::uint32_t>(K_cap, 2U);
+            K_cap = std::min<std::uint32_t>(K_cap, large_gpu ? 3U : 2U);
+        } else if (rows <= 4) {
+            K_cap = std::min<std::uint32_t>(K_cap, large_gpu ? 2U : 1U);
         } else {
             K_cap = std::min<std::uint32_t>(K_cap, 1U);
         }
@@ -2134,8 +2137,9 @@ public:
             min_rounds >= 8U) {
             // Measured GB10 marginal draft cost c_draft per extra draft step (normalized to K=0):
             // B=1: 17.2 ms -> 22.6 ms at K=3 (c=0.105); B=2: c=0.20; B=3..4: c=0.35; B=5..8: c=0.58.
-            const double c_draft =
-                (rows == 1) ? 0.105 : ((rows == 2) ? 0.20 : ((rows <= 4) ? 0.35 : 0.58));
+            const double c_draft = large_gpu
+                ? ((rows == 1) ? 0.08 : ((rows == 2) ? 0.14 : ((rows <= 4) ? 0.22 : 0.30)))
+                : ((rows == 1) ? 0.105 : ((rows == 2) ? 0.20 : ((rows <= 4) ? 0.35 : 0.58)));
             auto rate_for = [&](std::uint32_t cand_k) -> double {
                 double exp_toks = 0.0;
                 for (std::size_t b = 0; b < rows; ++b) {

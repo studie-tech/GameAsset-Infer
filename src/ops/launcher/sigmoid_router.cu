@@ -41,7 +41,8 @@ void sigmoid_router_launch_impl(const Tensor& x, const Tensor& gate, const Tenso
     const std::int32_t tokens = x.ne[1];
     const bool aligned16 = (reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0) &&
                            (reinterpret_cast<std::uintptr_t>(gate.data) % 16 == 0);
-    if (allow_mma && aligned16 && tokens >= 16 && (k & 31) == 0) {
+    const std::int32_t mma_min_toks = current_device_sm_count() > 64 ? 64 : 16;
+    if (allow_mma && aligned16 && tokens >= mma_min_toks && (k & 31) == 0) {
         const pdl::LaunchConfig scores_cfg{
             dim3(static_cast<std::uint32_t>((experts + 127) / 128),
                  static_cast<std::uint32_t>((tokens + 63) / 64)),

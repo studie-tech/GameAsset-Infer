@@ -21,16 +21,30 @@ void indexer_scores_launch(const Tensor& q, const Tensor& k, const Tensor& wts, 
     const bool aligned_q       = (reinterpret_cast<std::uintptr_t>(q.data) & 15U) == 0;
     const bool aligned_k       = (reinterpret_cast<std::uintptr_t>(k.data) & (fp8_k ? 7U : 15U)) == 0;
 
-    if (aligned_q && aligned_k && head_dim == 128 && heads > 0 && heads <= 4) {
-        const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>((n + 63) / 64),
-                                         static_cast<std::uint32_t>((columns + 3) / 4)),
-                                    dim3(256), 0, stream};
-        auto kernel = fp8_k ? indexer_scores_tc_d128_kernel<true>
-                            : indexer_scores_tc_d128_kernel<false>;
-        CUDA_CHECK(pdl::launch_consumer(cfg, kernel,
-                                        static_cast<const __nv_bfloat16*>(q.data), k.data, ks_ptr,
-                                        static_cast<const __nv_bfloat16*>(wts.data), wts_scale,
-                                        static_cast<float*>(out.data), heads, n, columns));
+    if (aligned_q && aligned_k && head_dim == 128 && heads > 0 && heads <= 8) {
+        if (heads <= 4) {
+            const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>((n + 63) / 64),
+                                             static_cast<std::uint32_t>((columns + 3) / 4)),
+                                        dim3(256), 0, stream};
+            auto kernel = fp8_k ? indexer_scores_tc_d128_kernel<true, 4>
+                                : indexer_scores_tc_d128_kernel<false, 4>;
+            CUDA_CHECK(pdl::launch_consumer(cfg, kernel,
+                                            static_cast<const __nv_bfloat16*>(q.data), k.data,
+                                            ks_ptr, static_cast<const __nv_bfloat16*>(wts.data),
+                                            wts_scale, static_cast<float*>(out.data), heads, n,
+                                            columns));
+        } else {
+            const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>((n + 63) / 64),
+                                             static_cast<std::uint32_t>((columns + 1) / 2)),
+                                        dim3(256), 0, stream};
+            auto kernel = fp8_k ? indexer_scores_tc_d128_kernel<true, 8>
+                                : indexer_scores_tc_d128_kernel<false, 8>;
+            CUDA_CHECK(pdl::launch_consumer(cfg, kernel,
+                                            static_cast<const __nv_bfloat16*>(q.data), k.data,
+                                            ks_ptr, static_cast<const __nv_bfloat16*>(wts.data),
+                                            wts_scale, static_cast<float*>(out.data), heads, n,
+                                            columns));
+        }
         return;
     }
     if (fp8_k) {
@@ -119,12 +133,15 @@ void indexer_scores_gathered_launch(const Tensor& q, const Tensor& k, const Tens
     const bool aligned_q        = (reinterpret_cast<std::uintptr_t>(q.data) & 15U) == 0;
     const bool aligned_k        = (reinterpret_cast<std::uintptr_t>(k.data) & (fp8_k ? 7U : 15U)) == 0;
 
-    if (aligned_q && aligned_k && head_dim == 128 && heads > 0 && heads <= 4) {
+    if (aligned_q && aligned_k && head_dim == 128 && heads > 0 && heads <= 8) {
         const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>((n_cand + 63) / 64),
                                          static_cast<std::uint32_t>(columns)),
                                     dim3(256), 0, stream};
-        auto kernel = fp8_k ? indexer_scores_gathered_tc_d128_kernel<true>
-                            : indexer_scores_gathered_tc_d128_kernel<false>;
+        auto kernel = (heads <= 4)
+            ? (fp8_k ? indexer_scores_gathered_tc_d128_kernel<true, 4>
+                     : indexer_scores_gathered_tc_d128_kernel<false, 4>)
+            : (fp8_k ? indexer_scores_gathered_tc_d128_kernel<true, 8>
+                     : indexer_scores_gathered_tc_d128_kernel<false, 8>);
         CUDA_CHECK(pdl::launch_consumer(
             cfg, kernel, static_cast<const __nv_bfloat16*>(q.data), k.data, ks_ptr,
             static_cast<const __nv_bfloat16*>(wts.data), wts_scale,

@@ -126,7 +126,7 @@ __global__ void __launch_bounds__(kThreads)
 // heads <= 4 (NemoChonk exact geometry). Packs up to 4 consecutive query columns into the 16 M
 // rows of m16n8k16 (4x less K DRAM bandwidth and 4x fewer CTAs with identical FP32 arithmetic!).
 // When kFp8K=true, streams FP8 E4M3FN keys with 2x less DRAM bandwidth and applies k_scales once.
-template <bool kFp8K = false>
+template <bool kFp8K = false, int kMaxHeads = 4>
 __global__ void __launch_bounds__(256, 4)
     indexer_scores_tc_d128_kernel(const __nv_bfloat16* __restrict__ q,
                                   const void* __restrict__ k_raw,
@@ -134,8 +134,10 @@ __global__ void __launch_bounds__(256, 4)
                                   const __nv_bfloat16* __restrict__ wts, float wts_scale,
                                   float* __restrict__ out, std::int32_t heads, std::int32_t n,
                                   std::int32_t columns) {
+    static_assert(kMaxHeads == 4 || kMaxHeads == 8);
+    constexpr std::int32_t kColsPerCta = 16 / kMaxHeads;
     const std::int32_t tok_base = static_cast<std::int32_t>(blockIdx.x) * 64;
-    const std::int32_t t_base   = static_cast<std::int32_t>(blockIdx.y) * 4;
+    const std::int32_t t_base   = static_cast<std::int32_t>(blockIdx.y) * kColsPerCta;
     if (tok_base >= n || t_base >= columns) return;
 
     __shared__ alignas(16) __nv_bfloat16 s_q[16 * 136];
@@ -148,12 +150,12 @@ __global__ void __launch_bounds__(256, 4)
     const std::int32_t lane       = tid & 31;
     const std::int32_t tile_valid = min(64, n - tok_base);
 
-    // Load up to 4 queries x 4 heads = 16 rows into s_q[16, 136] (2 rows per warp).
+    // Load up to kColsPerCta queries x kMaxHeads heads = 16 rows into s_q[16, 136] (2 rows per warp).
 #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
         const std::int32_t row = warp + pass * 8;
-        const std::int32_t qi  = row >> 2;
-        const std::int32_t h   = row & 3;
+        const std::int32_t qi  = (kMaxHeads == 8) ? (row >> 3) : (row >> 2);
+        const std::int32_t h   = (kMaxHeads == 8) ? (row & 7) : (row & 3);
         const std::int32_t t   = t_base + qi;
         uint4* q_dst           = reinterpret_cast<uint4*>(&s_q[row * 136]);
         if (t < columns && h < heads) {
@@ -232,11 +234,18 @@ __global__ void __launch_bounds__(256, 4)
             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
     }
 
-    // s0, s1 belong to row g (query g>>2, head g&3); s2, s3 belong to row g+8 (query 2+(g>>2)).
+    // kMaxHeads==4: rows g (q=g>>2, h=g&3) and g+8 (q=2+(g>>2), h=g&3).
+    // kMaxHeads==8: rows g=0..7 (q=0, h=g) and g+8=8..15 (q=1, h=g).
     float v0 = s_w[g] * fmaxf(s0, 0.0F);
     float v1 = s_w[g] * fmaxf(s1, 0.0F);
     float v2 = s_w[g + 8] * fmaxf(s2, 0.0F);
     float v3 = s_w[g + 8] * fmaxf(s3, 0.0F);
+    if constexpr (kMaxHeads == 8) {
+        v0 += __shfl_xor_sync(0xFFFFFFFFU, v0, 16);
+        v1 += __shfl_xor_sync(0xFFFFFFFFU, v1, 16);
+        v2 += __shfl_xor_sync(0xFFFFFFFFU, v2, 16);
+        v3 += __shfl_xor_sync(0xFFFFFFFFU, v3, 16);
+    }
     v0 += __shfl_xor_sync(0xFFFFFFFFU, v0, 8);
     v0 += __shfl_xor_sync(0xFFFFFFFFU, v0, 4);
     v1 += __shfl_xor_sync(0xFFFFFFFFU, v1, 8);
@@ -245,9 +254,10 @@ __global__ void __launch_bounds__(256, 4)
     v2 += __shfl_xor_sync(0xFFFFFFFFU, v2, 4);
     v3 += __shfl_xor_sync(0xFFFFFFFFU, v3, 8);
     v3 += __shfl_xor_sync(0xFFFFFFFFU, v3, 4);
-    if ((g & 3) == 0) {
-        const std::int32_t q_lo = t_base + (g >> 2);
-        const std::int32_t q_hi = q_lo + 2;
+    const bool is_head0 = (kMaxHeads == 8) ? (g == 0) : ((g & 3) == 0);
+    if (is_head0) {
+        const std::int32_t q_lo = (kMaxHeads == 8) ? t_base : (t_base + (g >> 2));
+        const std::int32_t q_hi = (kMaxHeads == 8) ? (t_base + 1) : (q_lo + 2);
         const std::int32_t k0   = warp * 8 + 2 * t4;
         const std::int32_t k1   = k0 + 1;
         const float ks0         = kFp8K ? s_ks[k0] : 1.0F;
@@ -345,7 +355,7 @@ __global__ void __launch_bounds__(128)
 // Scores pooled query block b against candidate keys expanded from coarse_idx[:, b] (each coarse
 // block expands to group_size tokens) plus the causal tail tokens [pos0 & ~(G-1), pos0).
 // Invalid slots emit NaN so indexer_topk excludes them.
-template <bool kFp8K = false>
+template <bool kFp8K = false, int kMaxHeads = 4>
 __global__ void __launch_bounds__(256, 4)
     indexer_scores_gathered_tc_d128_kernel(const __nv_bfloat16* __restrict__ q,
                                            const void* __restrict__ k_raw,
@@ -356,14 +366,15 @@ __global__ void __launch_bounds__(256, 4)
                                            std::int32_t group_size, float* __restrict__ out,
                                            std::int32_t heads, std::int32_t n,
                                            std::int32_t columns) {
+    static_assert(kMaxHeads == 4 || kMaxHeads == 8);
     const std::int32_t n_cand   = k_coarse * group_size + group_size;
     const std::int32_t c_base   = static_cast<std::int32_t>(blockIdx.x) * 64;
     const std::int32_t b        = static_cast<std::int32_t>(blockIdx.y);
     if (c_base >= n_cand || b >= columns) return;
 
-    __shared__ alignas(16) __nv_bfloat16 s_q[4 * 136];
+    __shared__ alignas(16) __nv_bfloat16 s_q[kMaxHeads * 136];
     __shared__ alignas(16) __nv_bfloat16 s_k[64 * 136];
-    __shared__ float s_w[4];
+    __shared__ float s_w[kMaxHeads];
     __shared__ float s_ks[64];
     __shared__ std::int32_t s_kid[64];
 
@@ -379,7 +390,7 @@ __global__ void __launch_bounds__(256, 4)
     const std::int32_t tail_cnt   = pos0 & gmask;
     const std::int32_t* c_col     = coarse_idx + static_cast<std::int64_t>(k_coarse) * b;
 
-    if (warp < 4) {
+    if (warp < kMaxHeads) {
         if (warp < heads) {
             const uint4* q_src = reinterpret_cast<const uint4*>(
                 q + (static_cast<std::int64_t>(b) * heads + warp) * 128);
@@ -448,7 +459,7 @@ __global__ void __launch_bounds__(256, 4)
 
     const int g     = lane >> 2;
     const int t4    = lane & 3;
-    const int a_row = (lane & 15) < 4 ? (lane & 15) : 0;
+    const int a_row = (lane & 15) < kMaxHeads ? (lane & 15) : 0;
     const int a_col = (lane >> 4) * 8;
     const int b_row = lane & 7;
     const int b_col = ((lane >> 3) & 1) * 8;
@@ -474,13 +485,18 @@ __global__ void __launch_bounds__(256, 4)
             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
     }
 
-    if (g < 4) {
+    if (g < kMaxHeads) {
         float v0 = s_w[g] * fmaxf(s0, 0.0F);
         float v1 = s_w[g] * fmaxf(s1, 0.0F);
-        v0 += __shfl_xor_sync(0x0000FFFFU, v0, 8);
-        v0 += __shfl_xor_sync(0x0000FFFFU, v0, 4);
-        v1 += __shfl_xor_sync(0x0000FFFFU, v1, 8);
-        v1 += __shfl_xor_sync(0x0000FFFFU, v1, 4);
+        constexpr unsigned kMask = (kMaxHeads == 8) ? 0xFFFFFFFFU : 0x0000FFFFU;
+        if constexpr (kMaxHeads == 8) {
+            v0 += __shfl_xor_sync(kMask, v0, 16);
+            v1 += __shfl_xor_sync(kMask, v1, 16);
+        }
+        v0 += __shfl_xor_sync(kMask, v0, 8);
+        v0 += __shfl_xor_sync(kMask, v0, 4);
+        v1 += __shfl_xor_sync(kMask, v1, 8);
+        v1 += __shfl_xor_sync(kMask, v1, 4);
         if (g == 0) {
             const std::int32_t k0      = warp * 8 + 2 * t4;
             const std::int32_t k1      = k0 + 1;

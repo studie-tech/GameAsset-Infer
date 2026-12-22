@@ -55,7 +55,7 @@ void dsa_append_kvi_fused(const Tensor& k_bf16, const Tensor& v_bf16, const Tens
                           Tensor* vs_dst, Tensor* iks_dst, cudaStream_t stream = nullptr);
 
 struct DsaBatchCacheTargets {
-    static constexpr std::int32_t kMaxLanes = 8;
+    static constexpr std::int32_t kMaxLanes = 16;
     void* k_dst[kMaxLanes]{};
     void* v_dst[kMaxLanes]{};
     void* ik_dst[kMaxLanes]{};

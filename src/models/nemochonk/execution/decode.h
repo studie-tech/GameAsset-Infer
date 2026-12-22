@@ -98,7 +98,7 @@ struct DecodeGraph {
 // owning private graph workspace + GDP pointer tables + split-K DSA scratch so multiple cached
 // graphs never collide.
 struct BatchDecodeGraph {
-    static constexpr std::int32_t kMaxLanes = 8;
+    static constexpr std::int32_t kMaxLanes = 16;
 
     struct DsaRecord {
         std::int32_t layer = 0;
@@ -143,7 +143,7 @@ struct BatchDecodeGraph {
 
 // Captured 2-segment CUDA Graph for batched multi-lane MTP draft steps (B <= 8).
 struct MtpStepGraph {
-    static constexpr std::int32_t kMaxLanes = 8;
+    static constexpr std::int32_t kMaxLanes = 16;
 
     const void* params         = nullptr;
     std::int32_t lanes         = 0;

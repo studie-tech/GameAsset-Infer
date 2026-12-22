@@ -1730,7 +1730,7 @@ std::size_t screened_head_workspace_bytes(std::int32_t head_rows, std::int32_t m
 
 template <int Hidden>
 int dispatch_screen_grid(int items, std::int32_t columns) {
-    if constexpr (Hidden == 3072) {
+    if constexpr (Hidden == 3072 || Hidden == 5632) {
         if (columns > 16) { return screen_grid_gmem_x<Hidden>(items); }
         if (columns > 8) { return screen_grid<Hidden, 2, true>(items); }
         return screen_grid<Hidden, 1, true>(items);
@@ -1750,6 +1750,7 @@ int screened_head_screen_grid(std::int32_t head_rows, std::int32_t columns, std:
     if (hidden == 2048) { return dispatch_screen_grid<2048>(items, columns); }
     if (hidden == 2560) { return dispatch_screen_grid<2560>(items, columns); }
     if (hidden == 3072) { return dispatch_screen_grid<3072>(items, columns); }
+    if (hidden == 5632) { return dispatch_screen_grid<5632>(items, columns); }
     throw std::invalid_argument("screened_head screen grid: unsupported hidden dimension");
 }
 

@@ -33,9 +33,32 @@ __device__ __forceinline__ uint4 ld_global_cs_u4_pf(const void* ptr) {
 }
 
 __device__ __forceinline__ float ue8m0_f32(std::uint8_t s) {
-    if (s == 0U) { return __uint_as_float(0x00400000U); }
-    if (s == 255U) { return __uint_as_float(0x7FC00000U); }
-    return __uint_as_float(static_cast<std::uint32_t>(s) << 23);
+    const std::uint32_t bits =
+        (s == 0U) ? 0x00400000U : ((s == 255U) ? 0x7FC00000U : (static_cast<std::uint32_t>(s) << 23));
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ void e2m1_word_to_4bf162(std::uint32_t word, float scale,
+                                                    __nv_bfloat162 (&out)[4]) {
+    unsigned r0, r1, r2, r3;
+    asm("{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+        "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+        "}\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(word));
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&r0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&r1));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&r2));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&r3));
+    out[0] = __floats2bfloat162_rn(f0.x * scale, f0.y * scale);
+    out[1] = __floats2bfloat162_rn(f1.x * scale, f1.y * scale);
+    out[2] = __floats2bfloat162_rn(f2.x * scale, f2.y * scale);
+    out[3] = __floats2bfloat162_rn(f3.x * scale, f3.y * scale);
 }
 
 __device__ __forceinline__ __nv_bfloat162 e2m1_pair_to_bf162(unsigned byte, float scale) {
@@ -271,10 +294,7 @@ __global__ void __launch_bounds__(mxfp4_moe_prefill_detail::kThreads)
             for (int c = 0; c < 2; ++c) {
                 const std::uint32_t word = words[c];
                 __nv_bfloat162 out2[4];
-                out2[0] = e2m1_pair_to_bf162(word, sc);
-                out2[1] = e2m1_pair_to_bf162(word >> 8, sc);
-                out2[2] = e2m1_pair_to_bf162(word >> 16, sc);
-                out2[3] = e2m1_pair_to_bf162(word >> 24, sc);
+                e2m1_word_to_4bf162(word, sc, out2);
                 *reinterpret_cast<uint4*>(&smem_b[st][b_rn][b_half * 16 + c * 8]) =
                     *reinterpret_cast<const uint4*>(out2);
             }

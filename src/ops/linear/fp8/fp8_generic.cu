@@ -11,6 +11,7 @@
 #include "ops/common/math.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/linear/fp8/fp8_a8_plan.h"
+#include "ops/linear/fp8/fp8_a16_codec.cuh"
 #include "ops/linear/fp8/fp8_launch.cuh"
 
 #include <cuda_bf16.h>
@@ -31,6 +32,14 @@ using GenMidBulk =
 using GenBulkG8 =
     Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 3, 1, Fp8MmaRaster::Grouped, 8>,
                            kGb10SplitWaveCtas, 4, 8>;
+using GenA16Tma16x32  = Fp8A16TmaMmaSchedule<16, 32, 1, 2, 4, 2, 128>;
+using GenA16Tma16x64  = Fp8A16TmaMmaSchedule<16, 64, 1, 4, 4, 2, 128>;
+using GenA16Tma16x128 = Fp8A16TmaMmaSchedule<16, 128, 1, 4, 3, 1, 128>;
+using GenB300MidBulk =
+    Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 3, 1>, 148, 4, 8>;
+using GenB300BulkG8 =
+    Fp8A8TmaSplitKSchedule<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 3, 1, Fp8MmaRaster::Grouped, 8>,
+                           148, 4, 8>;
 
 bool eligible_for_tma(QType qtype, std::int32_t n, std::int32_t k, std::int32_t t,
                       DType out_dtype) noexcept {
@@ -39,7 +48,11 @@ bool eligible_for_tma(QType qtype, std::int32_t n, std::int32_t k, std::int32_t 
 }
 
 std::size_t generic_partial_bytes(std::int32_t max_tokens) noexcept {
-    return max_tokens > 192 ? std::max(GenMidBulk::kPartialBytes, GenBulkG8::kPartialBytes) : 0;
+    if (max_tokens <= 192) return 0;
+    if (current_device_sm_count() > 64) {
+        return std::max(GenB300MidBulk::kPartialBytes, GenB300BulkG8::kPartialBytes);
+    }
+    return std::max(GenMidBulk::kPartialBytes, GenBulkG8::kPartialBytes);
 }
 
 // Dynamic-K per-token E4M3 activation quantization (any K % 128 == 0).
@@ -126,11 +139,12 @@ __device__ __forceinline__ float read_scale(const ScaleT* scales, std::int32_t r
 }
 
 __device__ __forceinline__ void decode_fp8x4(std::uint32_t word, float2& lo, float2& hi) {
-    __nv_fp8x2_e4m3 p0, p1;
-    p0.__x = static_cast<std::uint16_t>(word & 0xFFFFU);
-    p1.__x = static_cast<std::uint16_t>(word >> 16);
-    lo     = static_cast<float2>(p0);
-    hi     = static_cast<float2>(p1);
+    // Every finite FP8 E4M3 value (3 mantissa bits) is bit-exact in BF16 (7 mantissa bits);
+    // CUDA 13.2+ executes cvt.rn.bf16x2.e4m3x2 in 1 instruction on sm_103a/sm_120a.
+    const unsigned b0 = fp8_e4m3x2_to_bf16x2_bits(word & 0xFFFFU);
+    const unsigned b1 = fp8_e4m3x2_to_bf16x2_bits(word >> 16);
+    lo                = bf16x2_bits_to_float2(b0);
+    hi                = bf16x2_bits_to_float2(b1);
 }
 
 __device__ __forceinline__ uint4 load_cg_u4(const uint4* ptr) {
@@ -141,21 +155,94 @@ __device__ __forceinline__ uint4 load_cg_u4(const uint4* ptr) {
     return r;
 }
 
+
+template <int Warps, int kR, class ScaleT, class OutT>
+__global__ void __launch_bounds__(Warps * 32)
+    fp8_generic_gemv_t1_nr_kernel(const __nv_bfloat16* __restrict__ x,
+                                  const std::uint8_t* __restrict__ codes,
+                                  const ScaleT* __restrict__ scales, OutT* __restrict__ out,
+                                  std::int32_t N, std::int32_t K) {
+    const std::int32_t lane   = static_cast<std::int32_t>(threadIdx.x & 31);
+    const std::int32_t warp   = static_cast<std::int32_t>(threadIdx.x >> 5);
+    const std::int32_t row0   = (static_cast<std::int32_t>(blockIdx.x) * Warps + warp) * kR;
+    if (row0 >= N) return;
+    const std::int32_t chunks = K >> 4;
+    const uint4* x_u4         = reinterpret_cast<const uint4*>(x);
+    float acc[kR]             = {};
+    const std::uint8_t* rptrs[kR];
+#pragma unroll
+    for (int r = 0; r < kR; ++r) {
+        rptrs[r] = codes + static_cast<std::int64_t>(min(row0 + r, N - 1)) * K;
+    }
+
+    pdl::enter_streaming();
+    for (std::int32_t chunk = lane; chunk < chunks; chunk += 32) {
+        const uint4 x_lo            = __ldg(x_u4 + chunk * 2 + 0);
+        const uint4 x_hi            = __ldg(x_u4 + chunk * 2 + 1);
+        const __nv_bfloat162* xv_lo = reinterpret_cast<const __nv_bfloat162*>(&x_lo);
+        const __nv_bfloat162* xv_hi = reinterpret_cast<const __nv_bfloat162*>(&x_hi);
+        const float2 b0 = __bfloat1622float2(xv_lo[0]), b1 = __bfloat1622float2(xv_lo[1]);
+        const float2 b2 = __bfloat1622float2(xv_lo[2]), b3 = __bfloat1622float2(xv_lo[3]);
+        const float2 b4 = __bfloat1622float2(xv_hi[0]), b5 = __bfloat1622float2(xv_hi[1]);
+        const float2 b6 = __bfloat1622float2(xv_hi[2]), b7 = __bfloat1622float2(xv_hi[3]);
+        uint4 w[kR];
+#pragma unroll
+        for (int r = 0; r < kR; ++r) {
+            w[r] = load_cg_u4(reinterpret_cast<const uint4*>(rptrs[r]) + chunk);
+        }
+#pragma unroll
+        for (int r = 0; r < kR; ++r) {
+            const std::uint32_t* wv = reinterpret_cast<const std::uint32_t*>(&w[r]);
+            float2 a0, a1, a2, a3, a4, a5, a6, a7;
+            decode_fp8x4(wv[0], a0, a1);
+            decode_fp8x4(wv[1], a2, a3);
+            decode_fp8x4(wv[2], a4, a5);
+            decode_fp8x4(wv[3], a6, a7);
+            float v = acc[r];
+            v = fmaf(a0.x, b0.x, fmaf(a0.y, b0.y, v));
+            v = fmaf(a1.x, b1.x, fmaf(a1.y, b1.y, v));
+            v = fmaf(a2.x, b2.x, fmaf(a2.y, b2.y, v));
+            v = fmaf(a3.x, b3.x, fmaf(a3.y, b3.y, v));
+            v = fmaf(a4.x, b4.x, fmaf(a4.y, b4.y, v));
+            v = fmaf(a5.x, b5.x, fmaf(a5.y, b5.y, v));
+            v = fmaf(a6.x, b6.x, fmaf(a6.y, b6.y, v));
+            v = fmaf(a7.x, b7.x, fmaf(a7.y, b7.y, v));
+            acc[r] = v;
+        }
+    }
+    pdl::trigger_dependents();
+
+#pragma unroll
+    for (int r = 0; r < kR; ++r) {
+        const std::int32_t row = row0 + r;
+        const float v          = warp_reduce_sum(acc[r]);
+        if (lane == 0 && row < N) {
+            const float val = v * read_scale(scales, row);
+            if constexpr (std::is_same_v<OutT, float>) {
+                out[row] = val;
+            } else {
+                out[row] = __float2bfloat16_rn(val);
+            }
+        }
+    }
+}
+
 // High-bandwidth skinny GEMV (T <= 8): streams 16 E4M3 codes/lane per step via ld.global.cg,
-// reuses loaded weights across all `Tokens` columns, and keeps 4 independent accumulator chains.
+// decodes each FP8 weight ONCE via 1-cycle Blackwell cvt.rn.bf16x2.e4m3x2, and reuses the decoded
+// weights across all `Tokens` columns with zero register spills.
 template <int Tokens, int Warps, int RowsPerWarp, class ScaleT, class OutT>
 __global__ void __launch_bounds__(Warps * 32)
-    fp8_generic_gemv_kernel(const __nv_bfloat16* x, const std::uint8_t* __restrict__ codes,
+    fp8_generic_gemv_kernel(const __nv_bfloat16* __restrict__ x,
+                            const std::uint8_t* __restrict__ codes,
                             const ScaleT* __restrict__ scales, OutT* __restrict__ out,
                             std::int32_t N, std::int32_t K) {
     const std::int32_t lane   = static_cast<std::int32_t>(threadIdx.x & 31);
     const std::int32_t warp   = static_cast<std::int32_t>(threadIdx.x >> 5);
     const std::int32_t chunks = K >> 4;
     const std::int32_t first  = (static_cast<std::int32_t>(blockIdx.x) * Warps + warp) * RowsPerWarp;
+    constexpr bool kDualAcc   = (Tokens <= 4);
     float s0[RowsPerWarp][Tokens] = {};
-    float s1[RowsPerWarp][Tokens] = {};
-    float s2[RowsPerWarp][Tokens] = {};
-    float s3[RowsPerWarp][Tokens] = {};
+    float s1[RowsPerWarp][kDualAcc ? Tokens : 1] = {};
     const uint4* rows[RowsPerWarp];
 #pragma unroll
     for (int r = 0; r < RowsPerWarp; ++r) {
@@ -168,21 +255,53 @@ __global__ void __launch_bounds__(Warps * 32)
         uint4 w[RowsPerWarp];
 #pragma unroll
         for (int r = 0; r < RowsPerWarp; ++r) { w[r] = load_cg_u4(rows[r] + chunk); }
+
+        if constexpr (RowsPerWarp == 1) {
+            // Hoist weight decode ONCE outside the token loop (4x-8x less decode work).
+            const std::uint32_t* wv = reinterpret_cast<const std::uint32_t*>(&w[0]);
+            float2 a0, a1, a2, a3, a4, a5, a6, a7;
+            decode_fp8x4(wv[0], a0, a1);
+            decode_fp8x4(wv[1], a2, a3);
+            decode_fp8x4(wv[2], a4, a5);
+            decode_fp8x4(wv[3], a6, a7);
 #pragma unroll
-        for (int t = 0; t < Tokens; ++t) {
-            const uint4* x_row = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * K);
-            const uint4 x_lo   = __ldg(x_row + chunk * 2 + 0);
-            const uint4 x_hi   = __ldg(x_row + chunk * 2 + 1);
-            const __nv_bfloat162* xv_lo = reinterpret_cast<const __nv_bfloat162*>(&x_lo);
-            const __nv_bfloat162* xv_hi = reinterpret_cast<const __nv_bfloat162*>(&x_hi);
-            const float2 b0 = __bfloat1622float2(xv_lo[0]);
-            const float2 b1 = __bfloat1622float2(xv_lo[1]);
-            const float2 b2 = __bfloat1622float2(xv_lo[2]);
-            const float2 b3 = __bfloat1622float2(xv_lo[3]);
-            const float2 b4 = __bfloat1622float2(xv_hi[0]);
-            const float2 b5 = __bfloat1622float2(xv_hi[1]);
-            const float2 b6 = __bfloat1622float2(xv_hi[2]);
-            const float2 b7 = __bfloat1622float2(xv_hi[3]);
+            for (int t = 0; t < Tokens; ++t) {
+                const uint4* x_row = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * K);
+                const uint4 x_lo   = __ldg(x_row + chunk * 2 + 0);
+                const uint4 x_hi   = __ldg(x_row + chunk * 2 + 1);
+                const __nv_bfloat162* xv_lo = reinterpret_cast<const __nv_bfloat162*>(&x_lo);
+                const __nv_bfloat162* xv_hi = reinterpret_cast<const __nv_bfloat162*>(&x_hi);
+                const float2 b0 = __bfloat1622float2(xv_lo[0]);
+                const float2 b1 = __bfloat1622float2(xv_lo[1]);
+                const float2 b2 = __bfloat1622float2(xv_lo[2]);
+                const float2 b3 = __bfloat1622float2(xv_lo[3]);
+                const float2 b4 = __bfloat1622float2(xv_hi[0]);
+                const float2 b5 = __bfloat1622float2(xv_hi[1]);
+                const float2 b6 = __bfloat1622float2(xv_hi[2]);
+                const float2 b7 = __bfloat1622float2(xv_hi[3]);
+                if constexpr (kDualAcc) {
+                    float v0 = s0[0][t];
+                    float v1 = s1[0][t];
+                    v0 = fmaf(a0.x, b0.x, fmaf(a2.x, b2.x, fmaf(a4.x, b4.x, fmaf(a6.x, b6.x, v0))));
+                    v1 = fmaf(a0.y, b0.y, fmaf(a2.y, b2.y, fmaf(a4.y, b4.y, fmaf(a6.y, b6.y, v1))));
+                    v0 = fmaf(a1.x, b1.x, fmaf(a3.x, b3.x, fmaf(a5.x, b5.x, fmaf(a7.x, b7.x, v0))));
+                    v1 = fmaf(a1.y, b1.y, fmaf(a3.y, b3.y, fmaf(a5.y, b5.y, fmaf(a7.y, b7.y, v1))));
+                    s0[0][t] = v0;
+                    s1[0][t] = v1;
+                } else {
+                    float v0 = s0[0][t];
+                    v0 = fmaf(a0.x, b0.x, fmaf(a0.y, b0.y, v0));
+                    v0 = fmaf(a1.x, b1.x, fmaf(a1.y, b1.y, v0));
+                    v0 = fmaf(a2.x, b2.x, fmaf(a2.y, b2.y, v0));
+                    v0 = fmaf(a3.x, b3.x, fmaf(a3.y, b3.y, v0));
+                    v0 = fmaf(a4.x, b4.x, fmaf(a4.y, b4.y, v0));
+                    v0 = fmaf(a5.x, b5.x, fmaf(a5.y, b5.y, v0));
+                    v0 = fmaf(a6.x, b6.x, fmaf(a6.y, b6.y, v0));
+                    v0 = fmaf(a7.x, b7.x, fmaf(a7.y, b7.y, v0));
+                    s0[0][t] = v0;
+                }
+            }
+        } else {
 #pragma unroll
             for (int r = 0; r < RowsPerWarp; ++r) {
                 const std::uint32_t* wv = reinterpret_cast<const std::uint32_t*>(&w[r]);
@@ -191,14 +310,43 @@ __global__ void __launch_bounds__(Warps * 32)
                 decode_fp8x4(wv[1], a2, a3);
                 decode_fp8x4(wv[2], a4, a5);
                 decode_fp8x4(wv[3], a6, a7);
-                s0[r][t] = fmaf(a0.x, b0.x, fmaf(a4.x, b4.x, s0[r][t]));
-                s1[r][t] = fmaf(a0.y, b0.y, fmaf(a4.y, b4.y, s1[r][t]));
-                s2[r][t] = fmaf(a1.x, b1.x, fmaf(a5.x, b5.x, s2[r][t]));
-                s3[r][t] = fmaf(a1.y, b1.y, fmaf(a5.y, b5.y, s3[r][t]));
-                s0[r][t] = fmaf(a2.x, b2.x, fmaf(a6.x, b6.x, s0[r][t]));
-                s1[r][t] = fmaf(a2.y, b2.y, fmaf(a6.y, b6.y, s1[r][t]));
-                s2[r][t] = fmaf(a3.x, b3.x, fmaf(a7.x, b7.x, s2[r][t]));
-                s3[r][t] = fmaf(a3.y, b3.y, fmaf(a7.y, b7.y, s3[r][t]));
+#pragma unroll
+                for (int t = 0; t < Tokens; ++t) {
+                    const uint4* x_row = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * K);
+                    const uint4 x_lo   = __ldg(x_row + chunk * 2 + 0);
+                    const uint4 x_hi   = __ldg(x_row + chunk * 2 + 1);
+                    const __nv_bfloat162* xv_lo = reinterpret_cast<const __nv_bfloat162*>(&x_lo);
+                    const __nv_bfloat162* xv_hi = reinterpret_cast<const __nv_bfloat162*>(&x_hi);
+                    const float2 b0 = __bfloat1622float2(xv_lo[0]);
+                    const float2 b1 = __bfloat1622float2(xv_lo[1]);
+                    const float2 b2 = __bfloat1622float2(xv_lo[2]);
+                    const float2 b3 = __bfloat1622float2(xv_lo[3]);
+                    const float2 b4 = __bfloat1622float2(xv_hi[0]);
+                    const float2 b5 = __bfloat1622float2(xv_hi[1]);
+                    const float2 b6 = __bfloat1622float2(xv_hi[2]);
+                    const float2 b7 = __bfloat1622float2(xv_hi[3]);
+                    if constexpr (kDualAcc) {
+                        float v0 = s0[r][t];
+                        float v1 = s1[r][t];
+                        v0 = fmaf(a0.x, b0.x, fmaf(a2.x, b2.x, fmaf(a4.x, b4.x, fmaf(a6.x, b6.x, v0))));
+                        v1 = fmaf(a0.y, b0.y, fmaf(a2.y, b2.y, fmaf(a4.y, b4.y, fmaf(a6.y, b6.y, v1))));
+                        v0 = fmaf(a1.x, b1.x, fmaf(a3.x, b3.x, fmaf(a5.x, b5.x, fmaf(a7.x, b7.x, v0))));
+                        v1 = fmaf(a1.y, b1.y, fmaf(a3.y, b3.y, fmaf(a5.y, b5.y, fmaf(a7.y, b7.y, v1))));
+                        s0[r][t] = v0;
+                        s1[r][t] = v1;
+                    } else {
+                        float v0 = s0[r][t];
+                        v0 = fmaf(a0.x, b0.x, fmaf(a0.y, b0.y, v0));
+                        v0 = fmaf(a1.x, b1.x, fmaf(a1.y, b1.y, v0));
+                        v0 = fmaf(a2.x, b2.x, fmaf(a2.y, b2.y, v0));
+                        v0 = fmaf(a3.x, b3.x, fmaf(a3.y, b3.y, v0));
+                        v0 = fmaf(a4.x, b4.x, fmaf(a4.y, b4.y, v0));
+                        v0 = fmaf(a5.x, b5.x, fmaf(a5.y, b5.y, v0));
+                        v0 = fmaf(a6.x, b6.x, fmaf(a6.y, b6.y, v0));
+                        v0 = fmaf(a7.x, b7.x, fmaf(a7.y, b7.y, v0));
+                        s0[r][t] = v0;
+                    }
+                }
             }
         }
     }
@@ -210,7 +358,7 @@ __global__ void __launch_bounds__(Warps * 32)
         const float s          = row < N ? read_scale(scales, row) : 0.0F;
 #pragma unroll
         for (int t = 0; t < Tokens; ++t) {
-            float v = (s0[r][t] + s1[r][t]) + (s2[r][t] + s3[r][t]);
+            float v = kDualAcc ? (s0[r][t] + s1[r][t]) : s0[r][t];
             v       = warp_reduce_sum(v);
             if (lane == 0 && row < N) {
                 const float val = v * s;
@@ -249,47 +397,35 @@ __global__ void __launch_bounds__(Warps * 32)
 #pragma unroll
         for (int r = 0; r < RowsPerWarp; ++r) { w[r] = load_cg_u4(rows[r] + chunk); }
 #pragma unroll
-        for (int dt = 0; dt < kTileT; ++dt) {
-            const std::int32_t t = t0 + dt;
-            if (t >= T) break;
-            const uint4* x_row = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * K);
-            const uint4 x_lo   = __ldg(x_row + chunk * 2 + 0);
-            const uint4 x_hi   = __ldg(x_row + chunk * 2 + 1);
-            const __nv_bfloat162* xv_lo = reinterpret_cast<const __nv_bfloat162*>(&x_lo);
-            const __nv_bfloat162* xv_hi = reinterpret_cast<const __nv_bfloat162*>(&x_hi);
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            const std::uint32_t* wv = reinterpret_cast<const std::uint32_t*>(&w[r]);
+            float2 a0, a1, a2, a3, a4, a5, a6, a7;
+            decode_fp8x4(wv[0], a0, a1);
+            decode_fp8x4(wv[1], a2, a3);
+            decode_fp8x4(wv[2], a4, a5);
+            decode_fp8x4(wv[3], a6, a7);
 #pragma unroll
-            for (int r = 0; r < RowsPerWarp; ++r) {
-                const std::uint32_t* wv = reinterpret_cast<const std::uint32_t*>(&w[r]);
-                float2 a0, a1, a2, a3, a4, a5, a6, a7;
-                decode_fp8x4(wv[0], a0, a1);
-                decode_fp8x4(wv[1], a2, a3);
-                decode_fp8x4(wv[2], a4, a5);
-                decode_fp8x4(wv[3], a6, a7);
-                const float2 b0 = __bfloat1622float2(xv_lo[0]);
-                const float2 b1 = __bfloat1622float2(xv_lo[1]);
-                const float2 b2 = __bfloat1622float2(xv_lo[2]);
-                const float2 b3 = __bfloat1622float2(xv_lo[3]);
-                const float2 b4 = __bfloat1622float2(xv_hi[0]);
-                const float2 b5 = __bfloat1622float2(xv_hi[1]);
-                const float2 b6 = __bfloat1622float2(xv_hi[2]);
-                const float2 b7 = __bfloat1622float2(xv_hi[3]);
+            for (int dt = 0; dt < kTileT; ++dt) {
+                const std::int32_t t = t0 + dt;
+                if (t >= T) break;
+                const uint4* x_row = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * K);
+                const uint4 x_lo   = __ldg(x_row + chunk * 2 + 0);
+                const uint4 x_hi   = __ldg(x_row + chunk * 2 + 1);
+                const __nv_bfloat162* xv_lo = reinterpret_cast<const __nv_bfloat162*>(&x_lo);
+                const __nv_bfloat162* xv_hi = reinterpret_cast<const __nv_bfloat162*>(&x_hi);
+                const float2 b0 = __bfloat1622float2(xv_lo[0]), b1 = __bfloat1622float2(xv_lo[1]);
+                const float2 b2 = __bfloat1622float2(xv_lo[2]), b3 = __bfloat1622float2(xv_lo[3]);
+                const float2 b4 = __bfloat1622float2(xv_hi[0]), b5 = __bfloat1622float2(xv_hi[1]);
+                const float2 b6 = __bfloat1622float2(xv_hi[2]), b7 = __bfloat1622float2(xv_hi[3]);
                 float acc       = sums[r][dt];
-                acc             = fmaf(a0.x, b0.x, acc);
-                acc             = fmaf(a0.y, b0.y, acc);
-                acc             = fmaf(a1.x, b1.x, acc);
-                acc             = fmaf(a1.y, b1.y, acc);
-                acc             = fmaf(a2.x, b2.x, acc);
-                acc             = fmaf(a2.y, b2.y, acc);
-                acc             = fmaf(a3.x, b3.x, acc);
-                acc             = fmaf(a3.y, b3.y, acc);
-                acc             = fmaf(a4.x, b4.x, acc);
-                acc             = fmaf(a4.y, b4.y, acc);
-                acc             = fmaf(a5.x, b5.x, acc);
-                acc             = fmaf(a5.y, b5.y, acc);
-                acc             = fmaf(a6.x, b6.x, acc);
-                acc             = fmaf(a6.y, b6.y, acc);
-                acc             = fmaf(a7.x, b7.x, acc);
-                acc             = fmaf(a7.y, b7.y, acc);
+                acc             = fmaf(a0.x, b0.x, fmaf(a0.y, b0.y, acc));
+                acc             = fmaf(a1.x, b1.x, fmaf(a1.y, b1.y, acc));
+                acc             = fmaf(a2.x, b2.x, fmaf(a2.y, b2.y, acc));
+                acc             = fmaf(a3.x, b3.x, fmaf(a3.y, b3.y, acc));
+                acc             = fmaf(a4.x, b4.x, fmaf(a4.y, b4.y, acc));
+                acc             = fmaf(a5.x, b5.x, fmaf(a5.y, b5.y, acc));
+                acc             = fmaf(a6.x, b6.x, fmaf(a6.y, b6.y, acc));
+                acc             = fmaf(a7.x, b7.x, fmaf(a7.y, b7.y, acc));
                 sums[r][dt]     = acc;
             }
         }
@@ -320,8 +456,19 @@ template <class ScaleT, class OutT>
 void dispatch_typed(const __nv_bfloat16* x, const std::uint8_t* codes, const ScaleT* scales,
                     OutT* out, std::int32_t N, std::int32_t K, std::int32_t T,
                     cudaStream_t stream) {
-    constexpr int kWarps = 8;
+    const bool large_gpu = current_device_sm_count() > 64;
     if (T == 1) {
+        if (large_gpu) {
+            constexpr int kW1 = 4;
+            constexpr int kR1 = 4;
+            const unsigned grid_x = static_cast<unsigned>((N + kW1 * kR1 - 1) / (kW1 * kR1));
+            const pdl::LaunchConfig cfg{dim3(grid_x), dim3(kW1 * 32), 0, stream};
+            CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                        fp8_generic_gemv_t1_nr_kernel<kW1, kR1, ScaleT, OutT>,
+                                        x, codes, scales, out, N, K));
+            return;
+        }
+        constexpr int kWarps       = 8;
         constexpr int kRowsPerWarp = 4;
         const unsigned grid_x =
             static_cast<unsigned>((N + kWarps * kRowsPerWarp - 1) / (kWarps * kRowsPerWarp));
@@ -331,10 +478,54 @@ void dispatch_typed(const __nv_bfloat16* x, const std::uint8_t* codes, const Sca
                                     x, codes, scales, out, N, K));
         return;
     }
-    constexpr int kRowsPerWarp = 2;
-    const unsigned grid_x =
-        static_cast<unsigned>((N + kWarps * kRowsPerWarp - 1) / (kWarps * kRowsPerWarp));
     if (T <= 8) {
+        if (large_gpu) {
+            constexpr int kW = 4;
+            constexpr int kR = 1;
+            const unsigned grid_x = static_cast<unsigned>((N + kW * kR - 1) / (kW * kR));
+            const pdl::LaunchConfig cfg{dim3(grid_x), dim3(kW * 32), 0, stream};
+            switch (T) {
+            case 2:
+                CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                            fp8_generic_gemv_kernel<2, kW, kR, ScaleT, OutT>,
+                                            x, codes, scales, out, N, K));
+                return;
+            case 3:
+                CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                            fp8_generic_gemv_kernel<3, kW, kR, ScaleT, OutT>,
+                                            x, codes, scales, out, N, K));
+                return;
+            case 4:
+                CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                            fp8_generic_gemv_kernel<4, kW, kR, ScaleT, OutT>,
+                                            x, codes, scales, out, N, K));
+                return;
+            case 5:
+                CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                            fp8_generic_gemv_kernel<5, kW, kR, ScaleT, OutT>,
+                                            x, codes, scales, out, N, K));
+                return;
+            case 6:
+                CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                            fp8_generic_gemv_kernel<6, kW, kR, ScaleT, OutT>,
+                                            x, codes, scales, out, N, K));
+                return;
+            case 7:
+                CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                            fp8_generic_gemv_kernel<7, kW, kR, ScaleT, OutT>,
+                                            x, codes, scales, out, N, K));
+                return;
+            default:
+                CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                            fp8_generic_gemv_kernel<8, kW, kR, ScaleT, OutT>,
+                                            x, codes, scales, out, N, K));
+                return;
+            }
+        }
+        constexpr int kWarps       = 8;
+        constexpr int kRowsPerWarp = 2;
+        const unsigned grid_x =
+            static_cast<unsigned>((N + kWarps * kRowsPerWarp - 1) / (kWarps * kRowsPerWarp));
         const pdl::LaunchConfig cfg{dim3(grid_x), dim3(kWarps * 32), 0, stream};
         switch (T) {
         case 2:
@@ -375,6 +566,20 @@ void dispatch_typed(const __nv_bfloat16* x, const std::uint8_t* codes, const Sca
         }
     }
     const unsigned grid_y = static_cast<unsigned>((T + 7) / 8);
+    if (large_gpu && N <= 512) {
+        constexpr int kWt = 2;
+        constexpr int kRt = 1;
+        const unsigned grid_x = static_cast<unsigned>((N + kWt * kRt - 1) / (kWt * kRt));
+        const pdl::LaunchConfig cfg{dim3(grid_x, grid_y), dim3(kWt * 32), 0, stream};
+        CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                    fp8_generic_tiled_kernel<kWt, kRt, ScaleT, OutT>,
+                                    x, codes, scales, out, N, K, T));
+        return;
+    }
+    constexpr int kWarps       = 8;
+    constexpr int kRowsPerWarp = 2;
+    const unsigned grid_x =
+        static_cast<unsigned>((N + kWarps * kRowsPerWarp - 1) / (kWarps * kRowsPerWarp));
     const pdl::LaunchConfig cfg{dim3(grid_x, grid_y), dim3(kWarps * 32), 0, stream};
     CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg,
                                 fp8_generic_tiled_kernel<kWarps, kRowsPerWarp, ScaleT, OutT>,
@@ -403,6 +608,22 @@ void fp8_generic_launch(const Tensor& x, const Weight& weight, Tensor& out, Line
     const std::int32_t K = weight.k;
     const std::int32_t T = x.ne[1];
 
+    // On datacenter Blackwell (148+ SMs, 6+ TB/s), FP32 GEMV becomes compute-bound at T>=4.
+    // Hardware TMA + BF16 Tensor Core A16 schedules saturate 4.5+ TB/s across T=2..16 with zero
+    // activation quantization loss and flat latency from T=4 through T=16.
+    if (current_device_sm_count() > 64 && weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+        out.dtype == DType::BF16 && T >= 2 && T <= 16 && K >= 128 && (K % 128 == 0) &&
+        N >= 32 && (N % 32 == 0) && (T >= 5 || N > 3072)) {
+        if (N <= 3072 || (N % 64 != 0)) {
+            launch_generic_a16_tma<GenA16Tma16x32>(x, weight, out, stream);
+        } else if (N <= 10240 || (N % 128 != 0)) {
+            launch_generic_a16_tma<GenA16Tma16x64>(x, weight, out, stream);
+        } else {
+            launch_generic_a16_tma<GenA16Tma16x128>(x, weight, out, stream);
+        }
+        return;
+    }
+
     if (eligible_for_tma(weight.qtype, N, K, T, out.dtype)) {
         if (allows_a8(policy) && workspace != nullptr) {
             auto scope         = workspace->scope();
@@ -411,14 +632,23 @@ void fp8_generic_launch(const Tensor& x, const Weight& weight, Tensor& out, Line
                 {dim3(static_cast<unsigned>(T)), dim3(256), 0, stream},
                 fp8_a8_quantize_dynamic_kernel, static_cast<const __nv_bfloat16*>(x.data),
                 scratch.codes, scratch.scales, K));
+            const bool large_gpu = current_device_sm_count() > 64;
             if (T <= 64) {
                 launch_generic_a8_tma<GenTma32x64>(x, weight, out, scratch, stream);
             } else if (T <= 192) {
                 launch_generic_a8_tma<GenTma64x128>(x, weight, out, scratch, stream);
             } else if (T <= 1024) {
-                launch_generic_a8_tma<GenMidBulk>(x, weight, out, scratch, stream);
+                if (large_gpu) {
+                    launch_generic_a8_tma<GenB300MidBulk>(x, weight, out, scratch, stream);
+                } else {
+                    launch_generic_a8_tma<GenMidBulk>(x, weight, out, scratch, stream);
+                }
             } else {
-                launch_generic_a8_tma<GenBulkG8>(x, weight, out, scratch, stream);
+                if (large_gpu) {
+                    launch_generic_a8_tma<GenB300BulkG8>(x, weight, out, scratch, stream);
+                } else {
+                    launch_generic_a8_tma<GenBulkG8>(x, weight, out, scratch, stream);
+                }
             }
             return;
         }

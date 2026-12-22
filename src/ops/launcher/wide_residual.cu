@@ -24,6 +24,15 @@ void wide_residual_read_launch(const Tensor& streams, const Tensor& read_logit, 
                                     static_cast<__nv_bfloat16*>(out.data), streams_count, eps));
         return;
     }
+    if (streams.ne[0] == 5632 && streams_count <= 8) {
+        CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                    wide_residual_read_5632_kernel<kThreads>,
+                                    static_cast<const __nv_bfloat16*>(streams.data),
+                                    static_cast<const __nv_bfloat16*>(read_logit.data),
+                                    static_cast<const __nv_bfloat16*>(weight.data),
+                                    static_cast<__nv_bfloat16*>(out.data), streams_count, eps));
+        return;
+    }
     CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg, wide_residual_read_kernel<kThreads>,
                                     static_cast<const __nv_bfloat16*>(streams.data),
                                     static_cast<const __nv_bfloat16*>(read_logit.data),
@@ -43,6 +52,19 @@ void wide_residual_write_launch(const Tensor& streams, const Tensor& update, con
                                     stream};
         CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg,
                                     wide_residual_write_3072_kernel<kThreads>,
+                                    static_cast<const __nv_bfloat16*>(streams.data),
+                                    static_cast<const __nv_bfloat16*>(update.data),
+                                    static_cast<const __nv_bfloat16*>(write_logit.data),
+                                    static_cast<const __nv_bfloat16*>(retention_logit.data),
+                                    static_cast<__nv_bfloat16*>(out.data), streams_count,
+                                    max_forget));
+        return;
+    }
+    if (h == 5632 && streams_count <= 8) {
+        const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>(tokens)), dim3(kThreads), 0,
+                                    stream};
+        CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, cfg,
+                                    wide_residual_write_5632_kernel<kThreads>,
                                     static_cast<const __nv_bfloat16*>(streams.data),
                                     static_cast<const __nv_bfloat16*>(update.data),
                                     static_cast<const __nv_bfloat16*>(write_logit.data),
@@ -102,6 +124,34 @@ void wide_residual_expand_read2_launch(const Tensor& emb, const Tensor& read_log
             CUDA_CHECK(pdl::launch_with(
                 pdl::Dependency::Serialized, cfg,
                 wide_residual_expand_read2_3072_kernel<kThreads, false>,
+                static_cast<const __nv_bfloat16*>(emb.data),
+                static_cast<const __nv_bfloat16*>(read_logit1.data),
+                static_cast<const __nv_bfloat16*>(weight1.data), nullptr, nullptr,
+                static_cast<__nv_bfloat16*>(streams_out.data),
+                static_cast<__nv_bfloat16*>(read_out1.data), nullptr, streams_count, eps));
+        }
+        return;
+    }
+    if (h == 5632 && streams_count <= 8) {
+        constexpr std::int32_t kThreads = 256;
+        const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>(tokens)), dim3(kThreads), 0,
+                                    stream};
+        if (has_second) {
+            CUDA_CHECK(pdl::launch_with(
+                pdl::Dependency::Serialized, cfg,
+                wide_residual_expand_read2_5632_kernel<kThreads, true>,
+                static_cast<const __nv_bfloat16*>(emb.data),
+                static_cast<const __nv_bfloat16*>(read_logit1.data),
+                static_cast<const __nv_bfloat16*>(weight1.data),
+                static_cast<const __nv_bfloat16*>(read_logit2->data),
+                static_cast<const __nv_bfloat16*>(weight2->data),
+                static_cast<__nv_bfloat16*>(streams_out.data),
+                static_cast<__nv_bfloat16*>(read_out1.data),
+                static_cast<__nv_bfloat16*>(read_out2->data), streams_count, eps));
+        } else {
+            CUDA_CHECK(pdl::launch_with(
+                pdl::Dependency::Serialized, cfg,
+                wide_residual_expand_read2_5632_kernel<kThreads, false>,
                 static_cast<const __nv_bfloat16*>(emb.data),
                 static_cast<const __nv_bfloat16*>(read_logit1.data),
                 static_cast<const __nv_bfloat16*>(weight1.data), nullptr, nullptr,
@@ -172,6 +222,50 @@ void wide_residual_write_read2_launch(const Tensor& streams, const Tensor& updat
                 CUDA_CHECK(pdl::launch_with(
                     pdl::Dependency::Serialized, cfg,
                     wide_residual_write_read2_3072_kernel<kThreads, false, false>, s_in, u_in, wl,
+                    rl, rd1, w1, nullptr, nullptr, nullptr, o1, nullptr, streams_count, max_forget,
+                    eps));
+            }
+        }
+        return;
+    }
+    if (streams.ne[0] == 5632 && streams_count <= 8) {
+        constexpr std::int32_t kThreads = 256;
+        const pdl::LaunchConfig cfg{dim3(static_cast<std::uint32_t>(streams.ne[2])), dim3(kThreads),
+                                    0, stream};
+        const auto* s_in = static_cast<const __nv_bfloat16*>(streams.data);
+        const auto* u_in = static_cast<const __nv_bfloat16*>(update.data);
+        const auto* wl   = static_cast<const __nv_bfloat16*>(write_logit.data);
+        const auto* rl   = static_cast<const __nv_bfloat16*>(retention_logit.data);
+        const auto* rd1  = static_cast<const __nv_bfloat16*>(read_logit1.data);
+        const auto* w1   = static_cast<const __nv_bfloat16*>(weight1.data);
+        const auto* rd2  = has_second ? static_cast<const __nv_bfloat16*>(read_logit2->data) : nullptr;
+        const auto* w2   = has_second ? static_cast<const __nv_bfloat16*>(weight2->data) : nullptr;
+        auto* s_out      = write_out ? static_cast<__nv_bfloat16*>(streams_out->data) : nullptr;
+        auto* o1         = static_cast<__nv_bfloat16*>(read_out1.data);
+        auto* o2         = has_second ? static_cast<__nv_bfloat16*>(read_out2->data) : nullptr;
+        if (write_out) {
+            if (has_second) {
+                CUDA_CHECK(pdl::launch_with(
+                    pdl::Dependency::Serialized, cfg,
+                    wide_residual_write_read2_5632_kernel<kThreads, true, true>, s_in, u_in, wl, rl,
+                    rd1, w1, rd2, w2, s_out, o1, o2, streams_count, max_forget, eps));
+            } else {
+                CUDA_CHECK(pdl::launch_with(
+                    pdl::Dependency::Serialized, cfg,
+                    wide_residual_write_read2_5632_kernel<kThreads, false, true>, s_in, u_in, wl,
+                    rl, rd1, w1, nullptr, nullptr, s_out, o1, nullptr, streams_count, max_forget,
+                    eps));
+            }
+        } else {
+            if (has_second) {
+                CUDA_CHECK(pdl::launch_with(
+                    pdl::Dependency::Serialized, cfg,
+                    wide_residual_write_read2_5632_kernel<kThreads, true, false>, s_in, u_in, wl,
+                    rl, rd1, w1, rd2, w2, nullptr, o1, o2, streams_count, max_forget, eps));
+            } else {
+                CUDA_CHECK(pdl::launch_with(
+                    pdl::Dependency::Serialized, cfg,
+                    wide_residual_write_read2_5632_kernel<kThreads, false, false>, s_in, u_in, wl,
                     rl, rd1, w1, nullptr, nullptr, nullptr, o1, nullptr, streams_count, max_forget,
                     eps));
             }

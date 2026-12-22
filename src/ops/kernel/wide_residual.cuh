@@ -1078,4 +1078,464 @@ __global__ void __launch_bounds__(kThreads)
     }
 }
 
+
+// ============================================================================
+// Vectorized fused wide_residual specializations for H=5632 (NemoChonk-Flash-422B).
+// Uses kThreads=256 with 64-bit uint2 (4 BF16) loads/stores across 6 iterations
+// (5 full iters = 5120 + 1 half-CTA iter = 512 -> exact 5632, 0 register spills).
+// ============================================================================
+template <int kThreads = 256>
+__global__ void __launch_bounds__(kThreads)
+    wide_residual_read_5632_kernel(const __nv_bfloat16* __restrict__ streams,
+                                   const __nv_bfloat16* __restrict__ read_logit,
+                                   const __nv_bfloat16* __restrict__ weight,
+                                   __nv_bfloat16* __restrict__ out, std::int32_t s_count,
+                                   float eps) {
+    constexpr std::int32_t kH = 5632;
+    __shared__ float factors[8];
+    __shared__ float sums[8];
+    const std::int32_t t   = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t tid = static_cast<std::int32_t>(threadIdx.x);
+    if (tid < 8) {
+        factors[tid] = tid < s_count
+                           ? __bfloat162float(__float2bfloat16_rn(
+                                 wide_sigmoid(__bfloat162float(read_logit[tid]))))
+                           : 0.0F;
+    }
+    __syncthreads();
+
+    const __nv_bfloat16* base = streams + static_cast<std::int64_t>(t) * s_count * kH;
+    __nv_bfloat162 cached[12];
+    float local = 0.0F;
+#pragma unroll
+    for (int it = 0; it < 6; ++it) {
+        const std::int32_t i4 = it * (kThreads * 4) + tid * 4;
+        if (it < 5 || i4 < kH) {
+            float m0 = 0.0F, m1 = 0.0F, m2 = 0.0F, m3 = 0.0F;
+            for (std::int32_t s = 0; s < s_count; ++s) {
+                const float f            = factors[s];
+                const uint2 v            = *reinterpret_cast<const uint2*>(base + static_cast<std::int64_t>(s) * kH + i4);
+                const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+                const float2 f0          = __bfloat1622float2(v2[0]);
+                const float2 f1          = __bfloat1622float2(v2[1]);
+                m0                       = fmaf(f, f0.x, m0);
+                m1                       = fmaf(f, f0.y, m1);
+                m2                       = fmaf(f, f1.x, m2);
+                m3                       = fmaf(f, f1.y, m3);
+            }
+            const __nv_bfloat162 p0 = __floats2bfloat162_rn(m0, m1);
+            const __nv_bfloat162 p1 = __floats2bfloat162_rn(m2, m3);
+            cached[it * 2 + 0]      = p0;
+            cached[it * 2 + 1]      = p1;
+            const float2 c0         = __bfloat1622float2(p0);
+            const float2 c1         = __bfloat1622float2(p1);
+            local                   = fmaf(c0.x, c0.x, local);
+            local                   = fmaf(c0.y, c0.y, local);
+            local                   = fmaf(c1.x, c1.x, local);
+            local                   = fmaf(c1.y, c1.y, local);
+        }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local += __shfl_down_sync(0xFFFFFFFFU, local, offset);
+    }
+    if ((tid & 31) == 0) sums[tid >> 5] = local;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0F;
+        for (int w = 0; w < 8; ++w) total += sums[w];
+        sums[0] = rsqrtf(total / static_cast<float>(kH) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = sums[0];
+    __nv_bfloat16* ob   = out + static_cast<std::int64_t>(t) * kH;
+#pragma unroll
+    for (int it = 0; it < 6; ++it) {
+        const std::int32_t i4 = it * (kThreads * 4) + tid * 4;
+        if (it < 5 || i4 < kH) {
+            const uint2 wv           = *reinterpret_cast<const uint2*>(weight + i4);
+            const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+            const float2 fw0         = __bfloat1622float2(wp[0]);
+            const float2 fw1         = __bfloat1622float2(wp[1]);
+            const float2 c0          = __bfloat1622float2(cached[it * 2 + 0]);
+            const float2 c1          = __bfloat1622float2(cached[it * 2 + 1]);
+            __nv_bfloat162 op[2];
+            op[0] = __floats2bfloat162_rn(c0.x * inv_rms * fw0.x, c0.y * inv_rms * fw0.y);
+            op[1] = __floats2bfloat162_rn(c1.x * inv_rms * fw1.x, c1.y * inv_rms * fw1.y);
+            *reinterpret_cast<uint2*>(ob + i4) = *reinterpret_cast<const uint2*>(op);
+        }
+    }
+}
+
+template <int kThreads = 256>
+__global__ void __launch_bounds__(kThreads)
+    wide_residual_write_5632_kernel(const __nv_bfloat16* __restrict__ streams,
+                                    const __nv_bfloat16* __restrict__ update,
+                                    const __nv_bfloat16* __restrict__ write_logit,
+                                    const __nv_bfloat16* __restrict__ retention_logit,
+                                    __nv_bfloat16* __restrict__ out, std::int32_t s_count,
+                                    float max_forget) {
+    constexpr std::int32_t kH = 5632;
+    __shared__ float wf[8];
+    __shared__ float rf[8];
+    const std::int32_t t   = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t tid = static_cast<std::int32_t>(threadIdx.x);
+    if (tid < 8) {
+        if (tid < s_count) {
+            wf[tid] = __bfloat162float(__float2bfloat16_rn(
+                2.0F * wide_sigmoid(__bfloat162float(write_logit[tid]))));
+            rf[tid] = __bfloat162float(__float2bfloat16_rn(
+                1.0F - max_forget * wide_sigmoid(-__bfloat162float(retention_logit[tid]))));
+        } else {
+            wf[tid] = 0.0F;
+            rf[tid] = 1.0F;
+        }
+    }
+    __syncthreads();
+    const __nv_bfloat16* s_in  = streams + static_cast<std::int64_t>(t) * s_count * kH;
+    __nv_bfloat16* s_out       = out + static_cast<std::int64_t>(t) * s_count * kH;
+    const __nv_bfloat16* u_col = update + static_cast<std::int64_t>(t) * kH;
+#pragma unroll
+    for (int it = 0; it < 6; ++it) {
+        const std::int32_t i4 = it * (kThreads * 4) + tid * 4;
+        if (it < 5 || i4 < kH) {
+            const uint2 uv           = *reinterpret_cast<const uint2*>(u_col + i4);
+            const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&uv);
+            const float2 fu0         = __bfloat1622float2(u2[0]);
+            const float2 fu1         = __bfloat1622float2(u2[1]);
+            for (std::int32_t s = 0; s < s_count; ++s) {
+                const float w_f          = wf[s];
+                const float r_f          = rf[s];
+                const std::int64_t off   = static_cast<std::int64_t>(s) * kH + i4;
+                const uint2 xv           = *reinterpret_cast<const uint2*>(s_in + off);
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                const float2 fx0         = __bfloat1622float2(x2[0]);
+                const float2 fx1         = __bfloat1622float2(x2[1]);
+                __nv_bfloat162 y2p[2];
+                y2p[0] = __floats2bfloat162_rn(
+                    __fmaf_rn(fu0.x, w_f, __bfloat162float(__float2bfloat16_rn(fx0.x * r_f))),
+                    __fmaf_rn(fu0.y, w_f, __bfloat162float(__float2bfloat16_rn(fx0.y * r_f))));
+                y2p[1] = __floats2bfloat162_rn(
+                    __fmaf_rn(fu1.x, w_f, __bfloat162float(__float2bfloat16_rn(fx1.x * r_f))),
+                    __fmaf_rn(fu1.y, w_f, __bfloat162float(__float2bfloat16_rn(fx1.y * r_f))));
+                *reinterpret_cast<uint2*>(s_out + off) = *reinterpret_cast<const uint2*>(y2p);
+            }
+        }
+    }
+}
+
+template <int kThreads = 256, bool kSecondRead = false>
+__global__ void __launch_bounds__(kThreads)
+    wide_residual_expand_read2_5632_kernel(const __nv_bfloat16* __restrict__ emb,
+                                           const __nv_bfloat16* __restrict__ read_logit1,
+                                           const __nv_bfloat16* __restrict__ weight1,
+                                           const __nv_bfloat16* __restrict__ read_logit2,
+                                           const __nv_bfloat16* __restrict__ weight2,
+                                           __nv_bfloat16* __restrict__ streams_out,
+                                           __nv_bfloat16* __restrict__ read_out1,
+                                           __nv_bfloat16* __restrict__ read_out2,
+                                           std::int32_t s_count, float eps) {
+    constexpr std::int32_t kH = 5632;
+    __shared__ float rd1[8];
+    __shared__ float rd2[8];
+    __shared__ float sums1[8];
+    __shared__ float sums2[8];
+    const std::int32_t t   = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t tid = static_cast<std::int32_t>(threadIdx.x);
+    if (tid < 8) {
+        if (tid < s_count) {
+            rd1[tid] = __bfloat162float(__float2bfloat16_rn(
+                wide_sigmoid(__bfloat162float(read_logit1[tid]))));
+            if constexpr (kSecondRead) {
+                rd2[tid] = __bfloat162float(__float2bfloat16_rn(
+                    wide_sigmoid(__bfloat162float(read_logit2[tid]))));
+            }
+        } else {
+            rd1[tid] = 0.0F;
+            if constexpr (kSecondRead) rd2[tid] = 0.0F;
+        }
+    }
+    __syncthreads();
+    const __nv_bfloat16* e_col = emb + static_cast<std::int64_t>(t) * kH;
+    __nv_bfloat16* s_out       = streams_out + static_cast<std::int64_t>(t) * s_count * kH;
+    __nv_bfloat162 cached1[12];
+    __nv_bfloat162 cached2[12];
+    float local1 = 0.0F;
+    float local2 = 0.0F;
+#pragma unroll
+    for (int it = 0; it < 6; ++it) {
+        const std::int32_t i4 = it * (kThreads * 4) + tid * 4;
+        if (it < 5 || i4 < kH) {
+            const uint2 ev           = *reinterpret_cast<const uint2*>(e_col + i4);
+            const __nv_bfloat162* e2 = reinterpret_cast<const __nv_bfloat162*>(&ev);
+            const float2 fe0         = __bfloat1622float2(e2[0]);
+            const float2 fe1         = __bfloat1622float2(e2[1]);
+            float m1_0 = 0.0F, m1_1 = 0.0F, m1_2 = 0.0F, m1_3 = 0.0F;
+            float m2_0 = 0.0F, m2_1 = 0.0F, m2_2 = 0.0F, m2_3 = 0.0F;
+            for (std::int32_t s = 0; s < s_count; ++s) {
+                *reinterpret_cast<uint2*>(s_out + static_cast<std::int64_t>(s) * kH + i4) = ev;
+                const float f1 = rd1[s];
+                m1_0           = fmaf(f1, fe0.x, m1_0);
+                m1_1           = fmaf(f1, fe0.y, m1_1);
+                m1_2           = fmaf(f1, fe1.x, m1_2);
+                m1_3           = fmaf(f1, fe1.y, m1_3);
+                if constexpr (kSecondRead) {
+                    const float f2 = rd2[s];
+                    m2_0           = fmaf(f2, fe0.x, m2_0);
+                    m2_1           = fmaf(f2, fe0.y, m2_1);
+                    m2_2           = fmaf(f2, fe1.x, m2_2);
+                    m2_3           = fmaf(f2, fe1.y, m2_3);
+                }
+            }
+            const __nv_bfloat162 p1_0 = __floats2bfloat162_rn(m1_0, m1_1);
+            const __nv_bfloat162 p1_1 = __floats2bfloat162_rn(m1_2, m1_3);
+            cached1[it * 2 + 0]       = p1_0;
+            cached1[it * 2 + 1]       = p1_1;
+            const float2 c1_0         = __bfloat1622float2(p1_0);
+            const float2 c1_1         = __bfloat1622float2(p1_1);
+            local1                    = fmaf(c1_0.x, c1_0.x, local1);
+            local1                    = fmaf(c1_0.y, c1_0.y, local1);
+            local1                    = fmaf(c1_1.x, c1_1.x, local1);
+            local1                    = fmaf(c1_1.y, c1_1.y, local1);
+            if constexpr (kSecondRead) {
+                const __nv_bfloat162 p2_0 = __floats2bfloat162_rn(m2_0, m2_1);
+                const __nv_bfloat162 p2_1 = __floats2bfloat162_rn(m2_2, m2_3);
+                cached2[it * 2 + 0]       = p2_0;
+                cached2[it * 2 + 1]       = p2_1;
+                const float2 c2_0         = __bfloat1622float2(p2_0);
+                const float2 c2_1         = __bfloat1622float2(p2_1);
+                local2                    = fmaf(c2_0.x, c2_0.x, local2);
+                local2                    = fmaf(c2_0.y, c2_0.y, local2);
+                local2                    = fmaf(c2_1.x, c2_1.x, local2);
+                local2                    = fmaf(c2_1.y, c2_1.y, local2);
+            }
+        }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local1 += __shfl_down_sync(0xFFFFFFFFU, local1, offset);
+        if constexpr (kSecondRead) { local2 += __shfl_down_sync(0xFFFFFFFFU, local2, offset); }
+    }
+    if ((tid & 31) == 0) {
+        sums1[tid >> 5] = local1;
+        if constexpr (kSecondRead) { sums2[tid >> 5] = local2; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float tot1 = 0.0F;
+        for (int w = 0; w < 8; ++w) tot1 += sums1[w];
+        sums1[0] = rsqrtf(tot1 / static_cast<float>(kH) + eps);
+        if constexpr (kSecondRead) {
+            float tot2 = 0.0F;
+            for (int w = 0; w < 8; ++w) tot2 += sums2[w];
+            sums2[0] = rsqrtf(tot2 / static_cast<float>(kH) + eps);
+        }
+    }
+    __syncthreads();
+    const float inv_rms1   = sums1[0];
+    const float inv_rms2   = kSecondRead ? sums2[0] : 0.0F;
+    __nv_bfloat16* o1_base = read_out1 + static_cast<std::int64_t>(t) * kH;
+    __nv_bfloat16* o2_base = kSecondRead ? (read_out2 + static_cast<std::int64_t>(t) * kH) : nullptr;
+#pragma unroll
+    for (int it = 0; it < 6; ++it) {
+        const std::int32_t i4 = it * (kThreads * 4) + tid * 4;
+        if (it < 5 || i4 < kH) {
+            const uint2 wv1           = *reinterpret_cast<const uint2*>(weight1 + i4);
+            const __nv_bfloat162* w1p = reinterpret_cast<const __nv_bfloat162*>(&wv1);
+            const float2 fw1_0        = __bfloat1622float2(w1p[0]);
+            const float2 fw1_1        = __bfloat1622float2(w1p[1]);
+            const float2 c1_0         = __bfloat1622float2(cached1[it * 2 + 0]);
+            const float2 c1_1         = __bfloat1622float2(cached1[it * 2 + 1]);
+            __nv_bfloat162 o1p[2];
+            o1p[0] = __floats2bfloat162_rn(c1_0.x * inv_rms1 * fw1_0.x, c1_0.y * inv_rms1 * fw1_0.y);
+            o1p[1] = __floats2bfloat162_rn(c1_1.x * inv_rms1 * fw1_1.x, c1_1.y * inv_rms1 * fw1_1.y);
+            *reinterpret_cast<uint2*>(o1_base + i4) = *reinterpret_cast<const uint2*>(o1p);
+            if constexpr (kSecondRead) {
+                const uint2 wv2           = *reinterpret_cast<const uint2*>(weight2 + i4);
+                const __nv_bfloat162* w2p = reinterpret_cast<const __nv_bfloat162*>(&wv2);
+                const float2 fw2_0        = __bfloat1622float2(w2p[0]);
+                const float2 fw2_1        = __bfloat1622float2(w2p[1]);
+                const float2 c2_0         = __bfloat1622float2(cached2[it * 2 + 0]);
+                const float2 c2_1         = __bfloat1622float2(cached2[it * 2 + 1]);
+                __nv_bfloat162 o2p[2];
+                o2p[0] = __floats2bfloat162_rn(c2_0.x * inv_rms2 * fw2_0.x, c2_0.y * inv_rms2 * fw2_0.y);
+                o2p[1] = __floats2bfloat162_rn(c2_1.x * inv_rms2 * fw2_1.x, c2_1.y * inv_rms2 * fw2_1.y);
+                *reinterpret_cast<uint2*>(o2_base + i4) = *reinterpret_cast<const uint2*>(o2p);
+            }
+        }
+    }
+}
+
+template <int kThreads = 256, bool kSecondRead = false, bool kWriteOut = true>
+__global__ void __launch_bounds__(kThreads)
+    wide_residual_write_read2_5632_kernel(const __nv_bfloat16* __restrict__ streams,
+                                          const __nv_bfloat16* __restrict__ update,
+                                          const __nv_bfloat16* __restrict__ write_logit,
+                                          const __nv_bfloat16* __restrict__ retention_logit,
+                                          const __nv_bfloat16* __restrict__ read_logit1,
+                                          const __nv_bfloat16* __restrict__ weight1,
+                                          const __nv_bfloat16* __restrict__ read_logit2,
+                                          const __nv_bfloat16* __restrict__ weight2,
+                                          __nv_bfloat16* __restrict__ streams_out,
+                                          __nv_bfloat16* __restrict__ read_out1,
+                                          __nv_bfloat16* __restrict__ read_out2,
+                                          std::int32_t s_count, float max_forget, float eps) {
+    constexpr std::int32_t kH = 5632;
+    __shared__ float wf[8];
+    __shared__ float rf[8];
+    __shared__ float rd1[8];
+    __shared__ float rd2[8];
+    __shared__ float sums1[8];
+    __shared__ float sums2[8];
+    const std::int32_t t   = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t tid = static_cast<std::int32_t>(threadIdx.x);
+    if (tid < 8) {
+        if (tid < s_count) {
+            wf[tid] = __bfloat162float(__float2bfloat16_rn(
+                2.0F * wide_sigmoid(__bfloat162float(write_logit[tid]))));
+            rf[tid] = __bfloat162float(__float2bfloat16_rn(
+                1.0F - max_forget * wide_sigmoid(-__bfloat162float(retention_logit[tid]))));
+            rd1[tid] = __bfloat162float(__float2bfloat16_rn(
+                wide_sigmoid(__bfloat162float(read_logit1[tid]))));
+            if constexpr (kSecondRead) {
+                rd2[tid] = __bfloat162float(__float2bfloat16_rn(
+                    wide_sigmoid(__bfloat162float(read_logit2[tid]))));
+            }
+        } else {
+            wf[tid]  = 0.0F;
+            rf[tid]  = 1.0F;
+            rd1[tid] = 0.0F;
+            if constexpr (kSecondRead) rd2[tid] = 0.0F;
+        }
+    }
+    __syncthreads();
+
+    const __nv_bfloat16* s_in  = streams + static_cast<std::int64_t>(t) * s_count * kH;
+    __nv_bfloat16* s_out =
+        kWriteOut ? (streams_out + static_cast<std::int64_t>(t) * s_count * kH) : nullptr;
+    const __nv_bfloat16* u_col = update + static_cast<std::int64_t>(t) * kH;
+
+    __nv_bfloat162 cached1[12];
+    __nv_bfloat162 cached2[12];
+    float local1 = 0.0F;
+    float local2 = 0.0F;
+#pragma unroll
+    for (int it = 0; it < 6; ++it) {
+        const std::int32_t i4 = it * (kThreads * 4) + tid * 4;
+        if (it < 5 || i4 < kH) {
+            const uint2 uv           = *reinterpret_cast<const uint2*>(u_col + i4);
+            const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&uv);
+            const float2 fu0         = __bfloat1622float2(u2[0]);
+            const float2 fu1         = __bfloat1622float2(u2[1]);
+            float m1_0 = 0.0F, m1_1 = 0.0F, m1_2 = 0.0F, m1_3 = 0.0F;
+            float m2_0 = 0.0F, m2_1 = 0.0F, m2_2 = 0.0F, m2_3 = 0.0F;
+            for (std::int32_t s = 0; s < s_count; ++s) {
+                const float w_f          = wf[s];
+                const float r_f          = rf[s];
+                const float r_d1         = rd1[s];
+                const std::int64_t off   = static_cast<std::int64_t>(s) * kH + i4;
+                const uint2 xv           = *reinterpret_cast<const uint2*>(s_in + off);
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                const float2 fx0         = __bfloat1622float2(x2[0]);
+                const float2 fx1         = __bfloat1622float2(x2[1]);
+                const __nv_bfloat162 y2p0 = __floats2bfloat162_rn(
+                    __fmaf_rn(fu0.x, w_f, __bfloat162float(__float2bfloat16_rn(fx0.x * r_f))),
+                    __fmaf_rn(fu0.y, w_f, __bfloat162float(__float2bfloat16_rn(fx0.y * r_f))));
+                const __nv_bfloat162 y2p1 = __floats2bfloat162_rn(
+                    __fmaf_rn(fu1.x, w_f, __bfloat162float(__float2bfloat16_rn(fx1.x * r_f))),
+                    __fmaf_rn(fu1.y, w_f, __bfloat162float(__float2bfloat16_rn(fx1.y * r_f))));
+                if constexpr (kWriteOut) {
+                    __nv_bfloat162 y2p[2]                  = {y2p0, y2p1};
+                    *reinterpret_cast<uint2*>(s_out + off) = *reinterpret_cast<const uint2*>(y2p);
+                }
+                const float2 fy0 = __bfloat1622float2(y2p0);
+                const float2 fy1 = __bfloat1622float2(y2p1);
+                m1_0             = fmaf(r_d1, fy0.x, m1_0);
+                m1_1             = fmaf(r_d1, fy0.y, m1_1);
+                m1_2             = fmaf(r_d1, fy1.x, m1_2);
+                m1_3             = fmaf(r_d1, fy1.y, m1_3);
+                if constexpr (kSecondRead) {
+                    const float r_d2 = rd2[s];
+                    m2_0             = fmaf(r_d2, fy0.x, m2_0);
+                    m2_1             = fmaf(r_d2, fy0.y, m2_1);
+                    m2_2             = fmaf(r_d2, fy1.x, m2_2);
+                    m2_3             = fmaf(r_d2, fy1.y, m2_3);
+                }
+            }
+            const __nv_bfloat162 p1_0 = __floats2bfloat162_rn(m1_0, m1_1);
+            const __nv_bfloat162 p1_1 = __floats2bfloat162_rn(m1_2, m1_3);
+            cached1[it * 2 + 0]       = p1_0;
+            cached1[it * 2 + 1]       = p1_1;
+            const float2 c1_0         = __bfloat1622float2(p1_0);
+            const float2 c1_1         = __bfloat1622float2(p1_1);
+            local1                    = fmaf(c1_0.x, c1_0.x, local1);
+            local1                    = fmaf(c1_0.y, c1_0.y, local1);
+            local1                    = fmaf(c1_1.x, c1_1.x, local1);
+            local1                    = fmaf(c1_1.y, c1_1.y, local1);
+            if constexpr (kSecondRead) {
+                const __nv_bfloat162 p2_0 = __floats2bfloat162_rn(m2_0, m2_1);
+                const __nv_bfloat162 p2_1 = __floats2bfloat162_rn(m2_2, m2_3);
+                cached2[it * 2 + 0]       = p2_0;
+                cached2[it * 2 + 1]       = p2_1;
+                const float2 c2_0         = __bfloat1622float2(p2_0);
+                const float2 c2_1         = __bfloat1622float2(p2_1);
+                local2                    = fmaf(c2_0.x, c2_0.x, local2);
+                local2                    = fmaf(c2_0.y, c2_0.y, local2);
+                local2                    = fmaf(c2_1.x, c2_1.x, local2);
+                local2                    = fmaf(c2_1.y, c2_1.y, local2);
+            }
+        }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        local1 += __shfl_down_sync(0xFFFFFFFFU, local1, offset);
+        if constexpr (kSecondRead) { local2 += __shfl_down_sync(0xFFFFFFFFU, local2, offset); }
+    }
+    if ((tid & 31) == 0) {
+        sums1[tid >> 5] = local1;
+        if constexpr (kSecondRead) { sums2[tid >> 5] = local2; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float tot1 = 0.0F;
+        for (int w = 0; w < 8; ++w) tot1 += sums1[w];
+        sums1[0] = rsqrtf(tot1 / static_cast<float>(kH) + eps);
+        if constexpr (kSecondRead) {
+            float tot2 = 0.0F;
+            for (int w = 0; w < 8; ++w) tot2 += sums2[w];
+            sums2[0] = rsqrtf(tot2 / static_cast<float>(kH) + eps);
+        }
+    }
+    __syncthreads();
+    const float inv_rms1   = sums1[0];
+    const float inv_rms2   = kSecondRead ? sums2[0] : 0.0F;
+    __nv_bfloat16* o1_base = read_out1 + static_cast<std::int64_t>(t) * kH;
+    __nv_bfloat16* o2_base = kSecondRead ? (read_out2 + static_cast<std::int64_t>(t) * kH) : nullptr;
+#pragma unroll
+    for (int it = 0; it < 6; ++it) {
+        const std::int32_t i4 = it * (kThreads * 4) + tid * 4;
+        if (it < 5 || i4 < kH) {
+            const uint2 wv1           = *reinterpret_cast<const uint2*>(weight1 + i4);
+            const __nv_bfloat162* w1p = reinterpret_cast<const __nv_bfloat162*>(&wv1);
+            const float2 fw1_0        = __bfloat1622float2(w1p[0]);
+            const float2 fw1_1        = __bfloat1622float2(w1p[1]);
+            const float2 c1_0         = __bfloat1622float2(cached1[it * 2 + 0]);
+            const float2 c1_1         = __bfloat1622float2(cached1[it * 2 + 1]);
+            __nv_bfloat162 o1p[2];
+            o1p[0] = __floats2bfloat162_rn(c1_0.x * inv_rms1 * fw1_0.x, c1_0.y * inv_rms1 * fw1_0.y);
+            o1p[1] = __floats2bfloat162_rn(c1_1.x * inv_rms1 * fw1_1.x, c1_1.y * inv_rms1 * fw1_1.y);
+            *reinterpret_cast<uint2*>(o1_base + i4) = *reinterpret_cast<const uint2*>(o1p);
+            if constexpr (kSecondRead) {
+                const uint2 wv2           = *reinterpret_cast<const uint2*>(weight2 + i4);
+                const __nv_bfloat162* w2p = reinterpret_cast<const __nv_bfloat162*>(&wv2);
+                const float2 fw2_0        = __bfloat1622float2(w2p[0]);
+                const float2 fw2_1        = __bfloat1622float2(w2p[1]);
+                const float2 c2_0         = __bfloat1622float2(cached2[it * 2 + 0]);
+                const float2 c2_1         = __bfloat1622float2(cached2[it * 2 + 1]);
+                __nv_bfloat162 o2p[2];
+                o2p[0] = __floats2bfloat162_rn(c2_0.x * inv_rms2 * fw2_0.x, c2_0.y * inv_rms2 * fw2_0.y);
+                o2p[1] = __floats2bfloat162_rn(c2_1.x * inv_rms2 * fw2_1.x, c2_1.y * inv_rms2 * fw2_1.y);
+                *reinterpret_cast<uint2*>(o2_base + i4) = *reinterpret_cast<const uint2*>(o2p);
+            }
+        }
+    }
+}
+
 } // namespace infernix::ops

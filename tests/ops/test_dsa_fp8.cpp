@@ -765,8 +765,12 @@ INFERNIX_OP_TEST(dsa_fp8) {
     check_indexer_fp8(4, 128, 513, 1);
     check_indexer_fp8(4, 128, 1029, 4);
     check_indexer_fp8(4, 128, 1029, 17);
+    check_indexer_fp8(8, 128, 513, 1);
+    check_indexer_fp8(8, 128, 1029, 2);
+    check_indexer_fp8(8, 128, 1029, 17);
     check_indexer_fp8(4, 64, 129, 5);
     check_indexer_pool_and_hier(4, 128, 512, 35, 259, 64);
+    check_indexer_pool_and_hier(8, 128, 512, 35, 259, 64);
     check_indexer_pool_and_hier(4, 128, 256, 20, 44, 64);
     check_qsa_prepare_fused();
     check_indexer_topk_radix();
@@ -774,6 +778,8 @@ INFERNIX_OP_TEST(dsa_fp8) {
     check_dsa_attn_fp8(256, 16, 256, 4, 256, false);
     check_dsa_attn_fp8(256, 16, 513, 4, 128, true);
     check_dsa_attn_fp8(256, 16, 513, 16, 128, true);
+    check_dsa_attn_fp8(256, 32, 513, 4, 128, true);
+    check_dsa_attn_fp8(256, 32, 513, 16, 128, true);
     check_dsa_attn_fp8(64, 4, 65, 3, 32, true);
     std::printf("PASS: test_dsa_fp8\n");
     return 0;

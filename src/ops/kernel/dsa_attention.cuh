@@ -483,12 +483,13 @@ __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
                                 float* __restrict__ part_o,
                                 float* __restrict__ part_m,
                                 float* __restrict__ part_l,
-                                std::int32_t tokens, std::int32_t n,
+                                std::int32_t heads, std::int32_t tokens, std::int32_t n,
                                 std::int32_t topk, std::int32_t splits,
                                 float scale) {
     using namespace dsa_flash_detail;
-    const std::int32_t t    = static_cast<std::int32_t>(blockIdx.x);
-    const std::int32_t s_id = kSplitK ? static_cast<std::int32_t>(blockIdx.y) : 0;
+    const std::int32_t t      = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t s_id   = kSplitK ? static_cast<std::int32_t>(blockIdx.y) : 0;
+    const std::int32_t h_base = static_cast<std::int32_t>(blockIdx.z) * kH;
     const std::int32_t tid  = static_cast<std::int32_t>(threadIdx.x);
     const std::int32_t warp = tid >> 5;
     const std::int32_t lane = tid & 31;
@@ -517,7 +518,7 @@ __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
     __shared__ float s_alpha[kH];
 
     // Load Q [16, 256] (512 uint4 loads -> 2 per thread).
-    const __nv_bfloat16* q_base = q + static_cast<std::int64_t>(t) * kH * kD;
+    const __nv_bfloat16* q_base = q + (static_cast<std::int64_t>(t) * heads + h_base) * kD;
     for (std::int32_t u = tid; u < (kH * kD) / 8; u += kThreads) {
         const std::int32_t r  = u >> 5;
         const std::int32_t c8 = (u & 31) * 8;
@@ -665,7 +666,7 @@ __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
 
     const std::int32_t d_base = warp * 32;
     if constexpr (kSplitK) {
-        const std::int64_t split_base = (static_cast<std::int64_t>(s_id) * tokens + t) * kH;
+        const std::int64_t split_base = (static_cast<std::int64_t>(s_id) * tokens + t) * heads + h_base;
         if (tid < kH) {
             part_m[split_base + tid] = s_m[tid];
             part_l[split_base + tid] = s_l[tid];
@@ -685,7 +686,7 @@ __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
         const float l1 = s_l[gid + 8];
         const float inv0 = l0 > 0.0F ? 1.0F / l0 : 0.0F;
         const float inv1 = l1 > 0.0F ? 1.0F / l1 : 0.0F;
-        __nv_bfloat16* o_base = out + static_cast<std::int64_t>(t) * kH * kD;
+        __nv_bfloat16* o_base = out + (static_cast<std::int64_t>(t) * heads + h_base) * kD;
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
             const std::int32_t dc = d_base + ni * 8 + l4 * 2;
@@ -704,16 +705,16 @@ __global__ void __launch_bounds__(256)
                                       const float* __restrict__ part_m,
                                       const float* __restrict__ part_l,
                                       __nv_bfloat16* __restrict__ out,
-                                      std::int32_t tokens, std::int32_t splits) {
+                                      std::int32_t heads, std::int32_t tokens,
+                                      std::int32_t splits) {
     constexpr int kD = dsa_flash_detail::kD;
-    constexpr int kH = dsa_flash_detail::kH;
     const std::int32_t dc = static_cast<std::int32_t>(threadIdx.x);
     const std::int32_t h  = static_cast<std::int32_t>(blockIdx.y);
     const std::int32_t t  = static_cast<std::int32_t>(blockIdx.x);
 
     float m_max = -3.402823e38F;
     for (std::int32_t s = 0; s < splits; ++s) {
-        const std::int64_t idx = (static_cast<std::int64_t>(s) * tokens + t) * kH + h;
+        const std::int64_t idx = (static_cast<std::int64_t>(s) * tokens + t) * heads + h;
         if (part_l[idx] > 0.0F) {
             m_max = fmaxf(m_max, part_m[idx]);
         }
@@ -722,7 +723,7 @@ __global__ void __launch_bounds__(256)
     float l_sum = 0.0F;
     if (m_max > -3.0e38F) {
         for (std::int32_t s = 0; s < splits; ++s) {
-            const std::int64_t idx = (static_cast<std::int64_t>(s) * tokens + t) * kH + h;
+            const std::int64_t idx = (static_cast<std::int64_t>(s) * tokens + t) * heads + h;
             const float ls = part_l[idx];
             if (ls > 0.0F) {
                 const float w = expf(part_m[idx] - m_max);
@@ -732,7 +733,7 @@ __global__ void __launch_bounds__(256)
         }
     }
     const float inv = l_sum > 0.0F ? 1.0F / l_sum : 0.0F;
-    out[(static_cast<std::int64_t>(t) * kH + h) * kD + dc] = __float2bfloat16_rn(acc * inv);
+    out[(static_cast<std::int64_t>(t) * heads + h) * kD + dc] = __float2bfloat16_rn(acc * inv);
 }
 
 } // namespace infernix::ops
