@@ -61,6 +61,7 @@ struct MoeConfig {
     float routed_scale         = 0;
     bool norm_topk_prob        = false;
     bool load_balancing_bias   = false;
+    bool logit_bias_space      = false;
 };
 
 // DSA sparse attention: an FP8 indexer selects the top-k positions a query attends to.

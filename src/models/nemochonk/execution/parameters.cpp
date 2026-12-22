@@ -122,7 +122,9 @@ MoeParameters moe(const Model& model, const Config& c, const MoeWeights& w, bool
     out.routed_norm = tensor(model, w.routed_norm, {latent});
     out.shared_w1 = linear(model, w.shared_w1);
     out.shared_w2 = linear(model, w.shared_w2);
-    out.shortcut_norm = tensor(model, w.shortcut_norm, {h});
+    if (w.shortcut_norm.valid()) {
+        out.shortcut_norm = tensor(model, w.shortcut_norm, {h});
+    }
     if (wide_reader) {
         out.shortcut_reader = tensor(model, w.shortcut_reader, {static_cast<std::int32_t>(t.residual.streams)});
     }

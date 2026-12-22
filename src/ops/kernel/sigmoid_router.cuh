@@ -24,7 +24,7 @@ __device__ __forceinline__ uint4 ld_global_cs_u4_sr(const void* ptr) {
 
 } // namespace sigmoid_router_detail
 
-template <int kWarps>
+template <int kWarps, bool kLogitBiasSpace = false>
 __global__ void sigmoid_router_scores_kernel(const __nv_bfloat16* __restrict__ x,
                                              const __nv_bfloat16* __restrict__ gate,
                                              float* __restrict__ scores, std::int32_t k,
@@ -44,14 +44,15 @@ __global__ void sigmoid_router_scores_kernel(const __nv_bfloat16* __restrict__ x
         acc += __shfl_down_sync(0xFFFFFFFFU, acc, offset);
     }
     if (lane == 0) {
-        scores[e + static_cast<std::int64_t>(t) * experts] = 1.0F / (1.0F + expf(-acc));
+        scores[e + static_cast<std::int64_t>(t) * experts] =
+            kLogitBiasSpace ? acc : (1.0F / (1.0F + expf(-acc)));
     }
 }
 
 // Zero-SMEM, 2-warp/CTA (64 threads -> 256 CTAs for E=512, 32 warps/SM) streaming gate GEMV
 // for small decode/verify batches (`kToks` in {1..4}). Tiny `x` (<= 24 KiB) stays hot in L1/L2
 // via __ldg while `gate` streams 2x-unrolled ld.global.cs.v4.u32 with zero SMEM / barrier overhead.
-template <int kWarps, int kToks>
+template <int kWarps, int kToks, bool kLogitBiasSpace = false>
 __global__ void __launch_bounds__(kWarps * 32, 16)
     sigmoid_router_scores_vec_kernel(const __nv_bfloat16* __restrict__ x,
                                      const __nv_bfloat16* __restrict__ gate,
@@ -124,13 +125,15 @@ __global__ void __launch_bounds__(kWarps * 32, 16)
             acc[s] += __shfl_down_sync(0xFFFFFFFFU, acc[s], offset);
         }
         if (lane == 0 && (t0 + s) < tokens) {
-            scores[e + static_cast<std::int64_t>(t0 + s) * experts] = 1.0F / (1.0F + expf(-acc[s]));
+            scores[e + static_cast<std::int64_t>(t0 + s) * experts] =
+                kLogitBiasSpace ? acc[s] : (1.0F / (1.0F + expf(-acc[s])));
         }
     }
 }
 
 // BF16 Tensor Core MMA router scores kernel (m16n8k16, 64x128x32 tile, software-pipelined,
 // ldmatrix.x4). Used for prefill (tokens >= 16, k % 32 == 0).
+template <bool kLogitBiasSpace = false>
 __global__ void __launch_bounds__(256)
     sigmoid_router_scores_mma_kernel(const __nv_bfloat16* __restrict__ x,
                                      const __nv_bfloat16* __restrict__ gate,
@@ -259,24 +262,25 @@ __global__ void __launch_bounds__(256)
             if (mr0 < tokens) {
                 if (nc0 < experts)
                     scores[nc0 + static_cast<std::int64_t>(mr0) * experts] =
-                        1.0F / (1.0F + expf(-c[0]));
+                        kLogitBiasSpace ? c[0] : (1.0F / (1.0F + expf(-c[0])));
                 if (nc1 < experts)
                     scores[nc1 + static_cast<std::int64_t>(mr0) * experts] =
-                        1.0F / (1.0F + expf(-c[1]));
+                        kLogitBiasSpace ? c[1] : (1.0F / (1.0F + expf(-c[1])));
             }
             if (mr1 < tokens) {
                 if (nc0 < experts)
                     scores[nc0 + static_cast<std::int64_t>(mr1) * experts] =
-                        1.0F / (1.0F + expf(-c[2]));
+                        kLogitBiasSpace ? c[2] : (1.0F / (1.0F + expf(-c[2])));
                 if (nc1 < experts)
                     scores[nc1 + static_cast<std::int64_t>(mr1) * experts] =
-                        1.0F / (1.0F + expf(-c[3]));
+                        kLogitBiasSpace ? c[3] : (1.0F / (1.0F + expf(-c[3])));
             }
         }
     }
 }
 
 // Single-warp (32-thread, zero __syncthreads) top-k selector for experts <= 512.
+template <bool kLogitBiasSpace = false>
 __global__ void __launch_bounds__(32)
     sigmoid_router_select_warp_kernel(const float* __restrict__ scores,
                                       const float* __restrict__ bias,
@@ -318,11 +322,12 @@ __global__ void __launch_bounds__(32)
         }
         if (lane == 0) {
             if (best_id >= 0) {
-                reinterpret_cast<std::int32_t*>(&selector[best_id])[0] = -0x7F000000;
+                selector[best_id] = -3.402823e38F;
             }
-            const float sc = best_id >= 0 ? sc_row[best_id] : 0.0F;
-            dst_idx[j]     = best_id;
-            dst_wt[j]      = sc;
+            const float raw = best_id >= 0 ? sc_row[best_id] : 0.0F;
+            const float sc  = (best_id >= 0) ? (kLogitBiasSpace ? (1.0F / (1.0F + expf(-raw))) : raw) : 0.0F;
+            dst_idx[j]      = best_id;
+            dst_wt[j]       = sc;
             sum += sc;
         }
         __syncwarp();
@@ -367,6 +372,7 @@ __global__ void __launch_bounds__(32)
 }
 
 // General 256-thread selector for experts > 512.
+template <bool kLogitBiasSpace = false>
 __global__ void __launch_bounds__(256)
     sigmoid_router_select_kernel(const float* __restrict__ scores,
                                  const float* __restrict__ bias,
@@ -424,11 +430,12 @@ __global__ void __launch_bounds__(256)
                 }
             }
             if (bi >= 0) {
-                reinterpret_cast<std::int32_t*>(&selector[bi])[0] = -0x7F000000;
+                selector[bi] = -3.402823e38F;
             }
-            const float sc = bi >= 0 ? scores[bi + static_cast<std::int64_t>(t) * experts] : 0.0F;
-            dst_idx[j]     = bi;
-            dst_wt[j]      = sc;
+            const float raw = bi >= 0 ? scores[bi + static_cast<std::int64_t>(t) * experts] : 0.0F;
+            const float sc  = (bi >= 0) ? (kLogitBiasSpace ? (1.0F / (1.0F + expf(-raw))) : raw) : 0.0F;
+            dst_idx[j]      = bi;
+            dst_wt[j]       = sc;
             sum += sc;
         }
         __syncthreads();

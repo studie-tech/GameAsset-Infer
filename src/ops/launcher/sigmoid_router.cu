@@ -18,7 +18,7 @@ float parse_env_cap(const char* name) {
     return (v > 0.0F && v < 0.85F) ? v : 0.0F;
 }
 
-template <int kToks>
+template <int kToks, bool kLogitBiasSpace>
 void launch_vec_toks(const Tensor& x, const Tensor& gate, const Tensor& scores, std::int32_t k,
                      std::int32_t experts, std::int32_t tokens, cudaStream_t stream) {
     constexpr std::int32_t kWarps   = 2;
@@ -27,18 +27,17 @@ void launch_vec_toks(const Tensor& x, const Tensor& gate, const Tensor& scores, 
     const std::uint32_t tok_tiles     = static_cast<std::uint32_t>((tokens + kToks - 1) / kToks);
     const pdl::LaunchConfig scores_cfg{dim3(expert_blocks, tok_tiles), dim3(kThreads), 0, stream};
     CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, scores_cfg,
-                                sigmoid_router_scores_vec_kernel<kWarps, kToks>,
+                                sigmoid_router_scores_vec_kernel<kWarps, kToks, kLogitBiasSpace>,
                                 static_cast<const __nv_bfloat16*>(x.data),
                                 static_cast<const __nv_bfloat16*>(gate.data),
                                 static_cast<float*>(scores.data), k, experts, tokens));
 }
 
-} // namespace
-
-void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bias, const Tensor& scores,
-                           Tensor& idx, Tensor& wt, std::int32_t k, std::int32_t experts,
-                           std::int32_t topk, float route_scale, cudaStream_t stream,
-                           bool allow_mma) {
+template <bool kLogitBiasSpace>
+void sigmoid_router_launch_impl(const Tensor& x, const Tensor& gate, const Tensor& bias,
+                                const Tensor& scores, Tensor& idx, Tensor& wt, std::int32_t k,
+                                std::int32_t experts, std::int32_t topk, float route_scale,
+                                cudaStream_t stream, bool allow_mma) {
     const std::int32_t tokens = x.ne[1];
     const bool aligned16 = (reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0) &&
                            (reinterpret_cast<std::uintptr_t>(gate.data) % 16 == 0);
@@ -48,19 +47,19 @@ void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bi
                  static_cast<std::uint32_t>((tokens + 63) / 64)),
             dim3(256), 0, stream};
         CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, scores_cfg,
-                                    sigmoid_router_scores_mma_kernel,
+                                    sigmoid_router_scores_mma_kernel<kLogitBiasSpace>,
                                     static_cast<const __nv_bfloat16*>(x.data),
                                     static_cast<const __nv_bfloat16*>(gate.data),
                                     static_cast<float*>(scores.data), k, experts, tokens));
     } else if (aligned16 && (k & 7) == 0) {
         if (tokens == 1) {
-            launch_vec_toks<1>(x, gate, scores, k, experts, tokens, stream);
+            launch_vec_toks<1, kLogitBiasSpace>(x, gate, scores, k, experts, tokens, stream);
         } else if (tokens == 2) {
-            launch_vec_toks<2>(x, gate, scores, k, experts, tokens, stream);
+            launch_vec_toks<2, kLogitBiasSpace>(x, gate, scores, k, experts, tokens, stream);
         } else if (tokens == 3) {
-            launch_vec_toks<3>(x, gate, scores, k, experts, tokens, stream);
+            launch_vec_toks<3, kLogitBiasSpace>(x, gate, scores, k, experts, tokens, stream);
         } else {
-            launch_vec_toks<4>(x, gate, scores, k, experts, tokens, stream);
+            launch_vec_toks<4, kLogitBiasSpace>(x, gate, scores, k, experts, tokens, stream);
         }
     } else {
         constexpr std::int32_t kWarps = 8;
@@ -68,7 +67,7 @@ void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bi
         const pdl::LaunchConfig scores_cfg{dim3(expert_blocks, static_cast<std::uint32_t>(tokens)),
                                            dim3(32 * kWarps), 0, stream};
         CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, scores_cfg,
-                                    sigmoid_router_scores_kernel<kWarps>,
+                                    sigmoid_router_scores_kernel<kWarps, kLogitBiasSpace>,
                                     static_cast<const __nv_bfloat16*>(x.data),
                                     static_cast<const __nv_bfloat16*>(gate.data),
                                     static_cast<float*>(scores.data), k, experts, tokens));
@@ -82,7 +81,7 @@ void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bi
     if (experts <= 512) {
         const pdl::LaunchConfig select_cfg{dim3(static_cast<std::uint32_t>(tokens)), dim3(32), 0, stream};
         CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, select_cfg,
-                                    sigmoid_router_select_warp_kernel,
+                                    sigmoid_router_select_warp_kernel<kLogitBiasSpace>,
                                     static_cast<const float*>(scores.data),
                                     static_cast<const float*>(bias.data),
                                     static_cast<std::int32_t*>(idx.data),
@@ -92,12 +91,27 @@ void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bi
         const pdl::LaunchConfig select_cfg{dim3(static_cast<std::uint32_t>(tokens)), dim3(256),
                                            static_cast<std::size_t>(experts) * sizeof(float), stream};
         CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized, select_cfg,
-                                    sigmoid_router_select_kernel,
+                                    sigmoid_router_select_kernel<kLogitBiasSpace>,
                                     static_cast<const float*>(scores.data),
                                     static_cast<const float*>(bias.data),
                                     static_cast<std::int32_t*>(idx.data),
                                     static_cast<float*>(wt.data), experts, topk, route_scale,
                                     mass_cap, renorm_kept));
+    }
+}
+
+} // namespace
+
+void sigmoid_router_launch(const Tensor& x, const Tensor& gate, const Tensor& bias, const Tensor& scores,
+                           Tensor& idx, Tensor& wt, std::int32_t k, std::int32_t experts,
+                           std::int32_t topk, float route_scale, cudaStream_t stream,
+                           bool allow_mma, bool logit_bias_space) {
+    if (logit_bias_space) {
+        sigmoid_router_launch_impl<true>(x, gate, bias, scores, idx, wt, k, experts, topk,
+                                         route_scale, stream, allow_mma);
+    } else {
+        sigmoid_router_launch_impl<false>(x, gate, bias, scores, idx, wt, k, experts, topk,
+                                          route_scale, stream, allow_mma);
     }
 }
 

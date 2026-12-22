@@ -92,7 +92,8 @@ ConnectionWeights bind_connection(Bindings& b, const std::string& p, std::uint32
     return out;
 }
 
-MoeWeights bind_moe(Bindings& b, const Config& c, const std::string& p, bool wide_residual_reader) {
+MoeWeights bind_moe(Bindings& b, const Config& c, const std::string& p, bool wide_residual_reader,
+                    bool has_shortcut_norm = true) {
     const auto& t             = c.text;
     const std::uint64_t h     = t.hidden_size;
     const std::uint64_t inter = t.moe.intermediate;
@@ -105,7 +106,9 @@ MoeWeights bind_moe(Bindings& b, const Config& c, const std::string& p, bool wid
     out.routed_norm      = b.direct(p + "routed_norm", {latent}, QType::BF16);
     out.shared_w1        = b.linear(p + "shared/w1", {inter, h});
     out.shared_w2        = b.linear(p + "shared/w2", {h, inter});
-    out.shortcut_norm    = b.direct(p + "shortcut_norm", {h}, QType::BF16);
+    if (has_shortcut_norm) {
+        out.shortcut_norm = b.direct(p + "shortcut_norm", {h}, QType::BF16);
+    }
     if (wide_residual_reader) {
         out.shortcut_reader = b.direct(p + "shortcut_reader", {t.residual.streams}, QType::BF16);
     }
@@ -202,7 +205,7 @@ MtpLayerWeights bind_mtp_layer(Bindings& b, const Config& c, std::uint32_t layer
     out.attention.wo   = b.linear(p + "attention/wo", {h, a.query_width()});
     out.has_indexer    = b.contains(p + "attention/indexer/wq_b");
     if (out.has_indexer) { out.indexer = bind_indexer(b, c, p + "attention/indexer/"); }
-    if (c.mtp && c.mtp->is_moe) { out.moe = bind_moe(b, c, p + "moe/", false); }
+    if (c.mtp && c.mtp->is_moe) { out.moe = bind_moe(b, c, p + "moe/", false, c.mtp->shortcut_moe); }
     return out;
 }
 

@@ -585,7 +585,8 @@ void moe_routed_into(const Config& c, const MoeParameters& m, const Tensor& shor
     Tensor idx = arena.alloc(DType::I32, {top_k, tokens});
     Tensor wt  = arena.alloc(DType::FP32, {top_k, tokens});
     ops::sigmoid_router(shortcut, m.gate, m.router_biases, idx, wt, experts, top_k,
-                        t.moe.routed_scale, arena, stream, fast.router_mma);
+                        t.moe.routed_scale, arena, stream, fast.router_mma,
+                        t.moe.logit_bias_space);
     Tensor routed_in = project(m.routed_down_proj, shortcut, tokens, arena, stream, fast);
     if (routed_in.ne[0] != latent) {
         throw std::invalid_argument("nemochonk forward: routed_down_proj width differs from the latent size");
@@ -1539,7 +1540,8 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
             throw std::invalid_argument("nemochonk mtp_step_batch: position outside capacity");
         }
     }
-    const bool use_side  = (moe_side != nullptr && moe_side->enabled && moe_side->stream != nullptr &&
+    const bool has_shortcut = ml.moe.shortcut_norm.data != nullptr;
+    const bool use_side  = has_shortcut && (moe_side != nullptr && moe_side->enabled && moe_side->stream != nullptr &&
                             moe_side->arena != nullptr);
     const bool do_screen = (screened_out != nullptr && p.output_head_screen.has_value());
     const bool do_screen_top = (screened_top_rows != nullptr && screened_top_logprobs != nullptr &&
@@ -1634,8 +1636,11 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
             project_into(mtp.input_projection, cat_in, x, ga, stream, fast);
             Tensor attn_in  = alloc_bf16(ga, h, lanes);
             ops::rmsnorm(x, ml.attention_norm, t.rms_norm_eps, false, attn_in, stream);
-            Tensor shortcut = alloc_bf16(ga, h, lanes);
-            ops::rmsnorm(x, ml.moe.shortcut_norm, t.rms_norm_eps, false, shortcut, stream);
+            Tensor shortcut;
+            if (has_shortcut) {
+                shortcut = alloc_bf16(ga, h, lanes);
+                ops::rmsnorm(x, ml.moe.shortcut_norm, t.rms_norm_eps, false, shortcut, stream);
+            }
 
             Tensor q      = project(ml.attention.wq, attn_in, lanes, ga, stream, fast);
             Tensor k      = project(ml.attention.wk, attn_in, lanes, ga, stream, fast);
@@ -1672,7 +1677,7 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
                 moe_join_side(stream, *moe_side);
                 ops::residual_add(routed_out, ffn_out, stream);
             } else {
-                moe_routed_into(c, ml.moe, shortcut, routed_out, ga, stream, false, 0xFFU, fast);
+                moe_routed_into(c, ml.moe, has_shortcut ? shortcut : ffn_in, routed_out, ga, stream, false, 0xFFU, fast);
                 moe_shared_into(c, ml.moe, ffn_in, ffn_out, ga, stream, fast);
                 ops::residual_add(routed_out, ffn_out, stream);
             }
@@ -1734,8 +1739,11 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
     project_into(mtp.input_projection, cat_in, x, arena, stream, fast);
     Tensor attn_in    = alloc_bf16(arena, h, lanes);
     ops::rmsnorm(x, ml.attention_norm, t.rms_norm_eps, false, attn_in, stream);
-    Tensor shortcut   = alloc_bf16(arena, h, lanes);
-    ops::rmsnorm(x, ml.moe.shortcut_norm, t.rms_norm_eps, false, shortcut, stream);
+    Tensor shortcut;
+    if (has_shortcut) {
+        shortcut = alloc_bf16(arena, h, lanes);
+        ops::rmsnorm(x, ml.moe.shortcut_norm, t.rms_norm_eps, false, shortcut, stream);
+    }
     Tensor routed_out = alloc_bf16(arena, h, lanes);
     if (use_side) {
         moe_fork_side(c, ml.moe, shortcut, routed_out, stream, *moe_side, false, 0xFFU, fast);
@@ -1773,7 +1781,7 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
         moe_join_side(stream, *moe_side);
         ops::residual_add(routed_out, ffn_out, stream);
     } else {
-        moe_routed_into(c, ml.moe, shortcut, routed_out, arena, stream, false, 0xFFU, fast);
+        moe_routed_into(c, ml.moe, has_shortcut ? shortcut : ffn_in, routed_out, arena, stream, false, 0xFFU, fast);
         moe_shared_into(c, ml.moe, ffn_in, ffn_out, arena, stream, fast);
         ops::residual_add(routed_out, ffn_out, stream);
     }

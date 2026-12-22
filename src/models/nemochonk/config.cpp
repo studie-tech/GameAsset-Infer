@@ -106,7 +106,13 @@ TextConfig text(const Json& value) {
     fixed_string("linear_decay_activation", "softplus");
     fixed_string("linear_output_gate", "mamba2");
     fixed_string("scoring_func", "sigmoid");
-    fixed_string("router_bias_space", "score");
+    if (!value.at("router_bias_space").is_string()) {
+        throw ArtifactError("router_bias_space must be a string ('score' or 'logit')");
+    }
+    const std::string bias_space = value.at("router_bias_space").get<std::string>();
+    if (bias_space != "score" && bias_space != "logit") {
+        throw ArtifactError("router_bias_space must be 'score' or 'logit'");
+    }
     TextConfig out;
     out.hidden_size             = dimension(value, "hidden_size");
     out.vocab_size              = dimension(value, "vocab_size");
@@ -204,6 +210,7 @@ TextConfig text(const Json& value) {
     out.moe.routed_scale = positive_float(value, "routed_scaling_factor");
     out.moe.norm_topk_prob      = flag(value, "norm_topk_prob");
     out.moe.load_balancing_bias = flag(value, "use_load_balancing_bias");
+    out.moe.logit_bias_space    = (bias_space == "logit");
     if (out.moe.top_k > out.moe.experts) { throw ArtifactError("MoE top_k exceeds the expert count"); }
     if (out.moe.shared != 1) { throw ArtifactError("NemoChonk has one shared expert"); }
 
