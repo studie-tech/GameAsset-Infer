@@ -1,6 +1,7 @@
 #include "core/weight.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 
+#include "core/device.h"
 #include "core/layout.h"
 #include "ops/linear/nvfp4/nvfp4_layout.h"
 #include "ops/linear/nvfp4/nvfp4_a4_plan.h"
@@ -29,7 +30,7 @@ Nvfp4LinearSwiGluRoute resolve_route(LinearPolicy policy, std::int32_t tokens) {
     }
     if (column_invariant(policy)) { return Nvfp4LinearSwiGluRoute::ColumnInvariantA16; }
     if (policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8 ||
-        allows_a8_residual(policy)) {
+        allows_a8_residual(policy) || !device_has_warp_block_scaled_mma()) {
         if (tokens == 1) { return Nvfp4LinearSwiGluRoute::DecodeFusedA16; }
         return Nvfp4LinearSwiGluRoute::SmallTFusedA16;
     }

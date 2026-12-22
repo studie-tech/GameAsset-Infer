@@ -195,8 +195,11 @@ Parameters::Parameters(const Model& model) : config_(&model.config()) {
     token_embedding = weight(model, w.token_embedding);
     output_head = linear(model, w.output_head, /*allow_a8=*/false);
     final_norm = tensor(model, w.final_norm, {static_cast<std::int32_t>(t.hidden_size)});
+    const bool screened_head_hidden_ok =
+        (output_head.weight.k == 3072) ||
+        (output_head.weight.k == 5632 && current_device_max_smem_optin() >= 163840);
     if (output_head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
-        output_head.weight.k == 3072 && output_head.weight.n > 0 &&
+        screened_head_hidden_ok && output_head.weight.n > 0 &&
         (output_head.weight.n % 16) == 0 && w.mtp.has_value()) {
         const std::int32_t r = output_head.weight.n;
         const std::int32_t k = output_head.weight.k;

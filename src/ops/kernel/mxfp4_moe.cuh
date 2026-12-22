@@ -247,7 +247,7 @@ __global__ void __launch_bounds__(32)
                                  std::int32_t experts, std::int32_t topk,
                                  std::int32_t tokens, float draft_prune_cutoff,
                                  std::uint32_t base_token_mask, float route_scale) {
-    constexpr std::int32_t kMaxSlots  = 160;
+    constexpr std::int32_t kMaxSlots  = 320;
     constexpr std::int32_t kMaxPerExp = 16;
     __shared__ std::int32_t s_idx[kMaxSlots];
     __shared__ float s_wt[kMaxSlots];

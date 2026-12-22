@@ -85,11 +85,12 @@ constexpr int kSelectWarps       = kSelectThreads / 32;
 constexpr int kMaxRescored       = 256;
 constexpr int kEntriesPerThread  = kMaxGrid * kListLength / kSelectThreads; // candidates of one column
 static_assert(kScreenGroups<2560> % kScreenWarps == 0 && kScreenGroups<2048> % kScreenWarps == 0 &&
-              kScreenGroups<3072> % kScreenWarps == 0);
+              kScreenGroups<3072> % kScreenWarps == 0 && kScreenGroups<5632> % kScreenWarps == 0);
 static_assert(kMaxGrid * kListLength % kSelectThreads == 0);
 static_assert(kScreenThreads == 128 && kScreenStageBytes<2560> % 16 == 0 && kScreenStageCodeBytes<2560> % 16 == 0 &&
               kScreenStageBytes<2048> % 16 == 0 && kScreenStageCodeBytes<2048> % 16 == 0 &&
-              kScreenStageBytes<3072> % 16 == 0 && kScreenStageCodeBytes<3072> % 16 == 0);
+              kScreenStageBytes<3072> % 16 == 0 && kScreenStageCodeBytes<3072> % 16 == 0 &&
+              kScreenStageBytes<5632> % 16 == 0 && kScreenStageCodeBytes<5632> % 16 == 0);
 
 __device__ __forceinline__ float negative_infinity() { return __int_as_float(0xff800000); }
 
@@ -116,6 +117,10 @@ static_assert(screen_shared_bytes<2048, 3, true>() <= 101376);
 static_assert(screen_shared_bytes<3072, 1, true>() <= 101376);
 static_assert(screen_shared_bytes<3072, 1, false>() <= 101376);
 static_assert(screen_shared_bytes<3072, 2, true>() <= 101376);
+// Hidden=5632 (NemoChonk-Flash-422B) targets datacenter Blackwell (228 KiB opt-in SMEM/SM).
+static_assert(screen_shared_bytes<5632, 1, true>() <= 229376);
+static_assert(screen_shared_bytes<5632, 1, false>() <= 229376);
+static_assert(screen_shared_bytes<5632, 2, true>() <= 229376);
 
 constexpr int kGmemScreenTiles = 4;
 constexpr int kGmemScreenRing  = 4;
@@ -127,6 +132,7 @@ constexpr int screen_gmem_shared_bytes() {
 static_assert(screen_gmem_shared_bytes<2560>() <= 101376, "the 32-column gmem-x deep-ring screen CTA fits one SM's opt-in");
 static_assert(screen_gmem_shared_bytes<2048>() <= 101376);
 static_assert(screen_gmem_shared_bytes<3072>() <= 101376);
+static_assert(screen_gmem_shared_bytes<5632>() <= 229376);
 
 struct ScreenParams {
     const bf16* x;              // [K, T]
@@ -1333,14 +1339,17 @@ void require(bool condition, const std::string& message) {
 
 bool aligned16(const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 16 == 0; }
 
-bool supported_hidden(std::int32_t hidden) { return hidden == 2560 || hidden == 2048 || hidden == 3072; }
+bool supported_hidden(std::int32_t hidden) {
+    return hidden == 2560 || hidden == 2048 || hidden == 3072 || hidden == 5632;
+}
 
 template <class Fn>
 decltype(auto) with_hidden(std::int32_t hidden, Fn&& fn) {
     if (hidden == 2560) { return std::forward<Fn>(fn)(std::integral_constant<int, 2560>{}); }
     if (hidden == 2048) { return std::forward<Fn>(fn)(std::integral_constant<int, 2048>{}); }
     if (hidden == 3072) { return std::forward<Fn>(fn)(std::integral_constant<int, 3072>{}); }
-    throw std::invalid_argument("screened_head: hidden must be 2048, 2560 or 3072");
+    if (hidden == 5632) { return std::forward<Fn>(fn)(std::integral_constant<int, 5632>{}); }
+    throw std::invalid_argument("screened_head: hidden must be 2048, 2560, 3072 or 5632");
 }
 
 void validate_policy(const ScreenedHeadPolicy& policy) {
@@ -1615,7 +1624,7 @@ int run_screen(const ScreenParams& p, cudaStream_t stream) {
         return grid;
     }
     if (p.columns <= 16) {
-        if constexpr (Hidden == 3072) {
+        if constexpr (Hidden == 3072 || Hidden == 5632) {
             const int grid = screen_grid<Hidden, 2, true>(items);
             launch_screen<Hidden, 2, true, Logits, Softmax>(p, grid, stream);
             return grid;
@@ -1626,7 +1635,7 @@ int run_screen(const ScreenParams& p, cudaStream_t stream) {
         }
     }
     if (p.columns <= 24) {
-        if constexpr (Hidden != 3072) {
+        if constexpr (Hidden != 3072 && Hidden != 5632) {
             const int grid = screen_grid<Hidden, 3, true>(items);
             launch_screen<Hidden, 3, true, Logits, Softmax>(p, grid, stream);
             return grid;

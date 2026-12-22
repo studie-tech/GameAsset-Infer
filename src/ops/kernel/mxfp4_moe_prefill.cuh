@@ -473,7 +473,7 @@ __device__ __forceinline__ void ldmatrix_x2_u8(unsigned& r0, unsigned& r1, const
 __device__ __forceinline__ void mma_mxfp4_m16n8k64(float (&c)[4], const unsigned (&a)[4],
                                                    unsigned b0, unsigned b1, unsigned sfa,
                                                    unsigned sfb) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     constexpr unsigned short kBid = 0;
     constexpr unsigned short kTid = 0;
     asm volatile(
@@ -486,6 +486,7 @@ __device__ __forceinline__ void mma_mxfp4_m16n8k64(float (&c)[4], const unsigned
           "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
 #else
     (void)c; (void)a; (void)b0; (void)b1; (void)sfa; (void)sfb;
+    __trap();
 #endif
 }
 

@@ -126,6 +126,7 @@ __device__ __forceinline__ void mma_mxfp6_e4m3_block_scaled(float& c0, float& c1
                                                             unsigned a3, unsigned b0, unsigned b1,
                                                             unsigned sfa, unsigned sfb) {
     static_assert(ByteA < 4 && ByteB < 4);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     constexpr unsigned short kScaleByteA    = ByteA;
     constexpr unsigned short kScaleByteB    = ByteB;
     constexpr unsigned short kScaleThreadId = 0;
@@ -148,6 +149,12 @@ __device__ __forceinline__ void mma_mxfp6_e4m3_block_scaled(float& c0, float& c1
                        "h"(kScaleByteA), "h"(kScaleThreadId), "r"(sfb), "h"(kScaleByteB),
                        "h"(kScaleThreadId));
     }
+#else
+    (void)c0; (void)c1; (void)c2; (void)c3;
+    (void)a0; (void)a1; (void)a2; (void)a3;
+    (void)b0; (void)b1; (void)sfa; (void)sfb;
+    __trap();
+#endif
 }
 
 } // namespace infernix::ops::detail

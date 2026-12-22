@@ -250,7 +250,8 @@ def _validate_params(params: dict) -> None:
     _positive(mtp.get("n_layers"), "params.mtp.n_layers")
     _positive(mtp.get("depth"), "params.mtp.depth")
     _fixed(mtp, "is_moe", True, "params.mtp")
-    _fixed(mtp, "shortcut_moe", True, "params.mtp")
+    if "shortcut_moe" in mtp and not isinstance(mtp["shortcut_moe"], bool):
+        raise ValueError("params.mtp.shortcut_moe must be a boolean when present")
     _fixed(mtp, "norm_strategy", "megatron", "params.mtp")
     _fixed(mtp, "nope", "nope", "params.mtp")
     if mtp.get("target_activation_layers") != "-1":
@@ -408,7 +409,7 @@ def mtp_config(params: dict) -> dict:
         "n_layers": mtp["n_layers"],
         "depth": mtp["depth"],
         "is_moe": True,
-        "shortcut_moe": True,
+        "shortcut_moe": bool(mtp.get("shortcut_moe", False)),
         "norm_strategy": mtp["norm_strategy"],
         "target_activation_layers": mtp["target_activation_layers"],
         "nope": mtp["nope"],

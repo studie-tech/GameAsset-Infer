@@ -51,7 +51,9 @@ std::int32_t dim(std::uint64_t v) { return static_cast<std::int32_t>(v); }
 constexpr ops::ScreenedHeadPolicy kScreenedHeadPolicy{.margin = 5.0F, .rescored = 64};
 
 ops::offloaded_moe::ExpertActivation expert_activation(const TextConfig& c) {
-    return c.moe.a16_experts ? ops::offloaded_moe::ExpertActivation::kA16 : ops::offloaded_moe::ExpertActivation::kA4;
+    return (c.moe.a16_experts || !device_has_warp_block_scaled_mma())
+               ? ops::offloaded_moe::ExpertActivation::kA16
+               : ops::offloaded_moe::ExpertActivation::kA4;
 }
 
 // `routes` carries the selected fast paths' linear route flags (Forward::dense_routes) to the

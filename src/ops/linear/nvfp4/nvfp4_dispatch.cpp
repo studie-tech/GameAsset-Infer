@@ -1,4 +1,5 @@
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
+#include "core/device.h"
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/linear/nvfp4/nvfp4_a4_plan.h"
@@ -23,7 +24,23 @@ const std::array kShapes{&kNvfp4N14336K5120, &kNvfp4N16384K5120, &kNvfp4N34816K5
                          &kNvfp4N3072K1536, &kNvfp4N1536K3072, &kNvfp4N4096K3072,
                          &kNvfp4N3072K4096, &kNvfp4N256K3072, &kNvfp4N512K3072,
                          &kNvfp4N768K3072, &kNvfp4N3072K768, &kNvfp4N12288K3072,
-                         &kNvfp4N3072K12288, &kNvfp4N3072K6144};
+                         &kNvfp4N3072K12288, &kNvfp4N3072K6144,
+                         &kNvfp4N256K5632,
+                         &kNvfp4N1024K5632,
+                         &kNvfp4N1536K5632,
+                         &kNvfp4N2560K5632,
+                         &kNvfp4N5120K5632,
+                         &kNvfp4N7168K5632,
+                         &kNvfp4N7680K5632,
+                         &kNvfp4N8192K5632,
+                         &kNvfp4N15360K5632,
+                         &kNvfp4N22528K5632,
+                         &kNvfp4N5632K1536,
+                         &kNvfp4N5632K2560,
+                         &kNvfp4N5632K7168,
+                         &kNvfp4N5632K8192,
+                         &kNvfp4N5632K11264,
+                         &kNvfp4N5632K22528};
 
 const Nvfp4LinearShape& resolve_shape(std::int32_t n, std::int32_t k, LinearPolicy policy) {
     if (!valid_linear_policy(policy) || column_invariant(policy))
@@ -35,7 +52,8 @@ const Nvfp4LinearShape& resolve_shape(std::int32_t n, std::int32_t k, LinearPoli
 
 bool uses_pair(const Nvfp4LinearShape& shape, LinearPolicy policy, LinearRoutes routes,
                std::int32_t tokens) {
-    return (allows_a4_residual(policy) || has_route(routes, LinearRoutes::Nvfp4A4Pair)) &&
+    return device_has_warp_block_scaled_mma() &&
+           (allows_a4_residual(policy) || has_route(routes, LinearRoutes::Nvfp4A4Pair)) &&
            shape.pair != nullptr && tokens >= shape.pair_min_tokens &&
            !(allows_a4(policy) && shape.uses_a4(tokens, tokens));
 }
@@ -100,7 +118,7 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
         shape.pair(x, weight, out, scratch, stream);
         return;
     }
-    if (!allows_a4(policy) || !shape.uses_a4(x.ne[1], x.ne[1])) {
+    if (!device_has_warp_block_scaled_mma() || !allows_a4(policy) || !shape.uses_a4(x.ne[1], x.ne[1])) {
         if (weight.layout == QuantLayout::BlockScaleK16M128x4Rht16) {
             if (x.ne[1] == 1 && shape.a16_rht16_decode != nullptr) {
                 shape.a16_rht16_decode(x, weight, out, stream);

@@ -89,6 +89,12 @@ private:
     bool active_ = false;
 };
 
+// Cached queries on the active CUDA device for op dispatchers that do not own a DeviceContext.
+int current_device_compute_capability() noexcept;
+bool device_has_warp_block_scaled_mma() noexcept;
+std::int32_t current_device_sm_count() noexcept;
+std::int32_t current_device_max_smem_optin() noexcept;
+
 void reset_persisting_l2_cache(const DeviceContext& ctx) noexcept;
 void enable_persisting_l2_cache(const DeviceContext& ctx) noexcept;
 void disable_persisting_l2_cache(const DeviceContext& ctx) noexcept;

@@ -1192,6 +1192,93 @@ def nemochonk_nanonvfp4(model, recipe, sources):
             activation_policy="A16Only",
         )
 
+def nemochonk_flash_bf16(model, recipe, sources):
+    """Faithful BF16-trunk conversion of NemoChonk-Flash-422B-A24B-Preview: routed experts keep
+    their packed MXFP4 codes and UE8M0 scales verbatim (zero double quantization)."""
+    return nemochonk_nanobf16(model, recipe, sources)
+
+
+def nemochonk_flash_fp8(model, recipe, sources):
+    """Quantized FP8-trunk conversion of NemoChonk-Flash-422B-A24B-Preview (~230 GB text+MTP,
+    ~38 GB free HBM3e on 1x B300 268GB): routed experts keep native MXFP4 verbatim, dense trunk &
+    MTP projections plus text/output_head are quantized to fp8_e4m3fn_row_bf16."""
+    return nemochonk_nanofp8(model, recipe, sources)
+
+
+def nemochonk_flash_nvfp4(model, recipe, sources):
+    """Quantized NVFP4-trunk conversion of NemoChonk-Flash-422B-A24B-Preview (~225 GB text+MTP,
+    ~43 GB free HBM3e on 1x B300 268GB / ~63 GB free on DGX Station GB300 288GB): routed experts
+    keep native MXFP4 verbatim, text/output_head stays fp8_e4m3fn_row_bf16 (2-bit screened head),
+    and all 16 heavy Flash-422B trunk & MTP linear shapes use nvfp4 (nvfp4_mse, A16Only)."""
+    if model.config.get("architectures") != ["NemoChonkForCausalLM"]:
+        raise ValueError("this official recipe requires NemoChonk mathematics")
+    experts = [name for name in model.parameters if "/moe/experts/" in name]
+    if not experts:
+        raise ValueError("this recipe requires the routed experts of a NemoChonk checkpoint")
+    recipe.assign(
+        experts,
+        format="mxfp4_e2m1_g32_e8m0",
+        layout="g32_scale_rows16_v1",
+        method=import_encoded,
+    )
+    skip_substrings = (
+        "/moe/experts/",
+        "/moe/gate",
+        "/moe/router_biases",
+        "token_embedding",
+        "conv1d",
+        "_norm",
+        "/norm",
+        "a_log",
+        "dt_bias",
+        "wide_residual_readout",
+        "connection/",
+        "shortcut_reader",
+    )
+    nvfp4_shapes = {
+        (256, 5632),
+        (1024, 5632),
+        (1536, 5632),
+        (2560, 5632),
+        (5120, 5632),
+        (7168, 5632),
+        (7680, 5632),
+        (8192, 5632),
+        (15360, 5632),
+        (22528, 5632),
+        (5632, 1536),
+        (5632, 2560),
+        (5632, 7168),
+        (5632, 8192),
+        (5632, 11264),
+        (5632, 22528),
+    }
+    nvfp4_targets = []
+    for name, parameter in model.parameters.items():
+        if not (name.startswith("text/") or name.startswith("mtp/")):
+            continue
+        if name == "text/output_head":
+            recipe.assign(
+                name,
+                format=FP8,
+                method=fp8_row_maxabs,
+                activation_policy="A16Only",
+            )
+            continue
+        if any(tok in name for tok in skip_substrings):
+            continue
+        if len(parameter.shape) != 2:
+            continue
+        if (parameter.shape[0], parameter.shape[1]) in nvfp4_shapes:
+            nvfp4_targets.append(name)
+    if nvfp4_targets:
+        recipe.assign(
+            nvfp4_targets,
+            format="nvfp4",
+            method=nvfp4_mse,
+            activation_policy="A16Only",
+        )
+
 
 def deepseek_v41(model, recipe, sources):
     """DeepSeek-V4.1-Flash from the 1214 GGUF (``tools.convert --gguf``).
@@ -1261,4 +1348,7 @@ RECIPES = {
     "nemochonk_nanobf16": nemochonk_nanobf16,
     "nemochonk_nanofp8": nemochonk_nanofp8,
     "nemochonk_nanonvfp4": nemochonk_nanonvfp4,
+    "nemochonk_flash_bf16": nemochonk_flash_bf16,
+    "nemochonk_flash_fp8": nemochonk_flash_fp8,
+    "nemochonk_flash_nvfp4": nemochonk_flash_nvfp4,
 }

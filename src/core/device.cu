@@ -618,6 +618,51 @@ void publish_pinned_word(std::uint32_t* pinned_ready, std::uint32_t value) noexc
     *static_cast<volatile std::uint32_t*>(pinned_ready) = value;
 }
 
+namespace {
+
+struct CachedDeviceTraits {
+    int cc                 = 121;
+    std::int32_t sm_count  = 48;
+    std::int32_t max_smem  = 49152;
+};
+
+CachedDeviceTraits query_active_device_traits() noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { return {}; }
+    int major = 0, minor = 0, sms = 48, optin = 49152;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        return {};
+    }
+    (void)cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+        optin < 49152) {
+        optin = 49152;
+    }
+    return {major * 10 + minor, static_cast<std::int32_t>(sms > 0 ? sms : 48),
+            static_cast<std::int32_t>(optin)};
+}
+
+const CachedDeviceTraits& active_device_traits() noexcept {
+    static const CachedDeviceTraits traits = query_active_device_traits();
+    return traits;
+}
+
+} // namespace
+
+int current_device_compute_capability() noexcept { return active_device_traits().cc; }
+
+bool device_has_warp_block_scaled_mma() noexcept {
+    // Consumer/workstation Blackwell (sm_120a / sm_121a) provides warp-level block-scaled
+    // mma.sync.aligned.kind::{mxf4nvf4,mxf8f6f4}.block_scale. Datacenter Blackwell (sm_100a /
+    // sm_103a) uses TMEM tcgen05.mma instead and does not implement warp-level block-scaled MMA.
+    return active_device_traits().cc >= 120;
+}
+
+std::int32_t current_device_sm_count() noexcept { return active_device_traits().sm_count; }
+
+std::int32_t current_device_max_smem_optin() noexcept { return active_device_traits().max_smem; }
+
 void upload_pinned(void* device_dst, const void* pinned_src, std::size_t bytes, cudaStream_t stream) {
     if (bytes == 0) { return; }
     static const bool unified = [] {

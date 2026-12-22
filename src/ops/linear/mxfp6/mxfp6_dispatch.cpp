@@ -1,4 +1,5 @@
 #include "ops/linear/mxfp6/mxfp6_dispatch.h"
+#include "core/device.h"
 
 #include "ops/linear/fp8/fp8_a8_plan.h"
 #include "ops/linear/mxfp6/mxfp6_format.h"
@@ -27,7 +28,8 @@ void launch_mxfp6_gdn_conv_snapshot(const Tensor& x, const Weight& w, const Tens
 namespace {
 
 bool uses_mxfp6_a8(const Weight& weight, LinearPolicy policy, LinearRoutes routes, std::int32_t tokens) {
-    return (a8_only(policy) || has_route(routes, LinearRoutes::Mxfp6A8)) && !column_invariant(policy) &&
+    return device_has_warp_block_scaled_mma() &&
+           (a8_only(policy) || has_route(routes, LinearRoutes::Mxfp6A8)) && !column_invariant(policy) &&
            tokens > kMxfp6A8MinTokens && (weight.k % kFp8A8PairBlock32K) == 0;
 }
 

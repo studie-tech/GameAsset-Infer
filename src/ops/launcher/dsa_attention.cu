@@ -139,9 +139,11 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
             const std::int32_t max_k_splits = (active_keys + 63) / 64;
             std::int32_t splits;
             if (batch_split_attention) {
-                // GB10 48-SM wave-exact split-K: tokens*splits -> 48 CTAs (1 full wave) when keys allow.
-                const std::int32_t wave_splits = std::max<std::int32_t>(2, (48 + tokens - 1) / tokens);
-                splits = std::min<std::int32_t>({32, max_k_splits, wave_splits});
+                // Device-aware wave-exact split-K: 48 CTAs (cap 32) on GB10; scales up to 64 splits on B300/GB300.
+                const std::int32_t sms = current_device_sm_count();
+                const std::int32_t max_splits = sms > 64 ? 64 : 32;
+                const std::int32_t wave_splits = std::max<std::int32_t>(2, (sms + tokens - 1) / tokens);
+                splits = std::min<std::int32_t>({max_splits, max_k_splits, wave_splits});
             } else {
                 splits = std::min<std::int32_t>(16, max_k_splits);
             }

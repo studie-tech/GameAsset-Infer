@@ -1,0 +1,26 @@
+# NemoChonk-Flash-422B-A24B-Preview (Mistral 5 Flash) Blackwell Ultra (sm_103a) serving recipe
+# Targets 1x B300 SXM6 268GB (~225-230 GB text+MTP artifact, ~38-43 GB free HBM3e) and
+# 1x DGX Station GB300 288GB (~58-63 GB free HBM3e + 496 GB Grace LPDDR5X host KV arena).
+# Clean quality defaults: no 1-term A4 prefill shortcut, zero router mass-cap pruning,
+# exact FP8 KV + indexer (PromptPv8 + QsaBlk8Pool; 1M context = 6.44 GB across 12 MQA layers),
+# FP16 GDP state, adaptive MTP (depth=3) + SuffixAutomaton n-gram copy drafting.
+reasoning-effort = "high"
+reasoning-loop = "off"
+no-thinking-answer-room = true
+tolerant-tool-calls = true
+temperature = 1.0
+top-p = 1.0
+top-k = 0
+min-p = 0.005
+max-context = 262144
+max-concurrency = 16
+kv-capacity = 2097152
+kv-dtype = "fp8"
+prefill-chunk = 8192
+default-max-tokens = 65536
+decode-share = 0.0
+spec = "auto"
+draft-tokens = "auto"
+ngram-draft-tokens = "auto"
+vision = false
+model-id = "nemochonk-flash-422b"

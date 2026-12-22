@@ -45,9 +45,26 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
 
     const std::size_t up_dedup_smem   = static_cast<std::size_t>(4) * latent * sizeof(__nv_bfloat16);
     const std::size_t down_dedup_smem = static_cast<std::size_t>(4) * inter * sizeof(__nv_bfloat16);
+    const std::size_t max_optin_smem  = static_cast<std::size_t>(current_device_max_smem_optin());
     const bool use_dedup =
-        (workspace != nullptr) && (tokens > 1) && (tokens <= 16) && (total <= 160) &&
-        (up_dedup_smem <= 49152) && (down_dedup_smem <= 49152);
+        (workspace != nullptr) && (tokens > 1) && (tokens <= 32) && (total <= 320) &&
+        (up_dedup_smem <= max_optin_smem) && (down_dedup_smem <= max_optin_smem);
+    if (use_dedup && (up_dedup_smem > 49152 || down_dedup_smem > 49152)) {
+        static std::size_t configured_up_smem   = 49152;
+        static std::size_t configured_down_smem = 49152;
+        if (up_dedup_smem > configured_up_smem) {
+            CUDA_CHECK(cudaFuncSetAttribute(mxfp4_moe_up_dedup_kernel<kWarps>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(up_dedup_smem)));
+            configured_up_smem = up_dedup_smem;
+        }
+        if (down_dedup_smem > configured_down_smem) {
+            CUDA_CHECK(cudaFuncSetAttribute(mxfp4_moe_down_dedup_kernel<kWarps>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(down_dedup_smem)));
+            configured_down_smem = down_dedup_smem;
+        }
+    }
 
     if (use_dedup) {
         static const float s_draft_prune = parse_draft_prune_env();
@@ -160,7 +177,8 @@ void mxfp4_moe_prefill_launch(const Tensor& x, const Tensor& idx, const Tensor& 
     auto* acc_base                   = static_cast<float*>(acc.data);
     const int env_a4 = prefill_moe_a4_env_override();
     const bool want_a4 = (env_a4 >= 0) ? (env_a4 == 1) : allow_a4;
-    const bool use_a4 = want_a4 && (latent % 64 == 0) && (inter % 64 == 0);
+    const bool use_a4 = device_has_warp_block_scaled_mma() && want_a4 && (latent % 64 == 0) &&
+                        (inter % 64 == 0);
     // A4 OMMA uses 4x smaller act storage (MXFP4) so up to 16384-token chunks fit cleanly and
     // amortize routed expert weight reads across long-context prefills; BF16 path stays at 2048.
     const std::int32_t kMaxChunk = use_a4 ? 16384 : 2048;
