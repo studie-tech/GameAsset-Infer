@@ -1260,6 +1260,349 @@ void prefill_forward(const Parameters& p, const Config& c, const Tensor& ids, Te
                       moe_side, fast, vision);
 }
 
+void prefill_forward_packed(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
+                            std::span<const PackedPrefillSegment> segments, WorkspaceArena& arena,
+                            DeviceExecutionView execution, MoeSideStream* moe_side,
+                            const ForwardFastPaths& fast) {
+    if (segments.empty()) {
+        throw std::invalid_argument("nemochonk packed prefill: empty segment list");
+    }
+    if (segments.size() == 1) {
+        prefill_forward(p, c, ids, hidden, nullptr, arena, execution, segments[0].state, moe_side,
+                        fast, nullptr);
+        return;
+    }
+    const auto& t                  = c.text;
+    const cudaStream_t stream      = execution.stream;
+    const std::int32_t tokens      = ids.ne[0];
+    const std::int32_t hidden_size = static_cast<std::int32_t>(t.hidden_size);
+    const std::int32_t streams_cnt = static_cast<std::int32_t>(t.residual.streams);
+    const std::int32_t layers      = static_cast<std::int32_t>(t.num_hidden_layers);
+    if (tokens <= 0 || hidden.ne[0] != hidden_size || hidden.ne[1] != tokens ||
+        hidden.dtype != DType::BF16 || !hidden.is_contiguous()) {
+        throw std::invalid_argument("nemochonk packed prefill: invalid ids/hidden shape");
+    }
+    for (const auto& seg : segments) {
+        if (seg.state == nullptr || seg.state->layers.size() != t.num_hidden_layers ||
+            seg.count <= 0 || seg.offset < 0 || seg.offset + seg.count > tokens) {
+            throw std::invalid_argument("nemochonk packed prefill: invalid segment");
+        }
+    }
+    auto scope = arena.scope();
+    Tensor streams_a = alloc_bf16(arena, hidden_size, streams_cnt, tokens);
+    Tensor attn_in   = alloc_bf16(arena, hidden_size, tokens);
+    Tensor shortcut  = alloc_bf16(arena, hidden_size, tokens);
+    Tensor mixer     = alloc_bf16(arena, hidden_size, tokens);
+    Tensor ffn_in    = alloc_bf16(arena, hidden_size, tokens);
+    Tensor update    = alloc_bf16(arena, hidden_size, tokens);
+    {
+        auto escope = arena.scope();
+        Tensor emb  = alloc_bf16(arena, hidden_size, tokens);
+        ops::embedding(ids, p.token_embedding, emb, stream);
+        const auto& l0    = p.layers[0];
+        const Tensor* rd2 = l0.is_moe ? &l0.moe.shortcut_reader : nullptr;
+        const Tensor* w2  = l0.is_moe ? &l0.moe.shortcut_norm : nullptr;
+        Tensor* out2      = l0.is_moe ? &shortcut : nullptr;
+        ops::wide_residual_expand_read2(emb, l0.attention_connection.read, l0.attention_norm, rd2,
+                                        w2, t.rms_norm_eps, streams_cnt, streams_a, attn_in, out2,
+                                        stream);
+    }
+
+    const bool use_side = (moe_side != nullptr && moe_side->enabled && moe_side->stream != nullptr &&
+                           moe_side->arena != nullptr && tokens <= 2048);
+    std::int32_t gdp_idx = 0;
+    for (std::int32_t layer = 0; layer < layers; ++layer) {
+        auto lscope    = arena.scope();
+        const auto& lp = p.layers[static_cast<std::size_t>(layer)];
+        Tensor routed_out;
+        if (lp.is_moe && use_side && lp.has_ffn) {
+            routed_out = alloc_bf16(arena, hidden_size, tokens);
+            moe_fork_side(c, lp.moe, shortcut, routed_out, stream, *moe_side, false, 0xFFU, fast);
+        }
+        if (lp.is_gdp) {
+            const auto& g = lp.gdp;
+            const auto& gc = t.gdp;
+            const std::int32_t heads = static_cast<std::int32_t>(gc.key_heads);
+            const std::int32_t kd = static_cast<std::int32_t>(gc.key_head_dim);
+            const std::int32_t vh = static_cast<std::int32_t>(gc.value_heads);
+            const std::int32_t vd = static_cast<std::int32_t>(gc.value_head_dim);
+            const std::int32_t hh = static_cast<std::int32_t>(gc.householder);
+            const std::int32_t q_w = heads * kd;
+            const std::int32_t k_w = heads * hh * kd;
+            const std::int32_t v_w = vh * hh * vd;
+            Tensor q, k, v, gate, a_dec, beta_logits;
+            project_gdp_6(g, attn_in, tokens, arena, stream, fast, q, k, v, gate, a_dec, beta_logits);
+            Tensor compact = alloc_bf16(arena, vd, vh, tokens);
+            ops::GdpScanConfig scfg;
+            scfg.heads = heads;
+            scfg.key_dim = kd;
+            scfg.value_dim = vd;
+            scfg.householder = hh;
+            scfg.decay_lower_bound = gc.decay_lower_bound;
+            scfg.has_decay_lower_bound = gc.decay_lower_bound_set;
+            scfg.q_scale = 1.0F / std::sqrt(static_cast<float>(kd));
+            for (const auto& seg : segments) {
+                auto sscope = arena.scope();
+                LayerDecodeState* st_l = &seg.state->layers[static_cast<std::size_t>(layer)];
+                Tensor q_s = q.slice(1, seg.offset, seg.count);
+                Tensor k_s = k.slice(1, seg.offset, seg.count);
+                Tensor v_s = v.slice(1, seg.offset, seg.count);
+                Tensor a_s = a_dec.slice(1, seg.offset, seg.count);
+                Tensor b_s = beta_logits.slice(1, seg.offset, seg.count);
+                Tensor c_s = compact.slice(2, seg.offset, seg.count);
+                Tensor q_st = st_l->q_conv.data != nullptr ? st_l->q_conv : alloc_bf16(arena, q_w, 3);
+                Tensor k_st = st_l->k_conv.data != nullptr ? st_l->k_conv : alloc_bf16(arena, k_w, 3);
+                Tensor v_st = st_l->v_conv.data != nullptr ? st_l->v_conv : alloc_bf16(arena, v_w, 3);
+                if (st_l->q_conv.data == nullptr) { zero(arena, q_st, stream); zero(arena, k_st, stream); zero(arena, v_st, stream); }
+                Tensor ssm_in = st_l->ssm.data != nullptr ? st_l->ssm : arena.alloc(DType::FP32, {kd, vd, vh});
+                if (st_l->ssm.data == nullptr) { zero(arena, ssm_in, stream); }
+                if (fast.gdn_conv_fused && seg.count >= 128 && kd == 128 && vd == 64 && hh == 3) {
+                    ops::gdp_prefill_fused_conv_native(scfg, q_s, k_s, v_s, g.q_conv1d, g.k_conv1d, g.v_conv1d,
+                                                       q_st, k_st, v_st, a_s, b_s, g.a_log, g.dt_bias,
+                                                       ssm_in, ssm_in, c_s, arena, stream);
+                } else {
+                    Tensor qc = alloc_bf16(arena, q_w, seg.count);
+                    Tensor kc = alloc_bf16(arena, k_w, seg.count);
+                    Tensor vc = alloc_bf16(arena, v_w, seg.count);
+                    ops::causal_conv1d_silu(q_s, g.q_conv1d, q_st, qc, stream);
+                    ops::causal_conv1d_silu(k_s, g.k_conv1d, k_st, kc, stream);
+                    ops::causal_conv1d_silu(v_s, g.v_conv1d, v_st, vc, stream);
+                    if (seg.count >= 128) {
+                        ops::gdp_prefill_fused_native(scfg, qc.view({kd, heads, seg.count}),
+                                                      kc.view({kd, heads * hh, seg.count}),
+                                                      vc.view({vd, vh * hh, seg.count}),
+                                                      a_s, b_s, g.a_log, g.dt_bias, ssm_in, ssm_in,
+                                                      c_s, arena, stream);
+                    } else {
+                        Tensor qn = arena.alloc(DType::FP32, {kd, heads, seg.count});
+                        Tensor kn = arena.alloc(DType::FP32, {kd, heads * hh, seg.count});
+                        Tensor dec = arena.alloc(DType::FP32, {heads, seg.count});
+                        Tensor bet = arena.alloc(DType::FP32, {heads * hh, seg.count});
+                        ops::gdp_prepare_native(scfg, qc.view({kd, heads, seg.count}),
+                                                kc.view({kd, heads * hh, seg.count}),
+                                                a_s, b_s, g.a_log, g.dt_bias, qn, kn, dec, bet, stream);
+                        ops::gdp_scan_native(scfg, qn, kn, vc.view({vd, vh * hh, seg.count}),
+                                             dec, bet, ssm_in, ssm_in, &c_s, stream, &arena);
+                    }
+                }
+            }
+            Tensor flat = compact.view({vd * vh, tokens});
+            Tensor y    = alloc_bf16(arena, vd * vh, tokens);
+            ops::gated_rmsnorm_groups(flat, g.o_norm, gate, t.rms_norm_eps, vd, y, stream);
+            project_into(g.wo, y, mixer, arena, stream, fast);
+            ++gdp_idx;
+        } else {
+            const auto& dsa = lp.dsa;
+            const auto& ix_p = lp.indexer;
+            const auto& ac = t.attention;
+            const auto& ix = t.indexer;
+            const std::int32_t qh = static_cast<std::int32_t>(ac.heads);
+            const std::int32_t kd = static_cast<std::int32_t>(ac.head_dim);
+            const std::int32_t ih = static_cast<std::int32_t>(ix.heads);
+            const std::int32_t id = static_cast<std::int32_t>(ix.head_dim);
+            bool any_indexer = false;
+            for (const auto& seg : segments) {
+                if (seg.start_position + seg.count > static_cast<std::int32_t>(ix.top_k)) {
+                    any_indexer = true;
+                    break;
+                }
+            }
+            Tensor q, k, v, ik_raw, iw;
+            project_dsa_5(dsa, ix_p, attn_in, tokens, arena, stream, fast, q, k, v, ik_raw, iw, any_indexer);
+            Tensor iq;
+            if (any_indexer) {
+                Tensor qn = alloc_bf16(arena, hidden_size, tokens);
+                ops::layer_norm(attn_in, ix_p.q_input_norm, ix_p.q_input_norm_bias, ix.norm_eps, qn, stream);
+                iq = project(ix_p.wq_b, qn, tokens, arena, stream, fast);
+            }
+            const float attn_scale = 1.0F / std::sqrt(static_cast<float>(kd));
+            const float wts_scale = 1.0F / (std::sqrt(static_cast<float>(id)) * std::sqrt(static_cast<float>(ih)));
+            Tensor attn = alloc_bf16(arena, qh * kd, tokens);
+            constexpr std::int64_t kScoreCapFloats = (64LL << 20) / sizeof(float);
+            constexpr std::int32_t kCoarseGroup    = 8;
+            constexpr std::int32_t kCoarseTopK     = 1024;
+            for (const auto& seg : segments) {
+                auto sscope = arena.scope();
+                LayerDecodeState* st_l = &seg.state->layers[static_cast<std::size_t>(layer)];
+                const std::int32_t position = seg.start_position;
+                const std::int32_t seg_toks = seg.count;
+                const std::int32_t n_total = position + seg_toks;
+                const bool need_ix = n_total > static_cast<std::int32_t>(ix.top_k);
+                Tensor q_s = q.slice(1, seg.offset, seg_toks);
+                Tensor k_s = k.slice(1, seg.offset, seg_toks);
+                Tensor v_s = v.slice(1, seg.offset, seg_toks);
+                Tensor ik_raw_s = ik_raw.slice(1, seg.offset, seg_toks);
+                Tensor iw_s = any_indexer ? iw.slice(1, seg.offset, seg_toks) : Tensor{};
+                Tensor iq_s = any_indexer ? iq.slice(1, seg.offset, seg_toks) : Tensor{};
+                Tensor attn_s = attn.slice(1, seg.offset, seg_toks);
+                Tensor ik_s;
+                const bool cached_all = (st_l != nullptr && st_l->k_cache.data != nullptr);
+                if (cached_all) {
+                    if (n_total > st_l->k_cache.ne[1]) { throw std::invalid_argument("nemochonk packed: DSA cache overflow"); }
+                    if (fast.qsa_prepare_fused) {
+                        Tensor k_dst = st_l->k_cache.slice(1, position, seg_toks);
+                        Tensor v_dst = st_l->v_cache.slice(1, position, seg_toks);
+                        Tensor ik_dst = st_l->ik_cache.slice(1, position, seg_toks);
+                        const bool fp8_kv = (st_l->k_cache.dtype == DType::FP8_E4M3FN);
+                        const bool fp8_ik = (st_l->ik_cache.dtype == DType::FP8_E4M3FN);
+                        Tensor ks_dst = fp8_kv ? st_l->k_scales.slice(0, position, seg_toks) : Tensor{};
+                        Tensor vs_dst = fp8_kv ? st_l->v_scales.slice(0, position, seg_toks) : Tensor{};
+                        Tensor iks_dst = fp8_ik ? st_l->ik_scales.slice(0, position, seg_toks) : Tensor{};
+                        ops::dsa_append_kvi_fused(k_s, v_s, ik_raw_s, &ix_p.k_norm, &ix_p.k_norm_bias,
+                                                  ix.norm_eps, k_dst, v_dst, ik_dst,
+                                                  fp8_kv ? &ks_dst : nullptr, fp8_kv ? &vs_dst : nullptr,
+                                                  fp8_ik ? &iks_dst : nullptr, stream);
+                    } else {
+                        ik_s = alloc_bf16(arena, id, seg_toks);
+                        ops::layer_norm(ik_raw_s, ix_p.k_norm, ix_p.k_norm_bias, ix.norm_eps, ik_s, stream);
+                        append_dsa_cache(k_s, st_l->k_cache, st_l->k_scales, position, seg_toks, stream, "DSA k");
+                        append_dsa_cache(v_s, st_l->v_cache, st_l->v_scales, position, seg_toks, stream, "DSA v");
+                        append_dsa_cache(ik_s, st_l->ik_cache, st_l->ik_scales, position, seg_toks, stream, "DSA ik");
+                    }
+                } else {
+                    ik_s = alloc_bf16(arena, id, seg_toks);
+                    ops::layer_norm(ik_raw_s, ix_p.k_norm, ix_p.k_norm_bias, ix.norm_eps, ik_s, stream);
+                }
+                const bool fp8_ik_all = cached_all && (st_l->ik_cache.dtype == DType::FP8_E4M3FN);
+                Tensor ik_coarse;
+                if (need_ix && fast.qsa_blk8_pool && fast.qsa_hier64_16 && n_total >= 16384 &&
+                    static_cast<std::int32_t>(ix.top_k) > 16) {
+                    const std::int32_t n_coarse_all = n_total / kCoarseGroup;
+                    if (n_coarse_all > kCoarseTopK) {
+                        Tensor ik_all = cached_all ? st_l->ik_cache.slice(1, 0, n_total) : ik_s.slice(1, 0, n_total);
+                        Tensor iks_all = fp8_ik_all ? st_l->ik_scales.slice(0, 0, n_total) : Tensor{};
+                        ik_coarse = alloc_bf16(arena, id, n_coarse_all);
+                        ops::indexer_pool_k_coarse(ik_all, ik_coarse, kCoarseGroup, stream,
+                                                   fp8_ik_all ? &iks_all : nullptr);
+                    }
+                }
+                for (std::int32_t begin = 0; begin < seg_toks; ) {
+                    const std::int32_t n_est = position + begin + 1;
+                    const std::int64_t pool_mult = fast.qsa_blk8_pool ? 8LL : 1LL;
+                    const std::int32_t max_chunk = (current_device_sm_count() > 64) ? 2048 : 256;
+                    const std::int32_t max_len_for_scores =
+                        need_ix ? static_cast<std::int32_t>(std::max<std::int64_t>(1, (kScoreCapFloats / n_est) * pool_mult))
+                                : max_chunk;
+                    const std::int32_t chunk = std::clamp<std::int32_t>(max_len_for_scores, 1, max_chunk);
+                    const std::int32_t len = std::min(chunk, seg_toks - begin);
+                    const std::int32_t n = position + begin + len;
+                    auto cscope = arena.scope();
+                    Tensor q_c = q_s.slice(1, begin, len);
+                    Tensor q3 = q_c.view({kd, qh, len});
+                    Tensor out_c = attn_s.slice(1, begin, len);
+                    Tensor out3 = out_c.view({kd, qh, len});
+                    Tensor k_c = cached_all ? st_l->k_cache.slice(1, 0, n) : k_s.slice(1, 0, n);
+                    Tensor v_c = cached_all ? st_l->v_cache.slice(1, 0, n) : v_s.slice(1, 0, n);
+                    const bool fp8_kv = cached_all && (st_l->k_cache.dtype == DType::FP8_E4M3FN);
+                    Tensor ks_c = fp8_kv ? st_l->k_scales.slice(0, 0, n) : Tensor{};
+                    Tensor vs_c = fp8_kv ? st_l->v_scales.slice(0, 0, n) : Tensor{};
+                    const Tensor* ks_p = fp8_kv ? &ks_c : nullptr;
+                    const Tensor* vs_p = fp8_kv ? &vs_c : nullptr;
+                    const std::int32_t top_k = static_cast<std::int32_t>(ix.top_k);
+                    if (n <= top_k) {
+                        ops::dsa_attention_maybe_sparse(q3, k_c, v_c, nullptr, position + begin, out3,
+                                                        attn_scale, stream, &arena, ks_p, vs_p);
+                    } else {
+                        Tensor iq_c = iq_s.slice(1, begin, len);
+                        Tensor iq3 = iq_c.view({id, ih, len});
+                        Tensor iw_c = iw_s.slice(1, begin, len);
+                        Tensor ik_c = cached_all ? st_l->ik_cache.slice(1, 0, n) : ik_s.slice(1, 0, n);
+                        Tensor iks_c = fp8_ik_all ? st_l->ik_scales.slice(0, 0, n) : Tensor{};
+                        const Tensor* iks_p = fp8_ik_all ? &iks_c : nullptr;
+                        const std::int32_t k_eff = std::min<std::int32_t>(top_k, n);
+                        if (fast.qsa_blk8_pool && len >= 16 && top_k > 16) {
+                            const std::int32_t n_blk = (len + 7) / 8;
+                            const std::int32_t k_pool = top_k - 8;
+                            Tensor iq_blk = arena.alloc(DType::BF16, {id, ih, n_blk});
+                            Tensor iw_blk = arena.alloc(DType::BF16, {ih, n_blk});
+                            Tensor len_blk = arena.alloc(DType::I32, {n_blk});
+                            Tensor idx_blk = arena.alloc(DType::I32, {k_pool, n_blk});
+                            Tensor idx = arena.alloc(DType::I32, {top_k, len});
+                            const bool use_hier = fast.qsa_hier64_16 && (ik_coarse.data != nullptr) &&
+                                                  (n >= 16384) && ((position + begin) >= kCoarseTopK * kCoarseGroup);
+                            if (use_hier) {
+                                const std::int32_t n_coarse = n / kCoarseGroup;
+                                const std::int32_t n_cand = kCoarseTopK * kCoarseGroup + kCoarseGroup;
+                                Tensor coarse_lens = arena.alloc(DType::I32, {n_blk});
+                                Tensor fine_lens = arena.alloc(DType::I32, {n_blk});
+                                ops::indexer_pool_q_blk8(iq3, iw_c, iq_blk, iw_blk, len_blk, position + begin,
+                                                         stream, &coarse_lens, kCoarseGroup, &fine_lens, n_cand);
+                                Tensor ik_coarse_c = ik_coarse.slice(1, 0, n_coarse);
+                                Tensor coarse_scores = arena.alloc(DType::FP32, {n_coarse, n_blk});
+                                ops::indexer_scores(iq_blk, ik_coarse_c, iw_blk, coarse_scores, ih, id, wts_scale, stream);
+                                Tensor coarse_idx = arena.alloc(DType::I32, {kCoarseTopK, n_blk});
+                                ops::indexer_topk(coarse_scores, coarse_lens, nullptr, coarse_idx, kCoarseTopK, 0, stream);
+                                Tensor fine_scores = arena.alloc(DType::FP32, {n_cand, n_blk});
+                                ops::indexer_scores_gathered(iq_blk, ik_c, iw_blk, coarse_idx, position + begin,
+                                                             kCoarseGroup, fine_scores, ih, id, wts_scale, stream, iks_p);
+                                ops::indexer_topk(fine_scores, fine_lens, nullptr, idx_blk, k_pool, 0, stream);
+                                ops::indexer_broadcast_blk8_idx(idx_blk, idx, position + begin, stream, &coarse_idx, kCoarseGroup);
+                            } else {
+                                ops::indexer_pool_q_blk8(iq3, iw_c, iq_blk, iw_blk, len_blk, position + begin, stream);
+                                Tensor scores = arena.alloc(DType::FP32, {n, n_blk});
+                                ops::indexer_scores(iq_blk, ik_c, iw_blk, scores, ih, id, wts_scale, stream, iks_p);
+                                ops::indexer_topk(scores, len_blk, nullptr, idx_blk, k_pool, 0, stream);
+                                ops::indexer_broadcast_blk8_idx(idx_blk, idx, position + begin, stream);
+                            }
+                            ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, position + begin, out3,
+                                                            attn_scale, stream, &arena, ks_p, vs_p);
+                        } else {
+                            Tensor scores = arena.alloc(DType::FP32, {n, len});
+                            ops::indexer_scores(iq3, ik_c, iw_c, scores, ih, id, wts_scale, stream, iks_p);
+                            Tensor lens = arena.alloc(DType::I32, {len});
+                            ops::fill_causal_lens(lens, position + begin + 1, stream);
+                            Tensor idx = arena.alloc(DType::I32, {k_eff, len});
+                            ops::indexer_topk(scores, lens, nullptr, idx, k_eff, 0, stream);
+                            ops::dsa_attention_maybe_sparse(q3, k_c, v_c, &idx, position + begin, out3,
+                                                            attn_scale, stream, &arena, ks_p, vs_p);
+                        }
+                    }
+                    begin += len;
+                }
+            }
+            project_into(dsa.wo, attn, mixer, arena, stream, fast);
+        }
+        if (lp.has_ffn) {
+            ops::wide_residual_write_read2(
+                streams_a, mixer, lp.attention_connection.write, lp.attention_connection.retention,
+                t.residual.max_forget, lp.ffn_connection.read, lp.ffn_norm, nullptr, nullptr,
+                t.rms_norm_eps, streams_cnt, &streams_a, ffn_in, nullptr, stream);
+            if (lp.is_moe) {
+                if (use_side) {
+                    moe_shared_into(c, lp.moe, ffn_in, update, arena, stream, fast);
+                    moe_join_side(stream, *moe_side);
+                    ops::residual_add(routed_out, update, stream);
+                } else {
+                    moe_ffn(c, lp, shortcut, ffn_in, update, arena, execution, fast);
+                }
+            } else {
+                dense_ffn(c, lp, ffn_in, update, arena, stream, fast);
+            }
+        }
+        const Tensor& final_upd = lp.has_ffn ? update : mixer;
+        const auto& final_conn  = lp.has_ffn ? lp.ffn_connection : lp.attention_connection;
+        if (layer + 1 < layers) {
+            const auto& next_lp = p.layers[static_cast<std::size_t>(layer + 1)];
+            const Tensor* rd2   = next_lp.is_moe ? &next_lp.moe.shortcut_reader : nullptr;
+            const Tensor* w2    = next_lp.is_moe ? &next_lp.moe.shortcut_norm : nullptr;
+            Tensor* out2        = next_lp.is_moe ? &shortcut : nullptr;
+            ops::wide_residual_write_read2(
+                streams_a, final_upd, final_conn.write, final_conn.retention, t.residual.max_forget,
+                next_lp.attention_connection.read, next_lp.attention_norm, rd2, w2, t.rms_norm_eps,
+                streams_cnt, &streams_a, attn_in, out2, stream);
+        } else {
+            ops::wide_residual_write_read2(
+                streams_a, final_upd, final_conn.write, final_conn.retention, t.residual.max_forget,
+                p.wide_residual_readout, p.final_norm, nullptr, nullptr, t.rms_norm_eps,
+                streams_cnt, nullptr, hidden, nullptr, stream);
+        }
+    }
+    for (const auto& seg : segments) {
+        seg.state->position = seg.start_position + seg.count;
+        seg.state->invalidate_indexer_cache();
+    }
+}
+
 void verify_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                     Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
                     SequenceState& state, GdpReplayRecord* replay, const ForwardFastPaths& fast) {

@@ -55,6 +55,18 @@ void prefill_forward(const Parameters& p, const Config& c, const Tensor& ids, Te
                      SequenceState* state = nullptr, MoeSideStream* moe_side = nullptr,
                      const ForwardFastPaths& fast = {}, const VisionOverlay* vision = nullptr);
 
+struct PackedPrefillSegment {
+    SequenceState* state       = nullptr;
+    std::int32_t offset        = 0;
+    std::int32_t count         = 0;
+    std::int32_t start_position = 0;
+};
+
+void prefill_forward_packed(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
+                            std::span<const PackedPrefillSegment> segments, WorkspaceArena& arena,
+                            DeviceExecutionView execution, MoeSideStream* moe_side = nullptr,
+                            const ForwardFastPaths& fast = {});
+
 void verify_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                     Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,
                     SequenceState& state, GdpReplayRecord* replay = nullptr,

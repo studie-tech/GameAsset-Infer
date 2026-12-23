@@ -328,11 +328,7 @@ public:
     [[nodiscard]] bool recovery_pending(SequenceHandle) const noexcept { return false; }
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing = nullptr,
                                                   runtime::TokenMaskProvider* masks = nullptr);
-    [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const {
-        (void)units;
-        (void)companion;
-        return false;
-    }
+    [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const;
     [[nodiscard]] PrefillGroupProgress advance_prefill_group(std::span<const SequenceHandle> sequences,
                                                              runtime::ExecutionTiming* failed_timing = nullptr,
                                                              runtime::TokenMaskProvider* masks       = nullptr);

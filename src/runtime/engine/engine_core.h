@@ -3050,19 +3050,31 @@ private:
                 reserve_resident_units();
                 // A failed restore leaves spare resources available to fresh requests.
                 // An in-flight restoration/reclaim keeps its own candidate until settled.
-                if (!admission_decision_ || !admission_decision_->restoring) {
+                const std::uint32_t admit_iters = kPrefillGroups ? max_concurrency_ : 1U;
+                bool admitted_any = false;
+                for (std::uint32_t ai = 0; ai < admit_iters; ++ai) {
+                    if (admission_decision_ && admission_decision_->restoring) { break; }
                     if (!admission_decision_ && consume_admission_check()) {
                         ++admission_generation_;
                         scheduler_.begin_admission_scan();
                     }
-                    if (admission_decision_ || scheduler_.admission_scan_pending()) {
-                        (void)try_admit_one(false);
+                    if (!admission_decision_ && !scheduler_.admission_scan_pending()) { break; }
+                    if (!try_admit_one(false)) { break; }
+                    admitted_any = true;
+                    if (instance_.program->has_context_transaction()) {
+                        executed |= progress_context_transaction(boundary);
+                        if (instance_.program->has_context_transaction()) { break; }
+                    } else if (ai + 1 < admit_iters && !free_lane()) {
+                        break;
                     }
                 }
                 hold_queued_sources();
                 if (instance_.program->has_context_transaction()) {
                     executed |= progress_context_transaction(boundary);
-                    if (!instance_.program->has_context_transaction()) { reserve_resident_units(); }
+                    if (!instance_.program->has_context_transaction()) { admitted_any = true; }
+                }
+                if (admitted_any && !instance_.program->has_context_transaction()) {
+                    reserve_resident_units();
                 }
                 const auto cancelled = snapshot_cancellations();
                 auto controls = scheduler_.build_control_membership(slots_, max_concurrency_);

@@ -2060,6 +2060,294 @@ public:
         return batch;
     }
 
+    [[nodiscard]] std::uint32_t prefill_unit_count(const Lane& lane, std::uint32_t idx) const {
+        const auto n                  = static_cast<std::uint32_t>(lane.prompt.size());
+        const std::uint32_t begin     = lane.prefill_cursor;
+        if (begin >= n) { return 0U; }
+        const std::uint32_t remaining = n - begin;
+        const std::uint32_t step_chunk =
+            (options.fast_paths.idle_wide_prefill && other_lane_decoding(idx) &&
+             remaining > prefill_chunk)
+                ? std::min<std::uint32_t>(prefill_chunk, 2048U)
+                : prefill_chunk;
+        std::uint32_t count = std::min(step_chunk, remaining);
+        if (options.context_cache_enabled && begin + count >= n && n <= max_cached_tokens &&
+            n > 2048U && remaining >= 4096U) {
+            const std::uint32_t last_tap = ((n - 16U) / kTapStep) * kTapStep;
+            if (last_tap > begin && last_tap < n) { count = last_tap - begin; }
+        }
+        return count;
+    }
+
+    [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units,
+                                     SequenceHandle companion) const {
+        if (current_device_sm_count() <= 64 || units.empty() ||
+            units.size() >= kMaximumConcurrency) {
+            return false;
+        }
+        const std::uint32_t c_idx = static_cast<std::uint32_t>(ContractAccess::lane(companion));
+        if (c_idx >= lanes.size() || !lanes[c_idx].bound) { return false; }
+        const Lane& c_lane = lanes[c_idx];
+        if (!c_lane.images.empty()) { return false; }
+        const std::uint32_t c_cnt = prefill_unit_count(c_lane, c_idx);
+        if (c_cnt == 0U) { return false; }
+        std::uint64_t total = c_cnt;
+        for (const SequenceHandle& s : units) {
+            const std::uint32_t u_idx = static_cast<std::uint32_t>(ContractAccess::lane(s));
+            if (u_idx >= lanes.size() || !lanes[u_idx].bound || u_idx == c_idx) { return false; }
+            const Lane& u_lane = lanes[u_idx];
+            if (!u_lane.images.empty()) { return false; }
+            const std::uint32_t u_cnt = prefill_unit_count(u_lane, u_idx);
+            if (u_cnt == 0U) { return false; }
+            total += u_cnt;
+        }
+        return total <= static_cast<std::uint64_t>(prefill_chunk);
+    }
+
+    PrefillGroupProgress advance_prefill_group(std::span<const SequenceHandle> sequences,
+                                               runtime::TokenMaskProvider* masks = nullptr) {
+        if (sequences.size() <= 1 || current_device_sm_count() <= 64) {
+            PrefillGroupProgress out;
+            for (std::size_t i = 0; i < sequences.size(); ++i) {
+                PrefillProgress step = advance_prefill(sequences[i], masks);
+                if (step.complete) {
+                    out.completed.push_back(static_cast<std::uint32_t>(i));
+                    if (step.pending.has_value() && !out.pending.has_value()) {
+                        out.pending.emplace(std::move(*step.pending));
+                    }
+                }
+                step.pending.reset();
+                out.lanes.push_back(std::move(step));
+            }
+            return out;
+        }
+
+        const auto prefill_start = std::chrono::steady_clock::now();
+        struct Item {
+            std::uint32_t idx   = 0;
+            std::uint32_t begin = 0;
+            std::uint32_t count = 0;
+            std::uint32_t off   = 0;
+            bool is_final       = false;
+        };
+        std::vector<Item> items;
+        items.reserve(sequences.size());
+        std::vector<execution::PackedPrefillSegment> segments;
+        segments.reserve(sequences.size());
+        std::uint32_t total_tokens = 0;
+        for (const SequenceHandle& seq : sequences) {
+            Lane& lane              = lane_for(seq);
+            const std::uint32_t idx = lane_index_of(lane);
+            const auto n            = static_cast<std::uint32_t>(lane.prompt.size());
+            const std::uint32_t cnt = prefill_unit_count(lane, idx);
+            if (cnt == 0U || n == 0U || n > max_context) {
+                throw std::logic_error("nemochonk packed prefill: invalid lane state");
+            }
+            Item it;
+            it.idx      = idx;
+            it.begin    = lane.prefill_cursor;
+            it.count    = cnt;
+            it.off      = total_tokens;
+            it.is_final = (it.begin + cnt >= n);
+            items.push_back(it);
+            auto& st = state_for(idx);
+            segments.push_back(execution::PackedPrefillSegment{
+                &st, static_cast<std::int32_t>(it.off), static_cast<std::int32_t>(it.count),
+                st.position});
+            total_tokens += cnt;
+        }
+
+        PrefillGroupProgress out;
+        out.lanes.resize(sequences.size());
+        {
+            auto scope          = arena->scope();
+            Tensor ids_packed   = arena->alloc(DType::I32, {static_cast<std::int32_t>(total_tokens)});
+            Tensor hidden_pack  = arena->alloc(DType::BF16, {H, static_cast<std::int32_t>(total_tokens)});
+            for (const auto& it : items) {
+                Lane& lane = lanes[it.idx];
+                if (it.begin == lane.reused_tokens && lane.reused_tokens > 0 &&
+                    lane.saved_prefix_hidden != nullptr && mtp_draft_tokens > 0 &&
+                    params.mtp.has_value()) {
+                    Tensor carry_h(d_prefill_carry + static_cast<std::size_t>(it.idx) * H * 2,
+                                   DType::BF16, {H, 1});
+                    check_cuda(cudaMemcpyAsync(carry_h.data, lane.saved_prefix_hidden,
+                                               static_cast<std::size_t>(H) * 2,
+                                               cudaMemcpyDeviceToDevice, stream),
+                               "packed prefix carry hidden copy");
+                    lane.prefill_have_carry = true;
+                }
+                check_cuda(cudaMemcpyAsync(
+                               static_cast<TokenId*>(ids_packed.data) + it.off,
+                               lane.prompt.data() + it.begin,
+                               static_cast<std::size_t>(it.count) * sizeof(TokenId),
+                               cudaMemcpyHostToDevice, stream),
+                           "packed prompt ids copy");
+            }
+
+            execution::prefill_forward_packed(params, config, ids_packed, hidden_pack, segments,
+                                              *arena, execution, &moe_side, options.fast_paths);
+
+            // Per-sequence MTP history update + prefix snapshot + state advancement
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                const auto& it = items[i];
+                Lane& lane     = lanes[it.idx];
+                auto& st       = state_for(it.idx);
+                Tensor ids_seg = ids_packed.slice(0, static_cast<std::int32_t>(it.off),
+                                                  static_cast<std::int32_t>(it.count));
+                Tensor hid_seg = hidden_pack.slice(1, static_cast<std::int32_t>(it.off),
+                                                   static_cast<std::int32_t>(it.count));
+                if (mtp_draft_tokens > 0 && params.mtp.has_value()) {
+                    Tensor carry_h(d_prefill_carry + static_cast<std::size_t>(it.idx) * H * 2,
+                                   DType::BF16, {H, 1});
+                    if (lane.prefill_have_carry) {
+                        Tensor first_id = ids_seg.slice(0, 0, 1);
+                        execution::mtp_append_history(params, config, first_id, carry_h, *arena,
+                                                      execution, st,
+                                                      static_cast<std::int32_t>(it.begin - 1),
+                                                      options.fast_paths, nullptr);
+                    }
+                    if (it.count > 1) {
+                        Tensor next_ids = ids_seg.slice(0, 1, static_cast<std::int32_t>(it.count - 1));
+                        Tensor prev_h   = hid_seg.slice(1, 0, static_cast<std::int32_t>(it.count - 1));
+                        execution::mtp_append_history(params, config, next_ids, prev_h, *arena,
+                                                      execution, st,
+                                                      static_cast<std::int32_t>(it.begin),
+                                                      options.fast_paths, nullptr);
+                    }
+                    if (!it.is_final) {
+                        const std::uint8_t* lc = static_cast<const std::uint8_t*>(hid_seg.data) +
+                                                 static_cast<std::size_t>(it.count - 1) * H * 2;
+                        check_cuda(cudaMemcpyAsync(carry_h.data, lc, static_cast<std::size_t>(H) * 2,
+                                                   cudaMemcpyDeviceToDevice, stream),
+                                   "packed MTP carry copy");
+                        lane.prefill_have_carry = true;
+                    }
+                }
+                const std::uint32_t next_pos = it.begin + it.count;
+                lane.prefill_cursor          = next_pos;
+                lane.processed              += it.count;
+                lane.pos                     = st.position;
+                auto& prog                   = out.lanes[i];
+                prog.summary.prompt_tokens   = static_cast<std::uint32_t>(lane.prompt.size());
+                prog.summary.reused_prompt_tokens = lane.reused_tokens;
+                prog.summary.prefix_reuse_path    = lane.reuse_path;
+                prog.processed_prompt_tokens      = it.count;
+                prog.complete                     = it.is_final;
+                const std::uint8_t* last_col = static_cast<const std::uint8_t*>(hid_seg.data) +
+                                               static_cast<std::size_t>(it.count - 1) * H * 2;
+                if (next_pos <= max_cached_tokens &&
+                    (it.is_final || (next_pos % kTapStep) == 0)) {
+                    std::vector<TokenId> prefix_toks(lane.prompt.begin(),
+                                                     lane.prompt.begin() + next_pos);
+                    save_prefix_snapshot(it.idx, prefix_toks, last_col, false);
+                }
+                if (it.is_final) {
+                    free_lane_vision(lane);
+                    st.mtp_position = st.position > 0 ? st.position - 1 : 0;
+                    if (last_hiddens != nullptr) {
+                        check_cuda(cudaMemcpyAsync(
+                                       last_hiddens + static_cast<std::size_t>(it.idx) * H * 2,
+                                       last_col, static_cast<std::size_t>(H) * 2,
+                                       cudaMemcpyDeviceToDevice, stream),
+                                   "packed last_hidden copy");
+                    }
+                    out.completed.push_back(static_cast<std::uint32_t>(i));
+                }
+            }
+
+            if (!out.completed.empty()) {
+                const std::size_t n_comp = out.completed.size();
+                bool all_greedy_screened = true;
+                for (std::size_t r = 0; r < n_comp; ++r) {
+                    const std::uint32_t row = out.completed[r];
+                    const Lane& lane        = lanes[items[row].idx];
+                    const bool masked_row =
+                        masks != nullptr && (masks->constrained(row) || masks->reasoning_ban(row).active());
+                    if (masked_row || !is_lane_greedy_screened(lane)) {
+                        all_greedy_screened = false;
+                        break;
+                    }
+                }
+                if (all_greedy_screened) {
+                    Tensor x_comp = arena->alloc(DType::BF16, {H, static_cast<std::int32_t>(n_comp)});
+                    for (std::size_t r = 0; r < n_comp; ++r) {
+                        const auto& it = items[out.completed[r]];
+                        const std::uint8_t* lc = static_cast<const std::uint8_t*>(hidden_pack.data) +
+                                                 static_cast<std::size_t>(it.off + it.count - 1) * H * 2;
+                        check_cuda(cudaMemcpyAsync(
+                                       static_cast<std::uint8_t*>(x_comp.data) + r * H * 2, lc,
+                                       static_cast<std::size_t>(H) * 2, cudaMemcpyDeviceToDevice,
+                                       stream),
+                                   "packed greedy head gather");
+                    }
+                    Tensor out_toks(d_batch_argmax, DType::I32, {static_cast<std::int32_t>(n_comp)});
+                    ops::screened_head_argmax_fp8(x_comp, params.output_head.weight,
+                                                  *params.output_head_screen, vocab,
+                                                  ops::ScreenedHeadPolicy{}, out_toks, *arena,
+                                                  stream);
+                    std::array<TokenId, kMaximumConcurrency> host_toks{};
+                    check_cuda(cudaMemcpyAsync(host_toks.data(), d_batch_argmax,
+                                               n_comp * sizeof(TokenId), cudaMemcpyDeviceToHost,
+                                               stream),
+                               "packed greedy argmax copy");
+                    check_cuda(cudaStreamSynchronize(stream), "packed greedy argmax wait");
+                    for (std::size_t r = 0; r < n_comp; ++r) {
+                        const std::uint32_t row = out.completed[r];
+                        Lane& lane              = lanes[items[row].idx];
+                        lane.pending            = host_toks[r];
+                        lane.decode_ready       = true;
+                        lane.round_start        = lane.pos - 1;
+                        lane.round_count        = 1;
+                        batch_rows[r]           = sequences[row];
+                        batch_tokens[r]         = lane.pending;
+                        batch_counts[r]         = 1;
+                        batch_failures[r]       = runtime::PendingRowFailure::None;
+                    }
+                } else {
+                    for (std::size_t r = 0; r < n_comp; ++r) {
+                        const std::uint32_t row = out.completed[r];
+                        const auto& it          = items[row];
+                        Lane& lane              = lanes[it.idx];
+                        const std::uint8_t* lc  = static_cast<const std::uint8_t*>(hidden_pack.data) +
+                                                  static_cast<std::size_t>(it.off + it.count - 1) * H * 2;
+                        project_head(lc, it.idx);
+                        bool dead = false;
+                        const ops::SamplingMask mask = fill_row_mask(masks, row, it.idx, dead);
+                        const auto fail = sample_lane(it.idx, masks, row, &mask, dead);
+                        lane.decode_ready = true;
+                        lane.round_start  = lane.pos - 1;
+                        lane.round_count  = 1;
+                        batch_rows[r]     = sequences[row];
+                        batch_tokens[r]   = lane.pending;
+                        batch_counts[r]   = 1;
+                        batch_failures[r] = fail;
+                    }
+                }
+                batch_stride        = 1;
+                batch_row_count     = n_comp;
+                pending_transaction = next_transaction++;
+                for (std::size_t r = 0; r < n_comp; ++r) {
+                    lanes[items[out.completed[r]].idx].transaction = pending_transaction;
+                }
+                PendingBatch batch;
+                ContractAccess::set_pending(
+                    batch, this, pending_transaction,
+                    std::span<const SequenceHandle>(batch_rows.data(), n_comp),
+                    std::span<const TokenId>(batch_tokens.data(), n_comp),
+                    std::span<const std::int32_t>(batch_counts.data(), n_comp), 1,
+                    runtime::ExecutionTiming{},
+                    std::span<const runtime::PendingRowFailure>(batch_failures.data(), n_comp));
+                out.pending.emplace(std::move(batch));
+            }
+        }
+        const std::uint64_t elapsed_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - prefill_start)
+                .count());
+        for (const auto& it : items) { lanes[it.idx].prefill_ns += elapsed_ns; }
+        return out;
+    }
+
     // Batched multi-lane MTP round for rows in [1, 8] (`B * (K + 1) <= 16`):
     // Supports greedy-unpenalized (fast screened argmax), sampled/penalized/mixed rows, AND
     // xgrammar-constrained / reasoning-banned rows via lossless speculative rejection sampling
@@ -3488,47 +3776,13 @@ PrefillProgress Program::advance_prefill(SequenceHandle sequence, runtime::Execu
                                          runtime::TokenMaskProvider* masks) {
     return impl_->advance_prefill(sequence, masks);
 }
+bool Program::prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const {
+    return impl_->prefill_joins(units, companion);
+}
 PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHandle> sequences,
                                                     runtime::ExecutionTiming*,
                                                     runtime::TokenMaskProvider* masks) {
-    class SingleRowMask final : public runtime::TokenMaskProvider {
-    public:
-        SingleRowMask(runtime::TokenMaskProvider& base, std::size_t row) noexcept
-            : base_(base), row_(row) {}
-        [[nodiscard]] bool constrained(std::size_t) const noexcept override {
-            return base_.constrained(row_);
-        }
-        [[nodiscard]] runtime::ReasoningBan reasoning_ban(std::size_t) const noexcept override {
-            return base_.reasoning_ban(row_);
-        }
-        std::uint64_t fill(std::size_t, std::span<const TokenId> drafts,
-                           std::span<std::uint32_t> words) override {
-            return base_.fill(row_, drafts, words);
-        }
-        void uploaded(std::size_t, std::size_t bytes) noexcept override {
-            base_.uploaded(row_, bytes);
-        }
-
-    private:
-        runtime::TokenMaskProvider& base_;
-        std::size_t row_;
-    };
-
-    PrefillGroupProgress out;
-    for (std::size_t i = 0; i < sequences.size(); ++i) {
-        std::optional<SingleRowMask> row_mask;
-        if (masks != nullptr) { row_mask.emplace(*masks, i); }
-        PrefillProgress step = impl_->advance_prefill(sequences[i], row_mask ? &*row_mask : nullptr);
-        if (step.complete) {
-            out.completed.push_back(static_cast<std::uint32_t>(i));
-            if (step.pending.has_value() && !out.pending.has_value()) {
-                out.pending.emplace(std::move(*step.pending));
-            }
-        }
-        step.pending.reset();
-        out.lanes.push_back(std::move(step));
-    }
-    return out;
+    return impl_->advance_prefill_group(sequences, masks);
 }
 PendingBatch Program::decode(std::span<const SequenceHandle> sequences, std::span<const runtime::RoundBudget>,
                              runtime::ExecutionTiming*, runtime::TokenMaskProvider* masks) {
