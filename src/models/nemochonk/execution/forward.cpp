@@ -992,6 +992,68 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
                                      attn_scale, stream, &dsa_arena);
             return;
         }
+        // Also batch sparse attention across all lanes when all lanes qualify for cached-index reuse
+        // (e.g. d16384 c=10 decode -> 1 batched kernel launch instead of 10 serial launches/layer!).
+        const std::int32_t reuse_win =
+            amortize_indexer ? dsa_decode_index_reuse_window(is_mtp) : 0;
+        constexpr std::int32_t kAmortizeMinDepthBatch = 8192;
+        bool all_sparse_reuse =
+            (reuse_win > 0 && top_k > reuse_win && tokens_per_lane <= reuse_win);
+        for (std::int32_t b = 0; all_sparse_reuse && b < lanes; ++b) {
+            const LayerDecodeState& ls = *layer_states[b];
+            const std::int32_t pos     = positions[b];
+            const std::int32_t n       = pos + tokens_per_lane;
+            if (n <= top_k || n < kAmortizeMinDepthBatch || ls.cached_idx.data == nullptr ||
+                pos < (top_k - reuse_win) || (ls.k_cache.dtype == DType::FP8_E4M3FN) != fp8_kv0) {
+                all_sparse_reuse = false;
+            }
+        }
+        if (all_sparse_reuse) {
+            auto sscope = dsa_arena.scope();
+            Tensor idx_all = dsa_arena.alloc(DType::I32, {top_k, lanes * tokens_per_lane});
+            for (std::int32_t b = 0; b < lanes; ++b) {
+                LayerDecodeState& ls   = *layer_states[b];
+                const std::int32_t pos = positions[b];
+                const std::int32_t n   = pos + tokens_per_lane;
+                const std::int32_t off = b * tokens_per_lane;
+                const bool hit =
+                    ls.cached_idx_pos >= 0 && pos >= ls.cached_idx_pos && ls.cached_idx_k > 0 &&
+                    (pos + tokens_per_lane - ls.cached_idx_pos) <= (top_k - ls.cached_idx_k);
+                if (!hit) {
+                    const std::int32_t k_hist = top_k - reuse_win;
+                    Tensor lens1(d_lens, DType::I32, {1});
+                    ops::fill_causal_lens(lens1, pos, stream);
+                    Tensor iq0  = rec.iq.slice(1, off, 1).view({id, ih, 1});
+                    Tensor iw0  = rec.iw.slice(1, off, 1);
+                    Tensor ik_h = ls.ik_cache.slice(1, 0, pos);
+                    const bool fp8_ik = (ls.ik_cache.dtype == DType::FP8_E4M3FN);
+                    Tensor iks_h      = fp8_ik ? ls.ik_scales.slice(0, 0, pos) : Tensor{};
+                    Tensor scores1(d_scores, DType::FP32, {pos, 1});
+                    ops::indexer_scores(iq0, ik_h, iw0, scores1, ih, id, wts_scale, stream,
+                                        fp8_ik ? &iks_h : nullptr);
+                    Tensor dst_cached = ls.cached_idx.slice(0, 0, k_hist).view({k_hist, 1});
+                    ops::indexer_topk(scores1, lens1, nullptr, dst_cached, k_hist, 0, stream);
+                    ls.cached_idx_pos = pos;
+                    ls.cached_idx_k   = k_hist;
+                }
+                Tensor idx_b = idx_all.slice(1, off, tokens_per_lane);
+                ops::indexer_expand_cached_idx(ls.cached_idx, idx_b, ls.cached_idx_k,
+                                               ls.cached_idx_pos, pos, stream);
+                bt.k_raw[b]     = ls.k_cache.data;
+                bt.v_raw[b]     = ls.v_cache.data;
+                bt.k_scales[b]  = fp8_kv0 ? static_cast<const float*>(ls.k_scales.data) : nullptr;
+                bt.v_scales[b]  = fp8_kv0 ? static_cast<const float*>(ls.v_scales.data) : nullptr;
+                bt.idx[b]       = static_cast<const std::int32_t*>(idx_b.data);
+                bt.start_pos[b] = pos;
+                bt.n[b]         = n;
+                bt.topk[b]      = top_k;
+            }
+            Tensor q_all   = rec.q.view({kd, qh, lanes * tokens_per_lane});
+            Tensor out_all = rec.attn.view({kd, qh, lanes * tokens_per_lane});
+            ops::dsa_batch_attention(lanes, tokens_per_lane, q_all, bt, fp8_kv0, out_all,
+                                     attn_scale, stream, &dsa_arena);
+            return;
+        }
     }
 
     for (std::int32_t b = 0; b < lanes; ++b) {

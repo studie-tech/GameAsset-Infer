@@ -112,6 +112,80 @@ __global__ __launch_bounds__(704, 2) void fp8_a8_quantize_d5632_kernel(
     if (tid == 0) scales[token] = scale;
 }
 
+// Single-pass 512-thread uint4 dynamic FP8 row quantizer for K % 8 == 0 && K <= 8192.
+// Holds up to 2 uint4 vectors/thread (16 BF16 elements) in registers -> zero second read of x.
+__global__ void __launch_bounds__(512)
+fp8_a8_quantize_vec_kernel(const __nv_bfloat16* __restrict__ x, std::uint8_t* __restrict__ codes,
+                           float* __restrict__ scales, std::int32_t K) {
+    pdl::enter();
+    const std::int32_t t      = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t tid    = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t n_u4   = K >> 3;
+    const uint4* src          = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * K);
+    uint2* dst                = reinterpret_cast<uint2*>(codes + static_cast<std::int64_t>(t) * K);
+
+    float vals[16];
+    float local_max = 0.0F;
+    const bool has0 = (tid < n_u4);
+    const bool has1 = (tid + 512 < n_u4);
+    if (has0) {
+        const uint4 raw = src[tid];
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __bfloat1622float2(p[j]);
+            vals[j * 2 + 0] = f.x; vals[j * 2 + 1] = f.y;
+            local_max = fmaxf(local_max, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+    }
+    if (has1) {
+        const uint4 raw = src[tid + 512];
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __bfloat1622float2(p[j]);
+            vals[8 + j * 2 + 0] = f.x; vals[8 + j * 2 + 1] = f.y;
+            local_max = fmaxf(local_max, fmaxf(fabsf(f.x), fabsf(f.y)));
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xFFFFFFFFU, local_max, o));
+    }
+    __shared__ float s_wmax[16];
+    if ((tid & 31) == 0) s_wmax[tid >> 5] = local_max;
+    __syncthreads();
+    if (tid < 16) {
+        float m = s_wmax[tid];
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0x0000FFFFU, m, o));
+        }
+        s_wmax[tid] = m;
+    }
+    __syncthreads();
+    const float amax      = s_wmax[0];
+    const float row_scale = amax > 0.0F ? (amax / 448.0F) : 1.0F;
+    const float inv_scale = amax > 0.0F ? (448.0F / amax) : 0.0F;
+    if (tid == 0) scales[t] = row_scale;
+
+    auto pack8 = [&](int base_idx) -> uint2 {
+        std::uint8_t b[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            __nv_fp8_e4m3 q(vals[base_idx + j] * inv_scale);
+            b[j] = *reinterpret_cast<const std::uint8_t*>(&q);
+        }
+        std::uint32_t w0 = static_cast<std::uint32_t>(b[0]) | (static_cast<std::uint32_t>(b[1]) << 8) |
+                           (static_cast<std::uint32_t>(b[2]) << 16) | (static_cast<std::uint32_t>(b[3]) << 24);
+        std::uint32_t w1 = static_cast<std::uint32_t>(b[4]) | (static_cast<std::uint32_t>(b[5]) << 8) |
+                           (static_cast<std::uint32_t>(b[6]) << 16) | (static_cast<std::uint32_t>(b[7]) << 24);
+        return make_uint2(w0, w1);
+    };
+    if (has0) dst[tid] = pack8(0);
+    if (has1) dst[tid + 512] = pack8(8);
+}
+
 __global__ __launch_bounds__(256, 2) void fp8_a8_quantize_dynamic_kernel(
     const __nv_bfloat16* __restrict__ input, std::uint8_t* __restrict__ codes,
     float* __restrict__ scales, int k) {
@@ -725,11 +799,11 @@ bool try_cublaslt_fp8_a8_bf16(const std::uint8_t* x_q, const float* x_scales,
                               std::int32_t T_pad, std::int32_t T_valid, cudaStream_t stream) {
     if (T_pad < 16 || (T_pad % 16 != 0) || (N % 16 != 0) || (K % 16 != 0)) return false;
     auto& st = CublasLtFp8State::get();
-    if (st.handle == nullptr) {
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone)
-            return false;
-    }
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
+                            cap_st != cudaStreamCaptureStatusNone);
+    if (st.handle == nullptr && capturing) return false;
+
     cublasLtMatmulAlgo_t algo{};
     bool ok = false;
     cublasLtMatmulDesc_t desc = nullptr;
@@ -749,23 +823,91 @@ bool try_cublaslt_fp8_a8_bf16(const std::uint8_t* x_q, const float* x_scales,
             cublasLtMatrixLayoutDestroy(lD); cublasLtMatmulDescDestroy(desc);
             return false;
         }
+        auto tune_for = [&](std::int32_t m_pad, cublasLtMatrixLayout_t lb_t, cublasLtMatrixLayout_t ld_t,
+                            const void* bx_ptr, void* out_ptr, bool can_time) -> CublasLtFp8State::CachedAlgo {
+            cublasLtMatmulPreference_t pref = nullptr;
+            cublasLtMatmulPreferenceCreate(&pref);
+            const std::size_t tune_ws = can_time && (bx_ptr == nullptr) ? (st.ws_bytes / 2) : st.ws_bytes;
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                 &tune_ws, sizeof(tune_ws));
+            cublasLtMatmulHeuristicResult_t res[12];
+            int returned = 0;
+            const auto hst = cublasLtMatmulAlgoGetHeuristic(st.handle, desc, lA, lb_t, ld_t, ld_t,
+                                                            pref, can_time ? 12 : 1, res, &returned);
+            cublasLtMatmulPreferenceDestroy(pref);
+            CublasLtFp8State::CachedAlgo entry;
+            if (hst != CUBLAS_STATUS_SUCCESS || returned <= 0) return entry;
+            entry.valid = true;
+            entry.algo  = res[0].algo;
+            if (!can_time || returned <= 1 || st.ws == nullptr) return entry;
+            const void* b_use = bx_ptr;
+            void* d_use       = out_ptr;
+            void* ws_use      = st.ws;
+            std::size_t ws_u  = st.ws_bytes;
+            if (b_use == nullptr || d_use == nullptr) {
+                const std::size_t need_b = static_cast<std::size_t>(K) * m_pad;
+                const std::size_t need_d = static_cast<std::size_t>(N) * m_pad * 2ULL;
+                const std::size_t half   = st.ws_bytes / 2;
+                if (need_b + need_d + 512 > half) return entry;
+                ws_u   = half;
+                auto* base = static_cast<std::uint8_t*>(st.ws) + half;
+                b_use  = base;
+                d_use  = base + ((need_b + 255ULL) & ~255ULL);
+            }
+            cudaEvent_t e0 = nullptr, e1 = nullptr;
+            if (cudaEventCreate(&e0) != cudaSuccess || cudaEventCreate(&e1) != cudaSuccess) {
+                if (e0) cudaEventDestroy(e0);
+                return entry;
+            }
+            const float alpha = 1.0F, beta = 0.0F;
+            float best_ms = 1e9F;
+            for (int i = 0; i < returned; ++i) {
+                if (cublasLtMatmul(st.handle, desc, &alpha, weight.qdata, lA, b_use, lb_t, &beta,
+                                   nullptr, ld_t, d_use, ld_t, &res[i].algo, ws_use, ws_u,
+                                   stream) != CUBLAS_STATUS_SUCCESS) {
+                    continue;
+                }
+                cudaEventRecord(e0, stream);
+                for (int r = 0; r < 3; ++r) {
+                    (void)cublasLtMatmul(st.handle, desc, &alpha, weight.qdata, lA, b_use, lb_t,
+                                         &beta, nullptr, ld_t, d_use, ld_t, &res[i].algo, ws_use,
+                                         ws_u, stream);
+                }
+                cudaEventRecord(e1, stream);
+                if (cudaEventSynchronize(e1) == cudaSuccess) {
+                    float ms = 1e9F;
+                    if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms < best_ms) {
+                        best_ms    = ms;
+                        entry.algo = res[i].algo;
+                    }
+                }
+            }
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+            return entry;
+        };
+
         const CublasLtFp8State::Key key{N, K, T_pad};
         auto it = st.algos.find(key);
         if (it != st.algos.end()) {
             ok = it->second.valid; algo = it->second.algo;
         } else {
-            cublasLtMatmulPreference_t pref = nullptr;
-            cublasLtMatmulPreferenceCreate(&pref);
-            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                 &st.ws_bytes, sizeof(st.ws_bytes));
-            cublasLtMatmulHeuristicResult_t res[1]; int returned = 0;
-            const auto hst = cublasLtMatmulAlgoGetHeuristic(st.handle, desc, lA, lB, lD, lD, pref, 1, res, &returned);
-            cublasLtMatmulPreferenceDestroy(pref);
-            CublasLtFp8State::CachedAlgo entry;
-            if (hst == CUBLAS_STATUS_SUCCESS && returned > 0) {
-                entry.valid = true; entry.algo = res[0].algo; ok = true; algo = entry.algo;
+            auto entry = tune_for(T_pad, lB, lD, x_q, out_gemm, !capturing);
+            ok   = entry.valid;
+            algo = entry.algo;
+            if (!capturing || entry.valid) {
+                st.algos.emplace(key, entry);
             }
-            st.algos.emplace(key, entry);
+            // During non-captured decode warmup (T_pad == 16), pre-tune T_pad == 32 for B=10 K=1 graph!
+            if (!capturing && T_pad == 16 && st.algos.find(CublasLtFp8State::Key{N, K, 32}) == st.algos.end()) {
+                cublasLtMatrixLayout_t lB32 = nullptr, lD32 = nullptr;
+                cublasLtMatrixLayoutCreate(&lB32, CUDA_R_8F_E4M3, K, 32, K);
+                cublasLtMatrixLayoutCreate(&lD32, CUDA_R_16BF, N, 32, N);
+                auto e32 = tune_for(32, lB32, lD32, nullptr, nullptr, true);
+                if (e32.valid) st.algos.emplace(CublasLtFp8State::Key{N, K, 32}, e32);
+                cublasLtMatrixLayoutDestroy(lB32);
+                cublasLtMatrixLayoutDestroy(lD32);
+            }
         }
     }
     if (ok) {
@@ -840,6 +982,11 @@ void fp8_generic_launch(const Tensor& x, const Weight& weight, Tensor& out, Line
                     {dim3(static_cast<unsigned>(T)), dim3(704), 0, stream},
                     fp8_a8_quantize_d5632_kernel, static_cast<const __nv_bfloat16*>(x.data),
                     scratch.codes, scratch.scales));
+            } else if ((K & 7) == 0 && K <= 8192) {
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(static_cast<unsigned>(T)), dim3(512), 0, stream},
+                    fp8_a8_quantize_vec_kernel, static_cast<const __nv_bfloat16*>(x.data),
+                    scratch.codes, scratch.scales, K));
             } else {
                 CUDA_CHECK(pdl::launch_consumer(
                     {dim3(static_cast<unsigned>(T)), dim3(256), 0, stream},
@@ -860,6 +1007,11 @@ void fp8_generic_launch(const Tensor& x, const Weight& weight, Tensor& out, Line
                     {dim3(static_cast<unsigned>(t_main)), dim3(704), 0, stream},
                     fp8_a8_quantize_d5632_kernel, static_cast<const __nv_bfloat16*>(x.data),
                     scratch.codes, scratch.scales));
+            } else if ((K & 7) == 0 && K <= 8192) {
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(static_cast<unsigned>(t_main)), dim3(512), 0, stream},
+                    fp8_a8_quantize_vec_kernel, static_cast<const __nv_bfloat16*>(x.data),
+                    scratch.codes, scratch.scales, K));
             } else {
                 CUDA_CHECK(pdl::launch_consumer(
                     {dim3(static_cast<unsigned>(t_main)), dim3(256), 0, stream},

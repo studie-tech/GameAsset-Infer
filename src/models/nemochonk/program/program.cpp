@@ -2097,7 +2097,12 @@ public:
         }();
         std::uint32_t K_cap = std::min<std::uint32_t>(mtp_draft_tokens, max_k_budget);
         if (rows == 1) {
-            if (options.mtp_draft_tokens_auto) { K_cap = std::min<std::uint32_t>(K_cap, large_gpu ? 5U : 3U); }
+            if (options.mtp_draft_tokens_auto) {
+                const std::uint32_t c1_cap =
+                    large_gpu ? (state_for(static_cast<std::uint32_t>(ContractAccess::lane(sequences[0]))).position < 4096 ? 5U : 3U)
+                              : 3U;
+                K_cap = std::min<std::uint32_t>(K_cap, c1_cap);
+            }
         } else if (rows == 2) {
             K_cap = std::min<std::uint32_t>(K_cap, large_gpu ? 3U : 2U);
         } else if (rows <= 4) {
