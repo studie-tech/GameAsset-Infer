@@ -594,17 +594,19 @@ void dispatch_typed(const __nv_bfloat16* x, const std::uint8_t* codes, const Sca
 
 #ifdef INFERNIX_HAS_CUBLASLT
 template <typename ScaleT>
-__global__ void fp8_rowwise_scale_bf16_inplace_kernel(__nv_bfloat16* __restrict__ out,
-                                                      const ScaleT* __restrict__ w_scales,
-                                                      const float* __restrict__ x_scales,
-                                                      std::int32_t N, std::int32_t T) {
+__global__ void fp8_rowwise_scale_bf16_kernel(const __nv_bfloat16* __restrict__ src,
+                                              __nv_bfloat16* __restrict__ dst,
+                                              const ScaleT* __restrict__ w_scales,
+                                              const float* __restrict__ x_scales,
+                                              std::int32_t N, std::int32_t T) {
     const std::int32_t t  = static_cast<std::int32_t>(blockIdx.y);
     const std::int32_t n0 = (static_cast<std::int32_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
     if (t >= T || n0 >= N) return;
     const float sx = x_scales[t];
-    __nv_bfloat16* ptr = out + static_cast<std::int64_t>(t) * N + n0;
+    const __nv_bfloat16* sptr = src + static_cast<std::int64_t>(t) * N + n0;
+    __nv_bfloat16* ptr        = dst + static_cast<std::int64_t>(t) * N + n0;
     if (n0 + 8 <= N) {
-        uint4 raw = *reinterpret_cast<const uint4*>(ptr);
+        uint4 raw = *reinterpret_cast<const uint4*>(sptr);
         __nv_bfloat162* v2 = reinterpret_cast<__nv_bfloat162*>(&raw);
         if constexpr (std::is_same_v<ScaleT, __nv_bfloat16>) {
             uint4 sw_raw = *reinterpret_cast<const uint4*>(w_scales + n0);
@@ -631,7 +633,7 @@ __global__ void fp8_rowwise_scale_bf16_inplace_kernel(__nv_bfloat16* __restrict_
             const float sw = std::is_same_v<ScaleT, __nv_bfloat16>
                                  ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(w_scales)[n])
                                  : reinterpret_cast<const float*>(w_scales)[n];
-            ptr[n - n0] = __float2bfloat16_rn(__bfloat162float(ptr[n - n0]) * (sw * sx));
+            ptr[n - n0] = __float2bfloat16_rn(__bfloat162float(sptr[n - n0]) * (sw * sx));
         }
     }
 }
@@ -667,11 +669,16 @@ struct CublasLtFp8State {
 };
 
 bool try_cublaslt_fp8_a8_bf16(const std::uint8_t* x_q, const float* x_scales,
-                              const Weight& weight, __nv_bfloat16* out_bf16,
-                              std::int32_t N, std::int32_t K, std::int32_t T,
-                              cudaStream_t stream) {
-    if (T < 16 || (T % 16 != 0) || (N % 16 != 0) || (K % 16 != 0)) return false;
+                              const Weight& weight, __nv_bfloat16* out_gemm,
+                              __nv_bfloat16* out_dst, std::int32_t N, std::int32_t K,
+                              std::int32_t T_pad, std::int32_t T_valid, cudaStream_t stream) {
+    if (T_pad < 16 || (T_pad % 16 != 0) || (N % 16 != 0) || (K % 16 != 0)) return false;
     auto& st = CublasLtFp8State::get();
+    if (st.handle == nullptr) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone)
+            return false;
+    }
     cublasLtMatmulAlgo_t algo{};
     bool ok = false;
     cublasLtMatmulDesc_t desc = nullptr;
@@ -682,8 +689,8 @@ bool try_cublaslt_fp8_a8_bf16(const std::uint8_t* x_q, const float* x_scales,
     cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
     cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
     cublasLtMatrixLayoutCreate(&lA, CUDA_R_8F_E4M3, K, N, K);
-    cublasLtMatrixLayoutCreate(&lB, CUDA_R_8F_E4M3, K, T, K);
-    cublasLtMatrixLayoutCreate(&lD, CUDA_R_16BF, N, T, N);
+    cublasLtMatrixLayoutCreate(&lB, CUDA_R_8F_E4M3, K, T_pad, K);
+    cublasLtMatrixLayoutCreate(&lD, CUDA_R_16BF, N, T_pad, N);
     {
         std::lock_guard<std::mutex> lock(st.mu);
         if (!st.ensure_init()) {
@@ -691,7 +698,7 @@ bool try_cublaslt_fp8_a8_bf16(const std::uint8_t* x_q, const float* x_scales,
             cublasLtMatrixLayoutDestroy(lD); cublasLtMatmulDescDestroy(desc);
             return false;
         }
-        const CublasLtFp8State::Key key{N, K, T};
+        const CublasLtFp8State::Key key{N, K, T_pad};
         auto it = st.algos.find(key);
         if (it != st.algos.end()) {
             ok = it->second.valid; algo = it->second.algo;
@@ -713,19 +720,19 @@ bool try_cublaslt_fp8_a8_bf16(const std::uint8_t* x_q, const float* x_scales,
     if (ok) {
         const float alpha = 1.0F, beta = 0.0F;
         ok = (cublasLtMatmul(st.handle, desc, &alpha, weight.qdata, lA, x_q, lB, &beta,
-                             nullptr, lD, out_bf16, lD, &algo, st.ws, st.ws_bytes, stream) == CUBLAS_STATUS_SUCCESS);
+                             nullptr, lD, out_gemm, lD, &algo, st.ws, st.ws_bytes, stream) == CUBLAS_STATUS_SUCCESS);
     }
     cublasLtMatrixLayoutDestroy(lA); cublasLtMatrixLayoutDestroy(lB);
     cublasLtMatrixLayoutDestroy(lD); cublasLtMatmulDescDestroy(desc);
     if (!ok) return false;
     const unsigned gx = static_cast<unsigned>(((N + 7) / 8 + 255) / 256);
-    const dim3 grid(gx, static_cast<unsigned>(T));
+    const dim3 grid(gx, static_cast<unsigned>(T_valid));
     if (weight.qtype == QType::FP8_E4M3FN_ROW_F32) {
-        fp8_rowwise_scale_bf16_inplace_kernel<float><<<grid, 256, 0, stream>>>(
-            out_bf16, static_cast<const float*>(weight.scales), x_scales, N, T);
+        fp8_rowwise_scale_bf16_kernel<float><<<grid, 256, 0, stream>>>(
+            out_gemm, out_dst, static_cast<const float*>(weight.scales), x_scales, N, T_valid);
     } else {
-        fp8_rowwise_scale_bf16_inplace_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
-            out_bf16, static_cast<const __nv_bfloat16*>(weight.scales), x_scales, N, T);
+        fp8_rowwise_scale_bf16_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+            out_gemm, out_dst, static_cast<const __nv_bfloat16*>(weight.scales), x_scales, N, T_valid);
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
@@ -738,11 +745,17 @@ std::size_t fp8_generic_workspace_capacity_bytes(QType qtype, std::int32_t n, st
                                                  LinearPolicy policy, std::int32_t min_tokens,
                                                  std::int32_t max_tokens) {
     (void)min_tokens;
-    if (!allows_a8(policy) || max_tokens < 17) return 0;
+    if (!allows_a8(policy)) return 0;
+    const bool large_gpu = current_device_sm_count() > 64;
+    if (!large_gpu && max_tokens < 17) return 0;
     const bool tma_ok = (qtype == QType::FP8_E4M3FN_ROW_BF16) && n >= 128 && (n % 128 == 0) && k >= 128 && (k % 128 == 0);
-    const bool lt_ok  = (current_device_sm_count() > 64) && n >= 32 && (n % 16 == 0) && k >= 128 && (k % 16 == 0);
+    const bool lt_ok  = large_gpu && n >= 32 && (n % 16 == 0) && k >= 128 && (k % 16 == 0);
     if (!tma_ok && !lt_ok) return 0;
-    return fp8_a8_workspace_capacity_bytes(max_tokens, k, generic_partial_bytes(max_tokens));
+    const std::int32_t t_pad = large_gpu ? ((max_tokens + 15) & ~15) : max_tokens;
+    const std::size_t pad_out = (large_gpu && (max_tokens % 16) != 0)
+                                    ? (static_cast<std::size_t>(t_pad) * static_cast<std::size_t>(n) * 2ULL + 512ULL)
+                                    : 0ULL;
+    return fp8_a8_workspace_capacity_bytes(t_pad, k, generic_partial_bytes(max_tokens)) + pad_out;
 }
 
 void fp8_generic_launch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
@@ -754,9 +767,55 @@ void fp8_generic_launch(const Tensor& x, const Weight& weight, Tensor& out, Line
     const std::int32_t K = weight.k;
     const std::int32_t T = x.ne[1];
 
-    // On datacenter Blackwell (148+ SMs, 6+ TB/s), FP32 GEMV becomes compute-bound at T>=4.
-    // Hardware TMA + BF16 Tensor Core A16 schedules saturate 4.5+ TB/s across T=2..16 with zero
-    // activation quantization loss and flat latency from T=4 through T=16.
+#ifdef INFERNIX_HAS_CUBLASLT
+    // On datacenter Blackwell (sm_103a, 148+ SMs), cuBLASLt FP8 (tcgen05) runs at 4.1-6.5 TB/s
+    // flat across T=1..64 (padded to multiple of 16) and 4,400+ TFLOPS on prefill.
+    if (current_device_sm_count() > 64 && allows_a8(policy) && workspace != nullptr &&
+        out.dtype == DType::BF16 && N >= 32 && (N % 16 == 0) && K >= 128 && (K % 16 == 0) &&
+        (T >= 2 || (T == 1 && N >= 5632 && K >= 2560))) {
+        const std::int32_t t_pad = (T + 15) & ~15;
+        if (T == t_pad || T <= 64) {
+            auto scope = workspace->scope();
+            const auto scratch = allocate_fp8_a8_workspace(*workspace, t_pad, K, 0);
+            __nv_bfloat16* out_dst  = static_cast<__nv_bfloat16*>(out.data);
+            __nv_bfloat16* out_gemm = out_dst;
+            Tensor pad_buf;
+            if (T < t_pad) {
+                pad_buf  = workspace->alloc(DType::BF16, {N, t_pad});
+                out_gemm = static_cast<__nv_bfloat16*>(pad_buf.data);
+            }
+            CUDA_CHECK(pdl::launch_consumer(
+                {dim3(static_cast<unsigned>(T)), dim3(256), 0, stream},
+                fp8_a8_quantize_dynamic_kernel, static_cast<const __nv_bfloat16*>(x.data),
+                scratch.codes, scratch.scales, K));
+            if (try_cublaslt_fp8_a8_bf16(scratch.codes, scratch.scales, weight, out_gemm, out_dst,
+                                         N, K, t_pad, T, stream)) {
+                return;
+            }
+        } else {
+            const std::int32_t t_main = T & ~15;
+            const std::int32_t t_rem  = T - t_main;
+            auto scope = workspace->scope();
+            const auto scratch = allocate_fp8_a8_workspace(*workspace, t_main, K, 0);
+            CUDA_CHECK(pdl::launch_consumer(
+                {dim3(static_cast<unsigned>(t_main)), dim3(256), 0, stream},
+                fp8_a8_quantize_dynamic_kernel, static_cast<const __nv_bfloat16*>(x.data),
+                scratch.codes, scratch.scales, K));
+            if (try_cublaslt_fp8_a8_bf16(scratch.codes, scratch.scales, weight,
+                                         static_cast<__nv_bfloat16*>(out.data),
+                                         static_cast<__nv_bfloat16*>(out.data),
+                                         N, K, t_main, t_main, stream)) {
+                if (t_rem > 0) {
+                    Tensor x_rem   = x.slice(1, t_main, t_rem);
+                    Tensor out_rem = out.slice(1, t_main, t_rem);
+                    fp8_generic_launch(x_rem, weight, out_rem, policy, workspace, stream);
+                }
+                return;
+            }
+        }
+    }
+#endif
+
     if (current_device_sm_count() > 64 && weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
         out.dtype == DType::BF16 && T >= 2 && T <= 16 && K >= 128 && (K % 128 == 0) &&
         N >= 32 && (N % 32 == 0) && (T >= 5 || N > 3072)) {
@@ -769,29 +828,6 @@ void fp8_generic_launch(const Tensor& x, const Weight& weight, Tensor& out, Line
         }
         return;
     }
-
-#ifdef INFERNIX_HAS_CUBLASLT
-    if (current_device_sm_count() > 64 && allows_a8(policy) && workspace != nullptr &&
-        out.dtype == DType::BF16 && T >= 17 && N >= 32 && (N % 16 == 0) && K >= 128 && (K % 16 == 0)) {
-        const std::int32_t t_main = T & ~15;
-        const std::int32_t t_rem  = T - t_main;
-        auto scope = workspace->scope();
-        const auto scratch = allocate_fp8_a8_workspace(*workspace, t_main, K, 0);
-        CUDA_CHECK(pdl::launch_consumer(
-            {dim3(static_cast<unsigned>(t_main)), dim3(256), 0, stream},
-            fp8_a8_quantize_dynamic_kernel, static_cast<const __nv_bfloat16*>(x.data),
-            scratch.codes, scratch.scales, K));
-        if (try_cublaslt_fp8_a8_bf16(scratch.codes, scratch.scales, weight,
-                                     static_cast<__nv_bfloat16*>(out.data), N, K, t_main, stream)) {
-            if (t_rem > 0) {
-                Tensor x_rem   = x.slice(1, t_main, t_rem);
-                Tensor out_rem = out.slice(1, t_main, t_rem);
-                fp8_generic_launch(x_rem, weight, out_rem, policy, nullptr, stream);
-            }
-            return;
-        }
-    }
-#endif
 
     if (eligible_for_tma(weight.qtype, N, K, T, out.dtype)) {
         if (allows_a8(policy) && workspace != nullptr) {

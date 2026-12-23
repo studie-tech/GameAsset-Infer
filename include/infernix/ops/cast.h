@@ -30,4 +30,9 @@ namespace infernix::ops {
  */
 void cast_fp32_to_bf16(const Tensor& source, Tensor& destination, cudaStream_t stream);
 
+// Splits a packed feature-major BF16 tensor [src_stride, T] into up to 6 contiguous
+// BF16 output tensors [width[i], T] at feature offsets off[i] (all multiples of 8).
+void split_packed_bf16(const Tensor& src, int count, Tensor* const* dsts,
+                       const std::int32_t* offsets, cudaStream_t stream);
+
 } // namespace infernix::ops

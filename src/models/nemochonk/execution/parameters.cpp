@@ -3,6 +3,8 @@
 #include "models/nemochonk/execution/parameters.h"
 
 #include "infernix/ops/screened_head.h"
+#include "core/device.h"
+#include <cstdlib>
 
 #include <cuda_runtime.h>
 
@@ -86,7 +88,79 @@ IndexerParameters indexer(const Model& model, const Config& c, const IndexerWeig
     return out;
 }
 
-GdpParameters gdp(const Model& model, const Config& c, const GdpWeights& w) {
+
+bool fuse_projections_enabled() {
+    if (current_device_sm_count() <= 64) return false;
+    const char* s = std::getenv("INFERNIX_FUSE_PROJECTIONS");
+    return (s == nullptr || s[0] != '0');
+}
+
+std::optional<LinearParameters> fuse_fp8_row_bf16(
+    std::initializer_list<const LinearParameters*> parts, std::vector<void*>& owned) {
+    if (!fuse_projections_enabled()) return std::nullopt;
+    std::int32_t k = 0;
+    std::int32_t n_total = 0;
+    for (const LinearParameters* lp : parts) {
+        if (lp == nullptr || lp->weight.qtype != QType::FP8_E4M3FN_ROW_BF16 ||
+            lp->weight.qdata == nullptr || lp->weight.scales == nullptr) {
+            return std::nullopt;
+        }
+        if (k == 0) k = lp->weight.k;
+        else if (lp->weight.k != k) return std::nullopt;
+        if ((lp->weight.n % 8) != 0) return std::nullopt;
+        n_total += lp->weight.n;
+    }
+    if (k < 128 || (k % 128) != 0 || n_total <= 0) return std::nullopt;
+    const std::int32_t n_pad = (n_total + 127) & ~127;
+    const std::size_t q_bytes     = static_cast<std::size_t>(n_pad) * static_cast<std::size_t>(k);
+    const std::size_t scale_off   = (q_bytes + 255ULL) & ~255ULL;
+    const std::size_t s_bytes     = static_cast<std::size_t>(n_pad) * 2ULL;
+    const std::size_t total_bytes = scale_off + s_bytes;
+    void* d_payload = nullptr;
+    if (cudaMalloc(&d_payload, total_bytes) != cudaSuccess) {
+        return std::nullopt;
+    }
+    auto* d_q = static_cast<std::uint8_t*>(d_payload);
+    auto* d_s = static_cast<std::uint8_t*>(d_payload) + scale_off;
+    if (n_pad > n_total) {
+        const std::size_t pad_rows = static_cast<std::size_t>(n_pad - n_total);
+        cudaMemset(d_q + static_cast<std::size_t>(n_total) * k, 0, pad_rows * k);
+        cudaMemset(d_s + static_cast<std::size_t>(n_total) * 2ULL, 0, pad_rows * 2ULL);
+    }
+    std::size_t row_off = 0;
+    for (const LinearParameters* lp : parts) {
+        const std::size_t rows = static_cast<std::size_t>(lp->weight.n);
+        cudaMemcpy(d_q + row_off * k, lp->weight.qdata, rows * k, cudaMemcpyDeviceToDevice);
+        cudaMemcpy(d_s + row_off * 2ULL, lp->weight.scales, rows * 2ULL, cudaMemcpyDeviceToDevice);
+        row_off += rows;
+    }
+    owned.push_back(d_payload);
+    LinearParameters out;
+    out.weight                  = (*parts.begin())->weight;
+    out.weight.qtype            = QType::FP8_E4M3FN_ROW_BF16;
+    out.weight.layout           = QuantLayout::RowScale;
+    out.weight.scale_dtype      = DType::BF16;
+    out.weight.n                = n_pad;
+    out.weight.k                = k;
+    out.weight.group_size       = static_cast<std::uint32_t>(k);
+    out.weight.group            = k;
+    out.weight.ndim             = 2;
+    out.weight.shape[0] = n_pad; out.weight.shape[1] = k; out.weight.shape[2] = 1; out.weight.shape[3] = 1;
+    out.weight.padded_shape[0] = n_pad; out.weight.padded_shape[1] = k; out.weight.padded_shape[2] = 1; out.weight.padded_shape[3] = 1;
+    out.weight.scale_ne[0] = n_pad; out.weight.scale_ne[1] = 1; out.weight.scale_ne[2] = 1; out.weight.scale_ne[3] = 1;
+    const std::int64_t s_stride = static_cast<std::int64_t>(n_pad) * 2;
+    out.weight.scale_nb[0] = 2; out.weight.scale_nb[1] = s_stride; out.weight.scale_nb[2] = s_stride; out.weight.scale_nb[3] = s_stride;
+    out.weight.payload          = d_payload;
+    out.weight.payload_bytes    = total_bytes;
+    out.weight.qdata            = d_q;
+    out.weight.scales           = d_s;
+    out.weight.qhigh            = nullptr;
+    out.weight.high_plane_bytes = 0;
+    out.policy                  = ops::LinearPolicy::AllowA8;
+    return out;
+}
+
+GdpParameters gdp(const Model& model, const Config& c, const GdpWeights& w, std::vector<void*>& owned) {
     const auto& g = c.text.gdp;
     GdpParameters out;
     out.wq = linear(model, w.wq);
@@ -105,6 +179,7 @@ GdpParameters gdp(const Model& model, const Config& c, const GdpWeights& w) {
     out.v_conv1d = tensor(model, w.v_conv1d,
                           {static_cast<std::int32_t>(g.v_width()), static_cast<std::int32_t>(g.conv_kernel)});
     out.o_norm = tensor(model, w.o_norm, {static_cast<std::int32_t>(g.value_width())});
+    out.w_qkvgbd = fuse_fp8_row_bf16({&out.wq, &out.wk, &out.wv, &out.wo_gate, &out.w_decay, &out.w_beta}, owned);
     return out;
 }
 
@@ -168,14 +243,17 @@ LayerParameters layer(const Model& model, const Config& c, std::uint32_t index, 
         out.ffn_connection = connection(model, w.ffn_connection, t.residual.streams);
     }
     if (w.is_gdp) {
-        out.gdp = gdp(model, c, w.gdp);
+        out.gdp = gdp(model, c, w.gdp, owned);
     } else {
         out.dsa.wq = linear(model, w.dsa.wq);
         out.dsa.wk = linear(model, w.dsa.wk);
         out.dsa.wv = linear(model, w.dsa.wv);
         out.dsa.wo = linear(model, w.dsa.wo);
         out.has_indexer = w.has_indexer;
-        if (w.has_indexer) { out.indexer = indexer(model, c, w.indexer); }
+        if (w.has_indexer) {
+            out.indexer = indexer(model, c, w.indexer);
+            out.dsa.w_qkv_idx = fuse_fp8_row_bf16({&out.dsa.wq, &out.dsa.wk, &out.dsa.wv, &out.indexer.wk, &out.indexer.weights_proj}, owned);
+        }
     }
     out.has_ffn = w.has_ffn;
     out.is_moe = w.is_moe;

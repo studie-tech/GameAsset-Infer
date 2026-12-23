@@ -25,6 +25,7 @@
 //              tile over the listed rows).
 
 #include "infernix/ops/screened_head.h"
+#include "infernix/ops/linear.h"
 #include "ops/screened_head/screened_head_launch.h"
 
 #include "core/device.h"
@@ -2200,6 +2201,237 @@ __global__ void __launch_bounds__(256)
     }
 }
 
+
+// Blackwell sm_103a (148+ SMs) register-cached T=1 Q2-g64 screen kernel for Hidden=5632.
+// Avoids throttled warp-level mma.sync.m16n8k32.s8.s8 and eliminates SMEM bank conflicts by
+// caching all <=3 groups/lane of xq in registers (~95 us vs 395 us).
+__global__ void __launch_bounds__(512, 2)
+screen_reg_t1_5632_kernel(ScreenParams p) {
+    constexpr int kHidden5632 = 5632;
+    constexpr int kGroups     = kHidden5632 / 64; // 88
+    constexpr int kWarps      = 16;
+    const int tid             = static_cast<int>(threadIdx.x);
+    const int warp            = tid >> 5;
+    const int lane            = tid & 31;
+
+    uint4 xb0[4], xb1[4], xb2[4];
+    float2 xs0, xs1, xs2;
+    const std::uint8_t* xq = p.xq;
+    const float2* xs       = p.xs;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        xb0[q] = reinterpret_cast<const uint4*>(xq + lane * 64)[q];
+        xb1[q] = reinterpret_cast<const uint4*>(xq + (lane + 32) * 64)[q];
+    }
+    xs0 = xs[lane];
+    xs1 = xs[lane + 32];
+    const bool has2 = (lane + 64) < kGroups;
+    if (has2) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            xb2[q] = reinterpret_cast<const uint4*>(xq + (lane + 64) * 64)[q];
+        }
+        xs2 = xs[lane + 64];
+    }
+
+    auto ld_cs = [](const void* ptr) -> uint4 {
+        uint4 v;
+        asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+        return v;
+    };
+    auto dot_group = [](uint4 cw, const uint4 (&xb)[4]) -> int {
+        constexpr std::uint32_t kMask = 0x03030303u;
+        const std::uint32_t w[4] = {cw.x ^ 0xAAAAAAAAu, cw.y ^ 0xAAAAAAAAu,
+                                    cw.z ^ 0xAAAAAAAAu, cw.w ^ 0xAAAAAAAAu};
+        int d = 0;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            d = __dp4a(static_cast<int>( w[q]       & kMask), static_cast<int>(xb[q].x), d);
+            d = __dp4a(static_cast<int>((w[q] >> 2) & kMask), static_cast<int>(xb[q].y), d);
+            d = __dp4a(static_cast<int>((w[q] >> 4) & kMask), static_cast<int>(xb[q].z), d);
+            d = __dp4a(static_cast<int>((w[q] >> 6) & kMask), static_cast<int>(xb[q].w), d);
+        }
+        return d;
+    };
+
+    float best[kListLength];
+    int best_row[kListLength];
+#pragma unroll
+    for (int j = 0; j < kListLength; ++j) {
+        best[j]     = negative_infinity();
+        best_row[j] = INT_MAX;
+    }
+
+    const int stride = static_cast<int>(gridDim.x) * kWarps;
+    for (int row = static_cast<int>(blockIdx.x) * kWarps + warp; row < p.valid_rows; row += stride) {
+        const uint4* c_row = reinterpret_cast<const uint4*>(p.codes + static_cast<std::size_t>(row) * (kHidden5632 / 4));
+        const __half* s_row = reinterpret_cast<const __half*>(p.scales) + static_cast<std::size_t>(row) * kGroups;
+        const uint4 c0 = ld_cs(c_row + lane);
+        const uint4 c1 = ld_cs(c_row + lane + 32);
+        const uint4 c2 = has2 ? ld_cs(c_row + lane + 64) : make_uint4(0, 0, 0, 0);
+        const float s0 = __half2float(__ldg(s_row + lane));
+        const float s1 = __half2float(__ldg(s_row + lane + 32));
+        const float s2 = has2 ? __half2float(__ldg(s_row + lane + 64)) : 0.0f;
+
+        float acc = fmaf(s0 * xs0.x, static_cast<float>(dot_group(c0, xb0)) - xs0.y, 0.0f);
+        acc       = fmaf(s1 * xs1.x, static_cast<float>(dot_group(c1, xb1)) - xs1.y, acc);
+        if (has2) acc = fmaf(s2 * xs2.x, static_cast<float>(dot_group(c2, xb2)) - xs2.y, acc);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_xor_sync(0xffffffffu, acc, off);
+        }
+        if (lane == 0 && ranks_above(acc, row, best[kListLength - 1], best_row[kListLength - 1])) {
+            bool placed = false;
+#pragma unroll
+            for (int j = kListLength - 1; j > 0; --j) {
+                if (!placed) {
+                    if (ranks_above(acc, row, best[j - 1], best_row[j - 1])) {
+                        best[j]     = best[j - 1];
+                        best_row[j] = best_row[j - 1];
+                    } else {
+                        best[j]     = acc;
+                        best_row[j] = row;
+                        placed      = true;
+                    }
+                }
+            }
+            if (!placed) {
+                best[0]     = acc;
+                best_row[0] = row;
+            }
+        }
+    }
+
+    __shared__ float s_val[kWarps * kListLength];
+    __shared__ int s_row[kWarps * kListLength];
+    if (lane < kListLength) {
+        s_val[warp * kListLength + lane] = best[lane];
+        s_row[warp * kListLength + lane] = best_row[lane];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float top_v[kListLength];
+        int top_r[kListLength];
+#pragma unroll
+        for (int j = 0; j < kListLength; ++j) {
+            top_v[j] = negative_infinity();
+            top_r[j] = INT_MAX;
+        }
+        for (int i = 0; i < kWarps * kListLength; ++i) {
+            const float cv = s_val[i];
+            const int cr   = s_row[i];
+            if (ranks_above(cv, cr, top_v[kListLength - 1], top_r[kListLength - 1])) {
+                bool placed = false;
+#pragma unroll
+                for (int j = kListLength - 1; j > 0; --j) {
+                    if (!placed) {
+                        if (ranks_above(cv, cr, top_v[j - 1], top_r[j - 1])) {
+                            top_v[j] = top_v[j - 1];
+                            top_r[j] = top_r[j - 1];
+                        } else {
+                            top_v[j] = cv;
+                            top_r[j] = cr;
+                            placed   = true;
+                        }
+                    }
+                }
+                if (!placed) {
+                    top_v[0] = cv;
+                    top_r[0] = cr;
+                }
+            }
+        }
+        float2* out_list = p.lists + static_cast<std::size_t>(blockIdx.x) * kListLength;
+#pragma unroll
+        for (int j = 0; j < kListLength; ++j) {
+            out_list[j] = make_float2(top_v[j], __int_as_float(top_r[j]));
+        }
+    }
+}
+
+// Fast top-K candidate selector over BF16 logits [R, T] (produced by cuBLASLt FP8 LM head).
+// Selects top kCandPerCol (<= 32) rows per token in ~15 us, feeding directly into exact FP8 rescore.
+__global__ void __launch_bounds__(512)
+bf16_logits_select_candidates_kernel(const bf16* __restrict__ logits, std::int32_t stride_rows,
+                                     std::int32_t valid_rows, std::int32_t cap,
+                                     std::int32_t* __restrict__ entries,
+                                     std::int32_t* __restrict__ counts) {
+    constexpr int kWarps   = 16;
+    constexpr int kKeep    = 2; // 16 warps x 2 = 32 candidates (or 1 warp x 2)
+    const int col          = static_cast<int>(blockIdx.x);
+    const int tid          = static_cast<int>(threadIdx.x);
+    const int warp         = tid >> 5;
+    const int lane         = tid & 31;
+    const bf16* col_logits = logits + static_cast<std::size_t>(col) * stride_rows;
+
+    float b0 = negative_infinity(), b1 = negative_infinity();
+    int r0 = INT_MAX, r1 = INT_MAX;
+    const int vec_rows = valid_rows & ~7;
+    for (int base = tid * 8; base < vec_rows; base += 512 * 8) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(col_logits + base);
+        const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 f = __bfloat1622float2(p2[i]);
+            const int id0 = base + i * 2;
+            if (ranks_above(f.x, id0, b1, r1)) {
+                if (ranks_above(f.x, id0, b0, r0)) { b1 = b0; r1 = r0; b0 = f.x; r0 = id0; }
+                else { b1 = f.x; r1 = id0; }
+            }
+            const int id1 = id0 + 1;
+            if (ranks_above(f.y, id1, b1, r1)) {
+                if (ranks_above(f.y, id1, b0, r0)) { b1 = b0; r1 = r0; b0 = f.y; r0 = id1; }
+                else { b1 = f.y; r1 = id1; }
+            }
+        }
+    }
+    for (int id = vec_rows + tid; id < valid_rows; id += 512) {
+        const float v = __bfloat162float(col_logits[id]);
+        if (ranks_above(v, id, b1, r1)) {
+            if (ranks_above(v, id, b0, r0)) { b1 = b0; r1 = r0; b0 = v; r0 = id; }
+            else { b1 = v; r1 = id; }
+        }
+    }
+
+    // Reduce top-2 across each 32-lane warp
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ob0 = __shfl_xor_sync(0xffffffffu, b0, off);
+        const int   or0 = __shfl_xor_sync(0xffffffffu, r0, off);
+        const float ob1 = __shfl_xor_sync(0xffffffffu, b1, off);
+        const int   or1 = __shfl_xor_sync(0xffffffffu, r1, off);
+        if (or0 != r0 && or0 != r1 && ranks_above(ob0, or0, b1, r1)) {
+            if (ranks_above(ob0, or0, b0, r0)) { b1 = b0; r1 = r0; b0 = ob0; r0 = or0; }
+            else { b1 = ob0; r1 = or0; }
+        }
+        if (or1 != r0 && or1 != r1 && ranks_above(ob1, or1, b1, r1)) {
+            if (ranks_above(ob1, or1, b0, r0)) { b1 = b0; r1 = r0; b0 = ob1; r0 = or1; }
+            else { b1 = ob1; r1 = or1; }
+        }
+    }
+
+    __shared__ float sv[kWarps * kKeep];
+    __shared__ int   sr[kWarps * kKeep];
+    if (lane == 0) {
+        sv[warp * 2 + 0] = b0; sr[warp * 2 + 0] = r0;
+        sv[warp * 2 + 1] = b1; sr[warp * 2 + 1] = r1;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const int k_out = min(cap, kWarps * kKeep);
+        std::int32_t* dst = entries + static_cast<std::size_t>(col) * cap;
+        int n_written = 0;
+        for (int i = 0; i < kWarps * kKeep && n_written < k_out; ++i) {
+            if (sr[i] >= 0 && sr[i] < valid_rows) {
+                dst[n_written++] = sr[i];
+            }
+        }
+        if (n_written == 0 && valid_rows > 0) dst[n_written++] = 0;
+        counts[col] = n_written;
+    }
+}
+
 } // namespace
 
 void build_fp8_screen_q2_g64(const Weight& fp8_head, void* qdata_out, void* scales_out,
@@ -2244,6 +2476,53 @@ void screened_head_argmax_fp8(const Tensor& x, const Weight& fp8_head, const Wei
     params.rows           = std::min(R, ((valid_rows + kItemRows - 1) / kItemRows) * kItemRows);
     params.logits         = nullptr;
     params.partials       = nullptr;
+    if (current_device_sm_count() > 64 && hidden == 5632 && (R % 16 == 0)) {
+        if (T == 1) {
+            Tensor xq_buf = workspace.alloc(DType::U8, {kScreenColumnPitch<5632>, 1});
+            Tensor xs_buf = workspace.alloc(DType::FP32, {kScreenGroups<5632> * 2, 1});
+            params.xq     = static_cast<std::uint8_t*>(xq_buf.data);
+            params.xs     = static_cast<float2*>(xs_buf.data);
+            quantize_columns_gmem_kernel<5632><<<dim3(1), dim3(kScreenThreads), 0, stream>>>(params);
+            constexpr int kFastGrid = 256;
+            screen_reg_t1_5632_kernel<<<dim3(kFastGrid), dim3(512), 0, stream>>>(params);
+            const ListParams list{.lists    = static_cast<const float2*>(scratch.lists.data),
+                                  .grid     = kFastGrid,
+                                  .margin   = policy.margin,
+                                  .ranks    = 1,
+                                  .cap      = policy.rescored,
+                                  .entries  = static_cast<std::int32_t*>(scratch.entries.data),
+                                  .counts   = static_cast<std::int32_t*>(scratch.counts.data),
+                                  .counters = policy.counters};
+            CUDA_CHECK(pdl::launch_consumer({dim3(1), dim3(kSelectThreads), 0, stream},
+                                            screened_list_kernel, list));
+            fp8_rescore_argmax_kernel<5632><<<dim3(1), dim3(256), 0, stream>>>(
+                static_cast<const bf16*>(x.data),
+                static_cast<const std::uint8_t*>(fp8_head.qdata),
+                static_cast<const bf16*>(fp8_head.scales),
+                list.entries, list.counts,
+                static_cast<std::int32_t*>(token_out.data),
+                policy.rescored, valid_rows);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        // T >= 2: cuBLASLt FP8 exact full-vocab logits (228 us flat T=2..32) + top-32 exact FP8 rescore!
+        Tensor logits_bf16 = workspace.alloc(DType::BF16, {R, T});
+        ops::linear(x, fp8_head, logits_bf16, LinearPolicy::AllowA8, workspace, stream);
+        bf16_logits_select_candidates_kernel<<<dim3(T), dim3(512), 0, stream>>>(
+            static_cast<const bf16*>(logits_bf16.data), R, valid_rows, policy.rescored,
+            static_cast<std::int32_t*>(scratch.entries.data),
+            static_cast<std::int32_t*>(scratch.counts.data));
+        fp8_rescore_argmax_kernel<5632><<<dim3(T), dim3(256), 0, stream>>>(
+            static_cast<const bf16*>(x.data),
+            static_cast<const std::uint8_t*>(fp8_head.qdata),
+            static_cast<const bf16*>(fp8_head.scales),
+            static_cast<const std::int32_t*>(scratch.entries.data),
+            static_cast<const std::int32_t*>(scratch.counts.data),
+            static_cast<std::int32_t*>(token_out.data),
+            policy.rescored, valid_rows);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     with_hidden(hidden, [&]<int Hidden>(std::integral_constant<int, Hidden>) {
         const int grid = run_screen<Hidden, false, false>(params, stream);
         const ListParams list{.lists    = static_cast<const float2*>(scratch.lists.data),
@@ -2297,6 +2576,54 @@ void screened_head_top_fp8(const Tensor& x, const Weight& fp8_head, const Weight
     params.rows           = std::min(R, ((valid_rows + kItemRows - 1) / kItemRows) * kItemRows);
     params.logits         = nullptr;
     params.partials       = nullptr;
+    if (current_device_sm_count() > 64 && hidden == 5632 && (R % 16 == 0)) {
+        if (T == 1) {
+            Tensor xq_buf = workspace.alloc(DType::U8, {kScreenColumnPitch<5632>, 1});
+            Tensor xs_buf = workspace.alloc(DType::FP32, {kScreenGroups<5632> * 2, 1});
+            params.xq     = static_cast<std::uint8_t*>(xq_buf.data);
+            params.xs     = static_cast<float2*>(xs_buf.data);
+            quantize_columns_gmem_kernel<5632><<<dim3(1), dim3(kScreenThreads), 0, stream>>>(params);
+            constexpr int kFastGrid = 256;
+            screen_reg_t1_5632_kernel<<<dim3(kFastGrid), dim3(512), 0, stream>>>(params);
+            const ListParams list{.lists    = static_cast<const float2*>(scratch.lists.data),
+                                  .grid     = kFastGrid,
+                                  .margin   = policy.margin,
+                                  .ranks    = n,
+                                  .cap      = policy.rescored,
+                                  .entries  = static_cast<std::int32_t*>(scratch.entries.data),
+                                  .counts   = static_cast<std::int32_t*>(scratch.counts.data),
+                                  .counters = policy.counters};
+            CUDA_CHECK(pdl::launch_consumer({dim3(1), dim3(kSelectThreads), 0, stream},
+                                            screened_list_kernel, list));
+            fp8_rescore_top_kernel<5632><<<dim3(1), dim3(256), 0, stream>>>(
+                static_cast<const bf16*>(x.data),
+                static_cast<const std::uint8_t*>(fp8_head.qdata),
+                static_cast<const bf16*>(fp8_head.scales),
+                list.entries, list.counts,
+                static_cast<std::int32_t*>(rows_out.data),
+                static_cast<float*>(logprobs_out.data),
+                n, policy.rescored, valid_rows);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        Tensor logits_bf16 = workspace.alloc(DType::BF16, {R, T});
+        ops::linear(x, fp8_head, logits_bf16, LinearPolicy::AllowA8, workspace, stream);
+        bf16_logits_select_candidates_kernel<<<dim3(T), dim3(512), 0, stream>>>(
+            static_cast<const bf16*>(logits_bf16.data), R, valid_rows, policy.rescored,
+            static_cast<std::int32_t*>(scratch.entries.data),
+            static_cast<std::int32_t*>(scratch.counts.data));
+        fp8_rescore_top_kernel<5632><<<dim3(T), dim3(256), 0, stream>>>(
+            static_cast<const bf16*>(x.data),
+            static_cast<const std::uint8_t*>(fp8_head.qdata),
+            static_cast<const bf16*>(fp8_head.scales),
+            static_cast<const std::int32_t*>(scratch.entries.data),
+            static_cast<const std::int32_t*>(scratch.counts.data),
+            static_cast<std::int32_t*>(rows_out.data),
+            static_cast<float*>(logprobs_out.data),
+            n, policy.rescored, valid_rows);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     with_hidden(hidden, [&]<int Hidden>(std::integral_constant<int, Hidden>) {
         const int grid = run_screen<Hidden, false, false>(params, stream);
         const ListParams list{.lists    = static_cast<const float2*>(scratch.lists.data),

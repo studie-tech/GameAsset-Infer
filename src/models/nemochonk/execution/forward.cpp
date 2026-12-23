@@ -3,6 +3,7 @@
 // dual-stream shortcut MXFP4 MoE, screened FP8 head, and segmented CUDA Graphs.
 
 #include "models/nemochonk/execution/forward.h"
+#include "core/device.h"
 
 #include "models/nemochonk/execution/decode.h"
 
@@ -94,6 +95,87 @@ void* state_key_of(const SequenceState& st) {
 }
 
 // GDP linear attention (single-sequence prefill / legacy verify / legacy decode).
+void project_gdp_6(const GdpParameters& g, const Tensor& x, std::int32_t tokens,
+                   WorkspaceArena& arena, cudaStream_t stream, const ForwardFastPaths& fast,
+                   Tensor& q, Tensor& k, Tensor& v, Tensor& gate, Tensor& a, Tensor& beta_logits) {
+    if (g.w_qkvgbd.has_value()) {
+        Tensor fused = project(*g.w_qkvgbd, x, tokens, arena, stream, fast);
+        const std::int32_t w0 = g.wq.weight.n;
+        const std::int32_t w1 = g.wk.weight.n;
+        const std::int32_t w2 = g.wv.weight.n;
+        const std::int32_t w3 = g.wo_gate.weight.n;
+        const std::int32_t w4 = g.w_decay.weight.n;
+        const std::int32_t w5 = g.w_beta.weight.n;
+        const std::int32_t offs[6] = {0, w0, w0 + w1, w0 + w1 + w2, w0 + w1 + w2 + w3,
+                                      w0 + w1 + w2 + w3 + w4};
+        if (tokens == 1) {
+            q           = fused.slice(0, offs[0], w0);
+            k           = fused.slice(0, offs[1], w1);
+            v           = fused.slice(0, offs[2], w2);
+            gate        = fused.slice(0, offs[3], w3);
+            a           = fused.slice(0, offs[4], w4);
+            beta_logits = fused.slice(0, offs[5], w5);
+        } else {
+            q           = alloc_bf16(arena, w0, tokens);
+            k           = alloc_bf16(arena, w1, tokens);
+            v           = alloc_bf16(arena, w2, tokens);
+            gate        = alloc_bf16(arena, w3, tokens);
+            a           = alloc_bf16(arena, w4, tokens);
+            beta_logits = alloc_bf16(arena, w5, tokens);
+            Tensor* dsts[6] = {&q, &k, &v, &gate, &a, &beta_logits};
+            ops::split_packed_bf16(fused, 6, dsts, offs, stream);
+        }
+        return;
+    }
+    q           = project(g.wq, x, tokens, arena, stream, fast);
+    k           = project(g.wk, x, tokens, arena, stream, fast);
+    v           = project(g.wv, x, tokens, arena, stream, fast);
+    gate        = project(g.wo_gate, x, tokens, arena, stream, fast);
+    a           = project(g.w_decay, x, tokens, arena, stream, fast);
+    beta_logits = project(g.w_beta, x, tokens, arena, stream, fast);
+}
+
+void project_dsa_5(const DsaParameters& dsa, const IndexerParameters& ix_p, const Tensor& x,
+                   std::int32_t tokens, WorkspaceArena& arena, cudaStream_t stream,
+                   const ForwardFastPaths& fast, Tensor& q, Tensor& k, Tensor& v, Tensor& ik_raw,
+                   Tensor& iw, bool need_iw = true) {
+    if (dsa.w_qkv_idx.has_value()) {
+        Tensor fused = project(*dsa.w_qkv_idx, x, tokens, arena, stream, fast);
+        const std::int32_t w0 = dsa.wq.weight.n;
+        const std::int32_t w1 = dsa.wk.weight.n;
+        const std::int32_t w2 = dsa.wv.weight.n;
+        const std::int32_t w3 = ix_p.wk.weight.n;
+        const std::int32_t w4 = ix_p.weights_proj.weight.n;
+        const std::int32_t offs[5] = {0, w0, w0 + w1, w0 + w1 + w2, w0 + w1 + w2 + w3};
+        if (tokens == 1) {
+            q      = fused.slice(0, offs[0], w0);
+            k      = fused.slice(0, offs[1], w1);
+            v      = fused.slice(0, offs[2], w2);
+            ik_raw = fused.slice(0, offs[3], w3);
+            if (need_iw) iw = fused.slice(0, offs[4], w4);
+        } else {
+            q      = alloc_bf16(arena, w0, tokens);
+            k      = alloc_bf16(arena, w1, tokens);
+            v      = alloc_bf16(arena, w2, tokens);
+            ik_raw = alloc_bf16(arena, w3, tokens);
+            if (need_iw) {
+                iw = alloc_bf16(arena, w4, tokens);
+                Tensor* dsts[5] = {&q, &k, &v, &ik_raw, &iw};
+                ops::split_packed_bf16(fused, 5, dsts, offs, stream);
+            } else {
+                Tensor* dsts[4] = {&q, &k, &v, &ik_raw};
+                ops::split_packed_bf16(fused, 4, dsts, offs, stream);
+            }
+        }
+        return;
+    }
+    q      = project(dsa.wq, x, tokens, arena, stream, fast);
+    k      = project(dsa.wk, x, tokens, arena, stream, fast);
+    v      = project(dsa.wv, x, tokens, arena, stream, fast);
+    ik_raw = project(ix_p.wk, x, tokens, arena, stream, fast);
+    if (need_iw) iw = project(ix_p.weights_proj, x, tokens, arena, stream, fast);
+}
+
 void gdp_attention(const Config& c, const GdpParameters& g, const Tensor& x, Tensor& mixer,
                    WorkspaceArena& arena, DeviceExecutionView execution, LayerDecodeState* state,
                    GdpReplayRecord* replay = nullptr, std::int32_t gdp_idx = 0,
@@ -113,12 +195,8 @@ void gdp_attention(const Config& c, const GdpParameters& g, const Tensor& x, Ten
     const std::int32_t k_w = heads * h * kd;
     const std::int32_t v_w = vh * h * vd;
 
-    Tensor q = project(g.wq, x, tokens, arena, stream, fast);
-    Tensor k = project(g.wk, x, tokens, arena, stream, fast);
-    Tensor v = project(g.wv, x, tokens, arena, stream, fast);
-    Tensor gate = project(g.wo_gate, x, tokens, arena, stream, fast);
-    Tensor a = project(g.w_decay, x, tokens, arena, stream, fast);
-    Tensor beta_logits = project(g.w_beta, x, tokens, arena, stream, fast);
+    Tensor q, k, v, gate, a, beta_logits;
+    project_gdp_6(g, x, tokens, arena, stream, fast, q, k, v, gate, a, beta_logits);
 
     Tensor q_state, k_state, v_state;
     if (recording) {
@@ -263,12 +341,8 @@ void gdp_attention_batched(const Config& c, const GdpParameters& g, const Tensor
     const bool recording      = (replays != nullptr);
     auto scope                = arena.scope();
 
-    Tensor q           = project(g.wq, x, tokens, arena, stream, fast);
-    Tensor k           = project(g.wk, x, tokens, arena, stream, fast);
-    Tensor v           = project(g.wv, x, tokens, arena, stream, fast);
-    Tensor gate        = project(g.wo_gate, x, tokens, arena, stream, fast);
-    Tensor a           = project(g.w_decay, x, tokens, arena, stream, fast);
-    Tensor beta_logits = project(g.w_beta, x, tokens, arena, stream, fast);
+    Tensor q, k, v, gate, a, beta_logits;
+    project_gdp_6(g, x, tokens, arena, stream, fast, q, k, v, gate, a, beta_logits);
 
     const std::int64_t stride_slot = static_cast<std::int64_t>(gdp_layers) * BatchDecodeGraph::kMaxLanes;
     const std::int64_t layer_off   = static_cast<std::int64_t>(gdp_idx) * BatchDecodeGraph::kMaxLanes;
@@ -394,21 +468,16 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
     if (tokens <= 0) { throw std::invalid_argument("nemochonk forward: empty sequence"); }
     auto scope = arena.scope();
 
-    Tensor q = project(dsa.wq, x, tokens, arena, stream, fast);
-    Tensor k = project(dsa.wk, x, tokens, arena, stream, fast);
-    Tensor v = project(dsa.wv, x, tokens, arena, stream, fast);
-
     const std::int32_t n_total = position + tokens;
     const bool need_indexer = n_total > static_cast<std::int32_t>(ix.top_k);
+    Tensor q, k, v, ik_raw, iw;
+    project_dsa_5(dsa, ix_p, x, tokens, arena, stream, fast, q, k, v, ik_raw, iw, need_indexer);
     Tensor iq;
-    Tensor iw;
     if (need_indexer) {
         Tensor qn = alloc_bf16(arena, hidden, tokens);
         ops::layer_norm(x, ix_p.q_input_norm, ix_p.q_input_norm_bias, ix.norm_eps, qn, stream);
         iq = project(ix_p.wq_b, qn, tokens, arena, stream, fast);
-        iw = project(ix_p.weights_proj, x, tokens, arena, stream, fast);
     }
-    Tensor ik_raw = project(ix_p.wk, x, tokens, arena, stream, fast);
     Tensor ik;
     if (state != nullptr && state->k_cache.data != nullptr) {
         const std::int32_t cap = state->k_cache.ne[1];
@@ -593,7 +662,8 @@ void moe_routed_into(const Config& c, const MoeParameters& m, const Tensor& shor
     }
 
     Tensor acc = arena.alloc(DType::FP32, {latent, tokens});
-    if (tokens <= 16) {
+    const std::int32_t max_batch_moe = (current_device_sm_count() > 64) ? 64 : 16;
+    if (tokens <= max_batch_moe) {
         Tensor act  = alloc_bf16(arena, inter, top_k * tokens);
         Tensor part = alloc_bf16(arena, latent, top_k * tokens);
         ops::mxfp4_moe_batch(routed_in, idx, wt, m.expert_table, experts, top_k, latent, inter,
@@ -1030,7 +1100,7 @@ void build_gdp_ptr_table(const Config& c, std::int32_t lanes, SequenceState* con
 
 void ensure_batch_graph_scratch(BatchDecodeGraph& g, const Config& c, std::int32_t capacity,
                                 std::int32_t tokens_per_lane, std::int32_t gdp_layers) {
-    if (!g.graph_arena) { g.graph_arena = std::make_unique<DeviceArena>(48ULL << 20); }
+    if (!g.graph_arena) { g.graph_arena = std::make_unique<DeviceArena>(current_device_sm_count() > 64 ? (128ULL << 20) : (48ULL << 20)); }
     if (!g.dsa_arena) { g.dsa_arena = std::make_unique<DeviceArena>(8ULL << 20); }
     if (g.d_gdp_ptrs == nullptr || g.gdp_layers < gdp_layers) {
         if (g.d_gdp_ptrs != nullptr) { cudaFree(g.d_gdp_ptrs); g.d_gdp_ptrs = nullptr; }
@@ -1068,7 +1138,7 @@ void ensure_batch_graph_scratch(BatchDecodeGraph& g, const Config& c, std::int32
 }
 
 void ensure_mtp_graph_scratch(MtpStepGraph& g, const Config& c, std::int32_t capacity) {
-    if (!g.graph_arena) { g.graph_arena = std::make_unique<DeviceArena>(16ULL << 20); }
+    if (!g.graph_arena) { g.graph_arena = std::make_unique<DeviceArena>(current_device_sm_count() > 64 ? (64ULL << 20) : (16ULL << 20)); }
     if (!g.dsa_arena) { g.dsa_arena = std::make_unique<DeviceArena>(4ULL << 20); }
     if (g.d_scores == nullptr || g.scores_cap < capacity) {
         if (g.d_scores != nullptr) { cudaFree(g.d_scores); g.d_scores = nullptr; }
@@ -1130,7 +1200,8 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
     const std::int32_t streams_count = static_cast<std::int32_t>(t.residual.streams);
     const std::int32_t layers        = static_cast<std::int32_t>(t.num_hidden_layers);
     const std::int32_t vocab         = static_cast<std::int32_t>(t.vocab_size);
-    if (lanes <= 0 || lanes > BatchDecodeGraph::kMaxLanes || tokens_per_lane <= 0 || tokens > 16) {
+    const std::int32_t max_batch_toks = (current_device_sm_count() > 64) ? 64 : 16;
+    if (lanes <= 0 || lanes > BatchDecodeGraph::kMaxLanes || tokens_per_lane <= 0 || tokens > max_batch_toks) {
         throw std::invalid_argument("nemochonk batch_trunk_forward: invalid batch geometry");
     }
     if (ids.ne[0] != tokens || hidden.ne[0] != hidden_size || hidden.ne[1] != tokens) {
@@ -1270,15 +1341,13 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
                     const std::int32_t qh = static_cast<std::int32_t>(ac.heads);
                     const std::int32_t kd = static_cast<std::int32_t>(ac.head_dim);
                     const std::int32_t id = static_cast<std::int32_t>(ix.head_dim);
-                    Tensor q              = project(lp.dsa.wq, attn_in, tokens, ga, stream, fast);
-                    Tensor k              = project(lp.dsa.wk, attn_in, tokens, ga, stream, fast);
-                    Tensor v              = project(lp.dsa.wv, attn_in, tokens, ga, stream, fast);
+                    Tensor q, k, v, ik_raw, iw;
+                    project_dsa_5(lp.dsa, lp.indexer, attn_in, tokens, ga, stream, fast, q, k, v,
+                                  ik_raw, iw, true);
                     Tensor qn             = alloc_bf16(ga, hidden_size, tokens);
                     ops::layer_norm(attn_in, lp.indexer.q_input_norm, lp.indexer.q_input_norm_bias,
                                     ix.norm_eps, qn, stream);
                     Tensor iq     = project(lp.indexer.wq_b, qn, tokens, ga, stream, fast);
-                    Tensor ik_raw = project(lp.indexer.wk, attn_in, tokens, ga, stream, fast);
-                    Tensor iw     = project(lp.indexer.weights_proj, attn_in, tokens, ga, stream, fast);
                     Tensor ik     = alloc_bf16(ga, id, tokens);
                     ops::layer_norm(ik_raw, lp.indexer.k_norm, lp.indexer.k_norm_bias, ix.norm_eps,
                                     ik, stream);
@@ -1412,15 +1481,13 @@ void batch_trunk_forward(const Parameters& p, const Config& c, std::int32_t lane
             const std::int32_t qh = static_cast<std::int32_t>(ac.heads);
             const std::int32_t kd = static_cast<std::int32_t>(ac.head_dim);
             const std::int32_t id = static_cast<std::int32_t>(ix.head_dim);
-            Tensor q              = project(lp.dsa.wq, attn_in, tokens, arena, stream, fast);
-            Tensor k              = project(lp.dsa.wk, attn_in, tokens, arena, stream, fast);
-            Tensor v              = project(lp.dsa.wv, attn_in, tokens, arena, stream, fast);
+            Tensor q, k, v, ik_raw, iw;
+            project_dsa_5(lp.dsa, lp.indexer, attn_in, tokens, arena, stream, fast, q, k, v,
+                          ik_raw, iw, true);
             Tensor qn             = alloc_bf16(arena, hidden_size, tokens);
             ops::layer_norm(attn_in, lp.indexer.q_input_norm, lp.indexer.q_input_norm_bias,
                             ix.norm_eps, qn, stream);
             Tensor iq     = project(lp.indexer.wq_b, qn, tokens, arena, stream, fast);
-            Tensor ik_raw = project(lp.indexer.wk, attn_in, tokens, arena, stream, fast);
-            Tensor iw     = project(lp.indexer.weights_proj, attn_in, tokens, arena, stream, fast);
             Tensor ik     = alloc_bf16(arena, id, tokens);
             ops::layer_norm(ik_raw, lp.indexer.k_norm, lp.indexer.k_norm_bias, ix.norm_eps, ik, stream);
             Tensor attn   = alloc_bf16(arena, qh * kd, tokens);
@@ -1642,15 +1709,13 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
                 ops::rmsnorm(x, ml.moe.shortcut_norm, t.rms_norm_eps, false, shortcut, stream);
             }
 
-            Tensor q      = project(ml.attention.wq, attn_in, lanes, ga, stream, fast);
-            Tensor k      = project(ml.attention.wk, attn_in, lanes, ga, stream, fast);
-            Tensor v      = project(ml.attention.wv, attn_in, lanes, ga, stream, fast);
+            Tensor q, k, v, ik_raw, iw;
+            project_dsa_5(ml.attention, ml.indexer, attn_in, lanes, ga, stream, fast, q, k, v,
+                          ik_raw, iw, true);
             Tensor qn     = alloc_bf16(ga, h, lanes);
             ops::layer_norm(attn_in, ml.indexer.q_input_norm, ml.indexer.q_input_norm_bias,
                             ix.norm_eps, qn, stream);
             Tensor iq     = project(ml.indexer.wq_b, qn, lanes, ga, stream, fast);
-            Tensor ik_raw = project(ml.indexer.wk, attn_in, lanes, ga, stream, fast);
-            Tensor iw     = project(ml.indexer.weights_proj, attn_in, lanes, ga, stream, fast);
             Tensor ik     = alloc_bf16(ga, id, lanes);
             ops::layer_norm(ik_raw, ml.indexer.k_norm, ml.indexer.k_norm_bias, ix.norm_eps, ik, stream);
             Tensor attn   = alloc_bf16(ga, qh * kd, lanes);

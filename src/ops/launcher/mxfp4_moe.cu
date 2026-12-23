@@ -54,6 +54,89 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
     const std::int32_t tokens          = x.ne[1];
     const std::int32_t total           = topk * tokens;
 
+    static const float s_draft_prune_top = parse_draft_prune_env();
+    const float draft_prune_cutoff_top =
+        (allow_draft_prune && s_draft_prune_top > 0.0F) ? (s_draft_prune_top * route_scale) : 0.0F;
+    if (current_device_sm_count() > 64 && workspace != nullptr && tokens > 1 && tokens <= 64 &&
+        total <= 640 && experts <= 512 && draft_prune_cutoff_top <= 0.0F &&
+        (inter % 16 == 0) && (latent % 16 == 0)) {
+        auto scope               = workspace->scope();
+        const std::int32_t max_u = std::min(total, experts);
+        Tensor wt_eff            = workspace->alloc(DType::FP32, {topk, tokens});
+        Tensor u_expert          = workspace->alloc(DType::I32, {max_u});
+        Tensor u_count           = workspace->alloc(DType::I32, {max_u});
+        Tensor u_off             = workspace->alloc(DType::I32, {max_u});
+        Tensor u_slots           = workspace->alloc(DType::I32, {total});
+        Tensor u_toks            = workspace->alloc(DType::I32, {total});
+        Tensor num_unique        = workspace->alloc(DType::I32, {1});
+
+        const pdl::LaunchConfig grp_cfg{dim3(1), dim3(256), 0, stream};
+        CUDA_CHECK(pdl::launch_with(
+            pdl::Dependency::Serialized, grp_cfg, mxfp4_moe_group_fast_csr_kernel,
+            static_cast<const std::int32_t*>(idx.data),
+            static_cast<const float*>(wt.data),
+            static_cast<float*>(wt_eff.data),
+            static_cast<std::int32_t*>(u_expert.data),
+            static_cast<std::int32_t*>(u_count.data),
+            static_cast<std::int32_t*>(u_off.data),
+            static_cast<std::int32_t*>(u_slots.data),
+            static_cast<std::int32_t*>(u_toks.data),
+            static_cast<std::int32_t*>(num_unique.data), experts, topk, tokens));
+
+        Tensor x_fp16          = workspace->alloc(DType::FP16, {latent, tokens});
+        const std::int32_t xu4 = (latent * tokens) >> 3;
+        const pdl::LaunchConfig cvt_cfg{
+            dim3(static_cast<std::uint32_t>((xu4 + 255) / 256)), dim3(256), 0, stream};
+        CUDA_CHECK(pdl::launch_with(
+            pdl::Dependency::Serialized, cvt_cfg, mxfp4_bf16_to_half_kernel,
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<__half*>(x_fp16.data), xu4));
+
+        constexpr std::int32_t kWUp = 4, kLUp = 16, kRUp = kWUp * (32 / kLUp) * 4;
+        const pdl::LaunchConfig up_cfg{
+            dim3(static_cast<std::uint32_t>((inter + kRUp - 1) / kRUp),
+                 static_cast<std::uint32_t>(max_u)),
+            dim3(kWUp * 32), 0, stream};
+        CUDA_CHECK(pdl::launch_with(
+            pdl::Dependency::Serialized, up_cfg, mxfp4_moe_up_dedup_4r_csr_kernel<kWUp, kLUp>,
+            static_cast<const __half*>(x_fp16.data),
+            static_cast<const std::uint64_t*>(table.data),
+            static_cast<const std::int32_t*>(u_expert.data),
+            static_cast<const std::int32_t*>(u_count.data),
+            static_cast<const std::int32_t*>(u_off.data),
+            static_cast<const std::int32_t*>(u_slots.data),
+            static_cast<const std::int32_t*>(u_toks.data),
+            static_cast<const std::int32_t*>(num_unique.data),
+            static_cast<__half*>(act.data), latent, inter, clamp_scale));
+
+        constexpr std::int32_t kWDn = 4, kLDn = 32, kRDn = kWDn * (32 / kLDn) * 4;
+        const pdl::LaunchConfig down_cfg{
+            dim3(static_cast<std::uint32_t>((latent + kRDn - 1) / kRDn),
+                 static_cast<std::uint32_t>(max_u)),
+            dim3(kWDn * 32), 0, stream};
+        CUDA_CHECK(pdl::launch_with(
+            pdl::Dependency::Serialized, down_cfg, mxfp4_moe_down_dedup_4r_csr_kernel<kWDn, kLDn>,
+            static_cast<const __half*>(act.data),
+            static_cast<const std::uint64_t*>(table.data),
+            static_cast<const std::int32_t*>(u_expert.data),
+            static_cast<const std::int32_t*>(u_count.data),
+            static_cast<const std::int32_t*>(u_off.data),
+            static_cast<const std::int32_t*>(u_slots.data),
+            static_cast<const std::int32_t*>(num_unique.data),
+            static_cast<__nv_bfloat16*>(part.data), latent, inter));
+
+        const pdl::LaunchConfig reduce_cfg{
+            dim3(static_cast<std::uint32_t>((latent + 255) / 256),
+                 static_cast<std::uint32_t>(tokens)),
+            dim3(256), 0, stream};
+        CUDA_CHECK(pdl::launch_with(
+            pdl::Dependency::Serialized, reduce_cfg, mxfp4_moe_reduce_kernel,
+            static_cast<const __nv_bfloat16*>(part.data),
+            static_cast<const float*>(wt_eff.data),
+            static_cast<float*>(acc.data), latent, topk));
+        return;
+    }
+
     const std::size_t up_dedup_smem   = static_cast<std::size_t>(4) * latent * sizeof(__nv_bfloat16);
     const std::size_t down_dedup_smem = static_cast<std::size_t>(4) * inter * sizeof(__nv_bfloat16);
     const std::size_t max_optin_smem  = static_cast<std::size_t>(current_device_max_smem_optin());

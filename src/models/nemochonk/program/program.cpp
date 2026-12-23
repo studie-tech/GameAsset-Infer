@@ -315,7 +315,7 @@ public:
             }
         }
         moe_side.init(256ULL << 20);
-        constexpr std::size_t kMaxVerifyToks = 16;
+        const std::size_t kMaxVerifyToks = (current_device_sm_count() > 64) ? 64 : 16;
         check_cuda(cudaMalloc(&d_batch_ids, kMaxVerifyToks * sizeof(TokenId)),
                    "the batch ids allocation");
         check_cuda(cudaMalloc(&d_batch_argmax, kMaxVerifyToks * sizeof(TokenId)),
@@ -2073,7 +2073,7 @@ public:
         }
         if (rows > 1 && !options.fast_paths.batched_decode) { return false; }
         const bool large_gpu = current_device_sm_count() > 64;
-        if (rows > 4 && !options.fast_paths.mtp_rows && !(large_gpu && rows <= 8)) { return false; }
+        if (rows > 4 && !options.fast_paths.mtp_rows && !(large_gpu && rows <= 16)) { return false; }
 
         std::array<std::uint32_t, kMaximumConcurrency> lane_ids{};
         std::array<execution::SequenceState*, kMaximumConcurrency> st_ptrs{};
@@ -2084,17 +2084,18 @@ public:
         // Measured GB10 512-expert MoE optima: B=1 -> K<=3 (or explicit K<=7), B=2 -> K<=2,
         // B=3..4 -> K<=1 (K=2 regressed -14% due to unique-expert bandwidth scaling),
         // B=5..8 -> K<=1 opt-in via --fast-path mtp-rows.
+        const std::size_t verify_budget = large_gpu ? 64U : 16U;
         const std::uint32_t max_k_budget =
-            static_cast<std::uint32_t>(std::max<std::size_t>(1, 16 / rows) - 1);
+            static_cast<std::uint32_t>(std::max<std::size_t>(1, verify_budget / rows) - 1);
         std::uint32_t K_cap = std::min<std::uint32_t>(mtp_draft_tokens, max_k_budget);
         if (rows == 1) {
             if (options.mtp_draft_tokens_auto) { K_cap = std::min<std::uint32_t>(K_cap, 3U); }
         } else if (rows == 2) {
             K_cap = std::min<std::uint32_t>(K_cap, large_gpu ? 3U : 2U);
         } else if (rows <= 4) {
-            K_cap = std::min<std::uint32_t>(K_cap, large_gpu ? 2U : 1U);
+            K_cap = std::min<std::uint32_t>(K_cap, large_gpu ? 3U : 1U);
         } else {
-            K_cap = std::min<std::uint32_t>(K_cap, 1U);
+            K_cap = std::min<std::uint32_t>(K_cap, large_gpu ? 3U : 1U);
         }
 
         bool all_greedy_unpenalized = true;
@@ -2318,7 +2319,7 @@ public:
 
         std::uint32_t base_mask = 0U;
         for (std::int32_t b = 0; b < B; ++b) {
-            base_mask |= (1U << static_cast<std::uint32_t>(b * T_per));
+            if (b * T_per < 32) base_mask |= (1U << static_cast<std::uint32_t>(b * T_per));
         }
 
         Tensor ids_t(d_batch_ids, DType::I32, {T_tot});
@@ -2326,7 +2327,7 @@ public:
         batch_stride = static_cast<std::uint32_t>(T_per);
 
         std::array<std::uint32_t, kMaximumConcurrency> accepted_per_lane{};
-        std::array<TokenId, 16> h_licensed{};
+        std::array<TokenId, 64> h_licensed{};
 
         if (all_greedy_unpenalized) {
             Tensor argmax_t(d_batch_argmax, DType::I32, {T_tot});
@@ -2357,8 +2358,8 @@ public:
                     ops::argmax(lg_t, argmax_t, vocab, stream);
                 }
             }
-            std::array<TokenId, 16> h_inputs{};
-            std::array<TokenId, 16> h_targets{};
+            std::array<TokenId, 64> h_inputs{};
+            std::array<TokenId, 64> h_targets{};
             check_cuda(cudaMemcpyAsync(h_inputs.data(), d_batch_ids,
                                        static_cast<std::size_t>(T_tot) * sizeof(TokenId),
                                        cudaMemcpyDeviceToHost, stream),
@@ -2386,7 +2387,7 @@ public:
         } else {
             // Read drafted token ids before target verify when any row needs grammar masks, so
             // XGrammar CPU mask generation overlaps completely with the 40-layer GPU verify forward.
-            std::array<TokenId, 16> h_verify_ids{};
+            std::array<TokenId, 64> h_verify_ids{};
             std::array<std::uint64_t, kMaximumConcurrency> dead_bits{};
             if (any_constrained) {
                 check_cuda(cudaMemcpyAsync(h_verify_ids.data(), d_batch_ids,

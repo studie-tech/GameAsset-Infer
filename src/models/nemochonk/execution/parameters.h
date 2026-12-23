@@ -21,6 +21,7 @@ struct LinearParameters {
 
 struct GdpParameters {
     LinearParameters wq, wk, wv, wo, wo_gate, w_beta, w_decay;
+    std::optional<LinearParameters> w_qkvgbd; // Fused [wq,wk,wv,wo_gate,w_decay,w_beta] padded %128
     Tensor a_log, dt_bias;               // BF16 [value_heads]
     Tensor q_conv1d, k_conv1d, v_conv1d; // BF16 [width, conv_kernel]
     Tensor o_norm;                       // BF16 [value_width]
@@ -32,6 +33,7 @@ struct ConnectionParameters {
 
 struct DsaParameters {
     LinearParameters wq, wk, wv, wo;
+    std::optional<LinearParameters> w_qkv_idx; // Fused [wq,wk,wv,idx_wk,idx_wp] padded %128
 };
 
 struct IndexerParameters {
