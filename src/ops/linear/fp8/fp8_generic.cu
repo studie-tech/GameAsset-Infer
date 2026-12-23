@@ -892,7 +892,7 @@ bool try_cublaslt_fp8_a8_bf16(const std::uint8_t* x_q, const float* x_scales,
         if (it != st.algos.end()) {
             ok = it->second.valid; algo = it->second.algo;
         } else {
-            auto entry = tune_for(T_pad, lB, lD, x_q, out_gemm, !capturing);
+            auto entry = tune_for(T_pad, lB, lD, x_q, out_gemm, !capturing && T_pad <= 64);
             ok   = entry.valid;
             algo = entry.algo;
             if (!capturing || entry.valid) {
