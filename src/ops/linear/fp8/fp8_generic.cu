@@ -19,6 +19,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#ifdef INFERNIX_HAS_CUBLASLT
+#include <cublasLt.h>
+#include <mutex>
+#include <unordered_map>
+#endif
 #include <stdexcept>
 #include <type_traits>
 
@@ -586,16 +591,157 @@ void dispatch_typed(const __nv_bfloat16* x, const std::uint8_t* codes, const Sca
                                 x, codes, scales, out, N, K, T));
 }
 
+
+#ifdef INFERNIX_HAS_CUBLASLT
+template <typename ScaleT>
+__global__ void fp8_rowwise_scale_bf16_inplace_kernel(__nv_bfloat16* __restrict__ out,
+                                                      const ScaleT* __restrict__ w_scales,
+                                                      const float* __restrict__ x_scales,
+                                                      std::int32_t N, std::int32_t T) {
+    const std::int32_t t  = static_cast<std::int32_t>(blockIdx.y);
+    const std::int32_t n0 = (static_cast<std::int32_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
+    if (t >= T || n0 >= N) return;
+    const float sx = x_scales[t];
+    __nv_bfloat16* ptr = out + static_cast<std::int64_t>(t) * N + n0;
+    if (n0 + 8 <= N) {
+        uint4 raw = *reinterpret_cast<const uint4*>(ptr);
+        __nv_bfloat162* v2 = reinterpret_cast<__nv_bfloat162*>(&raw);
+        if constexpr (std::is_same_v<ScaleT, __nv_bfloat16>) {
+            uint4 sw_raw = *reinterpret_cast<const uint4*>(w_scales + n0);
+            const __nv_bfloat162* sw2 = reinterpret_cast<const __nv_bfloat162*>(&sw_raw);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 a = __bfloat1622float2(v2[i]);
+                const float2 w = __bfloat1622float2(sw2[i]);
+                v2[i] = __floats2bfloat162_rn(a.x * (w.x * sx), a.y * (w.y * sx));
+            }
+        } else {
+            const float4 sw0 = *reinterpret_cast<const float4*>(w_scales + n0);
+            const float4 sw1 = *reinterpret_cast<const float4*>(w_scales + n0 + 4);
+            const float sw[8] = {sw0.x, sw0.y, sw0.z, sw0.w, sw1.x, sw1.y, sw1.z, sw1.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 a = __bfloat1622float2(v2[i]);
+                v2[i] = __floats2bfloat162_rn(a.x * (sw[2 * i] * sx), a.y * (sw[2 * i + 1] * sx));
+            }
+        }
+        *reinterpret_cast<uint4*>(ptr) = raw;
+    } else {
+        for (std::int32_t n = n0; n < N; ++n) {
+            const float sw = std::is_same_v<ScaleT, __nv_bfloat16>
+                                 ? __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(w_scales)[n])
+                                 : reinterpret_cast<const float*>(w_scales)[n];
+            ptr[n - n0] = __float2bfloat16_rn(__bfloat162float(ptr[n - n0]) * (sw * sx));
+        }
+    }
+}
+
+struct CublasLtFp8State {
+    cublasLtHandle_t handle = nullptr;
+    void* ws                = nullptr;
+    std::size_t ws_bytes    = 32ULL * 1024ULL * 1024ULL;
+    std::mutex mu;
+    struct Key {
+        std::int32_t n, k, m;
+        bool operator==(const Key& o) const noexcept { return n == o.n && k == o.k && m == o.m; }
+    };
+    struct KeyHash {
+        std::size_t operator()(const Key& x) const noexcept {
+            return (static_cast<std::size_t>(x.n) * 1315423911ULL) ^
+                   (static_cast<std::size_t>(x.k) * 2654435761ULL) ^
+                   static_cast<std::size_t>(x.m);
+        }
+    };
+    struct CachedAlgo {
+        bool valid = false;
+        cublasLtMatmulAlgo_t algo{};
+    };
+    std::unordered_map<Key, CachedAlgo, KeyHash> algos;
+    static CublasLtFp8State& get() { static CublasLtFp8State inst; return inst; }
+    bool ensure_init() {
+        if (handle != nullptr) return true;
+        if (cublasLtCreate(&handle) != CUBLAS_STATUS_SUCCESS) { handle = nullptr; return false; }
+        if (cudaMalloc(&ws, ws_bytes) != cudaSuccess) { ws = nullptr; ws_bytes = 0; }
+        return true;
+    }
+};
+
+bool try_cublaslt_fp8_a8_bf16(const std::uint8_t* x_q, const float* x_scales,
+                              const Weight& weight, __nv_bfloat16* out_bf16,
+                              std::int32_t N, std::int32_t K, std::int32_t T,
+                              cudaStream_t stream) {
+    if (T < 16 || (T % 16 != 0) || (N % 16 != 0) || (K % 16 != 0)) return false;
+    auto& st = CublasLtFp8State::get();
+    cublasLtMatmulAlgo_t algo{};
+    bool ok = false;
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t lA = nullptr, lB = nullptr, lD = nullptr;
+    if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS)
+        return false;
+    cublasOperation_t opA = CUBLAS_OP_T, opB = CUBLAS_OP_N;
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opA, sizeof(opA));
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opB, sizeof(opB));
+    cublasLtMatrixLayoutCreate(&lA, CUDA_R_8F_E4M3, K, N, K);
+    cublasLtMatrixLayoutCreate(&lB, CUDA_R_8F_E4M3, K, T, K);
+    cublasLtMatrixLayoutCreate(&lD, CUDA_R_16BF, N, T, N);
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        if (!st.ensure_init()) {
+            cublasLtMatrixLayoutDestroy(lA); cublasLtMatrixLayoutDestroy(lB);
+            cublasLtMatrixLayoutDestroy(lD); cublasLtMatmulDescDestroy(desc);
+            return false;
+        }
+        const CublasLtFp8State::Key key{N, K, T};
+        auto it = st.algos.find(key);
+        if (it != st.algos.end()) {
+            ok = it->second.valid; algo = it->second.algo;
+        } else {
+            cublasLtMatmulPreference_t pref = nullptr;
+            cublasLtMatmulPreferenceCreate(&pref);
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                 &st.ws_bytes, sizeof(st.ws_bytes));
+            cublasLtMatmulHeuristicResult_t res[1]; int returned = 0;
+            const auto hst = cublasLtMatmulAlgoGetHeuristic(st.handle, desc, lA, lB, lD, lD, pref, 1, res, &returned);
+            cublasLtMatmulPreferenceDestroy(pref);
+            CublasLtFp8State::CachedAlgo entry;
+            if (hst == CUBLAS_STATUS_SUCCESS && returned > 0) {
+                entry.valid = true; entry.algo = res[0].algo; ok = true; algo = entry.algo;
+            }
+            st.algos.emplace(key, entry);
+        }
+    }
+    if (ok) {
+        const float alpha = 1.0F, beta = 0.0F;
+        ok = (cublasLtMatmul(st.handle, desc, &alpha, weight.qdata, lA, x_q, lB, &beta,
+                             nullptr, lD, out_bf16, lD, &algo, st.ws, st.ws_bytes, stream) == CUBLAS_STATUS_SUCCESS);
+    }
+    cublasLtMatrixLayoutDestroy(lA); cublasLtMatrixLayoutDestroy(lB);
+    cublasLtMatrixLayoutDestroy(lD); cublasLtMatmulDescDestroy(desc);
+    if (!ok) return false;
+    const unsigned gx = static_cast<unsigned>(((N + 7) / 8 + 255) / 256);
+    const dim3 grid(gx, static_cast<unsigned>(T));
+    if (weight.qtype == QType::FP8_E4M3FN_ROW_F32) {
+        fp8_rowwise_scale_bf16_inplace_kernel<float><<<grid, 256, 0, stream>>>(
+            out_bf16, static_cast<const float*>(weight.scales), x_scales, N, T);
+    } else {
+        fp8_rowwise_scale_bf16_inplace_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+            out_bf16, static_cast<const __nv_bfloat16*>(weight.scales), x_scales, N, T);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+#endif
+
 } // namespace
 
 std::size_t fp8_generic_workspace_capacity_bytes(QType qtype, std::int32_t n, std::int32_t k,
                                                  LinearPolicy policy, std::int32_t min_tokens,
                                                  std::int32_t max_tokens) {
     (void)min_tokens;
-    if (!allows_a8(policy) || qtype != QType::FP8_E4M3FN_ROW_BF16 || max_tokens < 17 ||
-        n < 128 || (n % 128 != 0) || k < 128 || (k % 128 != 0)) {
-        return 0;
-    }
+    if (!allows_a8(policy) || max_tokens < 17) return 0;
+    const bool tma_ok = (qtype == QType::FP8_E4M3FN_ROW_BF16) && n >= 128 && (n % 128 == 0) && k >= 128 && (k % 128 == 0);
+    const bool lt_ok  = (current_device_sm_count() > 64) && n >= 32 && (n % 16 == 0) && k >= 128 && (k % 16 == 0);
+    if (!tma_ok && !lt_ok) return 0;
     return fp8_a8_workspace_capacity_bytes(max_tokens, k, generic_partial_bytes(max_tokens));
 }
 
@@ -623,6 +769,29 @@ void fp8_generic_launch(const Tensor& x, const Weight& weight, Tensor& out, Line
         }
         return;
     }
+
+#ifdef INFERNIX_HAS_CUBLASLT
+    if (current_device_sm_count() > 64 && allows_a8(policy) && workspace != nullptr &&
+        out.dtype == DType::BF16 && T >= 17 && N >= 32 && (N % 16 == 0) && K >= 128 && (K % 16 == 0)) {
+        const std::int32_t t_main = T & ~15;
+        const std::int32_t t_rem  = T - t_main;
+        auto scope = workspace->scope();
+        const auto scratch = allocate_fp8_a8_workspace(*workspace, t_main, K, 0);
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(static_cast<unsigned>(t_main)), dim3(256), 0, stream},
+            fp8_a8_quantize_dynamic_kernel, static_cast<const __nv_bfloat16*>(x.data),
+            scratch.codes, scratch.scales, K));
+        if (try_cublaslt_fp8_a8_bf16(scratch.codes, scratch.scales, weight,
+                                     static_cast<__nv_bfloat16*>(out.data), N, K, t_main, stream)) {
+            if (t_rem > 0) {
+                Tensor x_rem   = x.slice(1, t_main, t_rem);
+                Tensor out_rem = out.slice(1, t_main, t_rem);
+                fp8_generic_launch(x_rem, weight, out_rem, policy, nullptr, stream);
+            }
+            return;
+        }
+    }
+#endif
 
     if (eligible_for_tma(weight.qtype, N, K, T, out.dtype)) {
         if (allows_a8(policy) && workspace != nullptr) {

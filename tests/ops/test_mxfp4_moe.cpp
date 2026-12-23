@@ -238,9 +238,14 @@ int run_case_geom(std::int32_t kExperts, std::int32_t kTopK, std::int32_t kLaten
     const double cos_sim = dot_rg / std::sqrt(std::max(sq_got * sq_ref, 1e-30));
     const char* a4_env   = std::getenv("INFERNIX_PREFILL_MOE_A4");
     const bool a4_active = use_prefill && a4_env != nullptr && a4_env[0] == '1';
-    std::printf("mxfp4_moe %s E=%d T=%d (A4=%d): rel_rms=%.3e cos_sim=%.6f max_abs=%.3e\n",
-                use_prefill ? "prefill" : "batch  ", kExperts, tokens, a4_active ? 1 : 0, rel_rms,
-                cos_sim, max_abs);
+    const char* tcg5_env = std::getenv("INFERNIX_PREFILL_MOE_TCG5");
+    const int cc = infernix::current_device_compute_capability();
+    const bool tcg5_active = use_prefill && !a4_active &&
+                             (tcg5_env == nullptr || tcg5_env[0] != '0') &&
+                             (cc >= 100 && cc < 120) && (kLatent % 256 == 0) && (kInter % 256 == 0);
+    std::printf("mxfp4_moe %s E=%d T=%d (A4=%d TCG5=%d): rel_rms=%.3e cos_sim=%.6f max_abs=%.3e\n",
+                use_prefill ? "prefill" : "batch  ", kExperts, tokens, a4_active ? 1 : 0,
+                tcg5_active ? 1 : 0, rel_rms, cos_sim, max_abs);
 
     cudaFree(d_x);
     cudaFree(d_idx);
@@ -254,7 +259,7 @@ int run_case_geom(std::int32_t kExperts, std::int32_t kTopK, std::int32_t kLaten
         cudaFree(eh.d_w2_s);
     }
 
-    if (!std::isfinite(rel_rms) || (!a4_active && rel_rms > 2e-2) || (a4_active && cos_sim < 0.96)) {
+    if (!std::isfinite(rel_rms) || (!a4_active && !tcg5_active && rel_rms > 2e-2) || (tcg5_active && (rel_rms > 5e-2 || cos_sim < 0.9985)) || (a4_active && cos_sim < 0.96)) {
         std::fprintf(stderr, "FAIL: accuracy out of bounds\n");
         return 1;
     }
@@ -481,6 +486,8 @@ INFERNIX_OP_TEST(mxfp4_moe) {
     if (run_case(128, true, 44) != 0) return 1;
     // Multi-tile prefill (~150 tokens/expert -> exercises all 4 M-warps of kTileM=128 + split tiles).
     if (run_case_geom(4, 2, 128, 256, 300, true, 55) != 0) return 1;
+    // Blackwell sm_100a/sm_103a TMA + tcgen05 MXFP8xMXFP4 path (latent%256==0, inter%256==0).
+    if (run_case_geom(4, 2, 256, 512, 300, true, 66) != 0) return 1;
     if (run_draft_prune_case() != 0) return 1;
     return 0;
 }

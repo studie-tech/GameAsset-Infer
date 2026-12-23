@@ -3,6 +3,11 @@ add_library(infernix_ops STATIC)
 infernix_internal_includes(infernix_ops)
 infernix_cuda_archive(infernix_ops)
 target_link_libraries(infernix_ops PUBLIC infernix_core PRIVATE infernix_nvfp4_non_rdc)
+if(TARGET CUDA::cublasLt)
+  target_link_libraries(infernix_ops PRIVATE CUDA::cublasLt)
+  set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/linear/fp8/fp8_generic.cu"
+    PROPERTIES COMPILE_DEFINITIONS INFERNIX_HAS_CUBLASLT=1)
+endif()
 if(INFERNIX_CUDA_LINEINFO)
   set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/launcher/kernel_images.cu"
     PROPERTIES COMPILE_DEFINITIONS INFERNIX_CUDA_LINEINFO=1)

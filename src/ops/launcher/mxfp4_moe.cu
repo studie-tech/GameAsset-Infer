@@ -3,6 +3,8 @@
 
 #include "ops/kernel/mxfp4_moe.cuh"
 #include "ops/kernel/mxfp4_moe_prefill.cuh"
+#include "ops/kernel/mxfp4_moe_prefill_tcg5.cuh"
+#include <cuda.h>
 #include "core/device.h"
 #include "core/pdl.cuh"
 
@@ -25,6 +27,15 @@ int prefill_moe_a4_env_override() {
         const char* s = std::getenv("INFERNIX_PREFILL_MOE_A4");
         if (s == nullptr || s[0] == '\0') return -1;
         return s[0] == '1' ? 1 : 0;
+    }();
+    return mode;
+}
+
+int prefill_moe_tcg5_env_override() {
+    static const int mode = [] {
+        const char* s = std::getenv("INFERNIX_PREFILL_MOE_TCG5");
+        if (s == nullptr || s[0] == '\0') return -1;
+        return s[0] == '0' ? 0 : 1;
     }();
     return mode;
 }
@@ -281,11 +292,30 @@ void mxfp4_moe_prefill_launch(const Tensor& x, const Tensor& idx, const Tensor& 
     const bool want_a4 = (env_a4 >= 0) ? (env_a4 == 1) : allow_a4;
     const bool use_a4 = device_has_warp_block_scaled_mma() && want_a4 && (latent % 64 == 0) &&
                         (inter % 64 == 0);
+    const int cc = current_device_compute_capability();
+    const int env_tcg5 = prefill_moe_tcg5_env_override();
+    const bool use_tcg5 = (!use_a4) && (env_tcg5 != 0) && (cc >= 100 && cc < 120) &&
+                          (latent % 256 == 0) && (inter % 256 == 0) &&
+                          (static_cast<std::size_t>(current_device_max_smem_optin()) >=
+                           mxfp4_tcg5_detail::kSmemBytes);
     // A4 OMMA uses 4x smaller act storage (MXFP4) so up to 16384-token chunks fit cleanly and
     // amortize routed expert weight reads across long-context prefills; BF16 path stays at 2048.
     const std::int32_t kMaxChunk = use_a4 ? 16384 : (current_device_sm_count() > 64 ? 8192 : 2048);
     const std::int32_t tile_m =
-        use_a4 ? mxfp4_a4_detail::kTileM : mxfp4_moe_prefill_detail::kTileM;
+        use_a4 ? mxfp4_a4_detail::kTileM
+               : (use_tcg5 ? mxfp4_tcg5_detail::kTileM : mxfp4_moe_prefill_detail::kTileM);
+    if (use_tcg5) {
+        static bool tcg5_smem_configured = false;
+        if (!tcg5_smem_configured) {
+            CUDA_CHECK(cudaFuncSetAttribute(mxfp4_grouped_tcg5_kernel<true>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(mxfp4_tcg5_detail::kSmemBytes)));
+            CUDA_CHECK(cudaFuncSetAttribute(mxfp4_grouped_tcg5_kernel<false>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(mxfp4_tcg5_detail::kSmemBytes)));
+            tcg5_smem_configured = true;
+        }
+    }
 
     for (std::int32_t off = 0; off < tokens; off += kMaxChunk) {
         const std::int32_t chunk     = std::min(kMaxChunk, tokens - off);
@@ -358,6 +388,117 @@ void mxfp4_moe_prefill_launch(const Tensor& x, const Tensor& idx, const Tensor& 
                 static_cast<const std::uint8_t*>(act_codes.data),
                 static_cast<const std::uint8_t*>(act_scales.data), tbl,
                 static_cast<const std::int32_t*>(sorted_tok.data),
+                static_cast<const std::int32_t*>(tile_expert.data),
+                static_cast<const std::int32_t*>(tile_start.data),
+                static_cast<const std::int32_t*>(tile_count.data),
+                static_cast<const std::int32_t*>(total_tiles.data),
+                static_cast<std::uint8_t*>(nullptr),
+                static_cast<std::uint8_t*>(nullptr),
+                static_cast<__nv_bfloat16*>(part.data), latent, inter, clamp_scale));
+        } else if (use_tcg5) {
+            Tensor x_codes    = arena.alloc(DType::U8, {latent, total});
+            Tensor x_scales   = arena.alloc(DType::U8, {latent >> 5, total});
+            Tensor act_codes  = arena.alloc(DType::U8, {inter, total});
+            Tensor act_scales = arena.alloc(DType::U8, {inter >> 5, total});
+            Tensor tmaps_buf  = arena.alloc(DType::U8, {static_cast<std::int32_t>(4 * experts * sizeof(CUtensorMap))});
+            auto* tmaps_w1    = reinterpret_cast<CUtensorMap*>(tmaps_buf.data);
+            auto* tmaps_s1    = tmaps_w1 + experts;
+            auto* tmaps_w2    = tmaps_s1 + experts;
+            auto* tmaps_s2    = tmaps_w2 + experts;
+
+            const pdl::LaunchConfig qx_cfg{dim3(static_cast<std::uint32_t>(total)), dim3(256), 0, stream};
+            CUDA_CHECK(pdl::launch_with(
+                pdl::Dependency::Serialized, qx_cfg, mxfp4_moe_quant_gather_mxfp8_kernel, x_c,
+                static_cast<const std::int32_t*>(sorted_tok.data),
+                static_cast<std::uint8_t*>(x_codes.data),
+                static_cast<std::uint8_t*>(x_scales.data), latent));
+
+            CUtensorMap tmapA_up{}, tmapA_dn{}, tmpl_w1{}, tmpl_s1{}, tmpl_w2{}, tmpl_s2{};
+            const cuuint32_t estr[2] = {1U, 1U};
+            {
+                const cuuint64_t gdim[2] = {static_cast<cuuint64_t>(latent), static_cast<cuuint64_t>(total)};
+                const cuuint64_t gstr[1] = {static_cast<cuuint64_t>(latent)};
+                const cuuint32_t bdim[2] = {128U, 128U};
+                (void)cuTensorMapEncodeTiled(&tmapA_up, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, x_codes.data,
+                                             gdim, gstr, bdim, estr, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                                             CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+            }
+            {
+                const cuuint64_t gdim[2] = {static_cast<cuuint64_t>(inter), static_cast<cuuint64_t>(total)};
+                const cuuint64_t gstr[1] = {static_cast<cuuint64_t>(inter)};
+                const cuuint32_t bdim[2] = {128U, 128U};
+                (void)cuTensorMapEncodeTiled(&tmapA_dn, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, act_codes.data,
+                                             gdim, gstr, bdim, estr, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                                             CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+            }
+            {
+                const cuuint64_t gdim[2] = {static_cast<cuuint64_t>(latent >> 1), static_cast<cuuint64_t>(inter)};
+                const cuuint64_t gstr[1] = {static_cast<cuuint64_t>(latent >> 1)};
+                const cuuint32_t bdim[2] = {64U, 256U};
+                (void)cuTensorMapEncodeTiled(&tmpl_w1, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, x_codes.data,
+                                             gdim, gstr, bdim, estr, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                             CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                                             CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+            }
+            {
+                const cuuint64_t gdim[2] = {static_cast<cuuint64_t>((latent >> 5) * 16), static_cast<cuuint64_t>(inter >> 4)};
+                const cuuint64_t gstr[1] = {static_cast<cuuint64_t>((latent >> 5) * 16)};
+                const cuuint32_t bdim[2] = {64U, 16U};
+                (void)cuTensorMapEncodeTiled(&tmpl_s1, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, x_codes.data,
+                                             gdim, gstr, bdim, estr, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                             CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                                             CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+            }
+            {
+                const cuuint64_t gdim[2] = {static_cast<cuuint64_t>(inter >> 1), static_cast<cuuint64_t>(latent)};
+                const cuuint64_t gstr[1] = {static_cast<cuuint64_t>(inter >> 1)};
+                const cuuint32_t bdim[2] = {64U, 256U};
+                (void)cuTensorMapEncodeTiled(&tmpl_w2, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, x_codes.data,
+                                             gdim, gstr, bdim, estr, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                             CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                                             CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+            }
+            {
+                const cuuint64_t gdim[2] = {static_cast<cuuint64_t>((inter >> 5) * 16), static_cast<cuuint64_t>(latent >> 4)};
+                const cuuint64_t gstr[1] = {static_cast<cuuint64_t>((inter >> 5) * 16)};
+                const cuuint32_t bdim[2] = {64U, 16U};
+                (void)cuTensorMapEncodeTiled(&tmpl_s2, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, x_codes.data,
+                                             gdim, gstr, bdim, estr, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                             CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                                             CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+            }
+
+            const pdl::LaunchConfig tm_cfg{dim3(static_cast<std::uint32_t>((experts + 127) / 128)),
+                                           dim3(128), 0, stream};
+            CUDA_CHECK(pdl::launch_with(
+                pdl::Dependency::Serialized, tm_cfg, mxfp4_moe_build_tmaps_kernel,
+                tmaps_w1, tmpl_w1, tmaps_s1, tmpl_s1, tmaps_w2, tmpl_w2, tmaps_s2, tmpl_s2,
+                tbl, experts));
+
+            const pdl::LaunchConfig up_cfg{
+                dim3(static_cast<std::uint32_t>(inter / mxfp4_tcg5_detail::kTileN),
+                     static_cast<std::uint32_t>(max_tiles)),
+                dim3(mxfp4_tcg5_detail::kThreads), mxfp4_tcg5_detail::kSmemBytes, stream};
+            CUDA_CHECK(pdl::launch_with(
+                pdl::Dependency::Serialized, up_cfg, mxfp4_grouped_tcg5_kernel<true>,
+                tmapA_up, tmaps_w1, tmaps_s1, static_cast<const std::uint8_t*>(x_scales.data),
+                static_cast<const std::int32_t*>(tile_expert.data),
+                static_cast<const std::int32_t*>(tile_start.data),
+                static_cast<const std::int32_t*>(tile_count.data),
+                static_cast<const std::int32_t*>(total_tiles.data),
+                static_cast<std::uint8_t*>(act_codes.data),
+                static_cast<std::uint8_t*>(act_scales.data),
+                static_cast<__nv_bfloat16*>(nullptr), inter, latent, clamp_scale));
+
+            const pdl::LaunchConfig down_cfg{
+                dim3(static_cast<std::uint32_t>(latent / mxfp4_tcg5_detail::kTileN),
+                     static_cast<std::uint32_t>(max_tiles)),
+                dim3(mxfp4_tcg5_detail::kThreads), mxfp4_tcg5_detail::kSmemBytes, stream};
+            CUDA_CHECK(pdl::launch_with(
+                pdl::Dependency::Serialized, down_cfg, mxfp4_grouped_tcg5_kernel<false>,
+                tmapA_dn, tmaps_w2, tmaps_s2, static_cast<const std::uint8_t*>(act_scales.data),
                 static_cast<const std::int32_t*>(tile_expert.data),
                 static_cast<const std::int32_t*>(tile_start.data),
                 static_cast<const std::int32_t*>(tile_count.data),

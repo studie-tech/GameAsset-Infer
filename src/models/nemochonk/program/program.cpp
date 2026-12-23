@@ -520,10 +520,10 @@ public:
         st.invalidate_indexer_cache();
     }
 
-    static constexpr std::size_t kMaxPrefixEntries  = 48;
+    static constexpr std::size_t kMaxPrefixEntries  = 64;
     static constexpr std::uint32_t kPrefixBlockToks = 2048;
     static constexpr std::size_t kMaxPrefixBlocks   = 256; // 524,288 deduplicated KV tokens (512K shared pool)
-    static constexpr std::uint32_t kTapStep         = 4096;
+    static constexpr std::uint32_t kTapStep         = 256;
     std::uint32_t max_cached_tokens                 = 32768;
 
     struct PrefixKvBlock {
@@ -1904,7 +1904,11 @@ public:
              remaining > prefill_chunk)
                 ? std::min<std::uint32_t>(prefill_chunk, 2048U)
                 : prefill_chunk;
-        const std::uint32_t count = std::min(step_chunk, remaining);
+        std::uint32_t count = std::min(step_chunk, remaining);
+        if (options.context_cache_enabled && begin + count >= n && n <= max_cached_tokens && n > 2048U) {
+            const std::uint32_t last_tap = ((n - 64U) / kTapStep) * kTapStep;
+            if (last_tap > begin && last_tap < n) { count = last_tap - begin; }
+        }
         const bool is_final       = (begin + count >= n);
         ensure_lane_vision_encoded(lane, begin);
         {
