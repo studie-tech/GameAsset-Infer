@@ -1086,8 +1086,8 @@ public:
     std::int32_t* d_spec_licensed = nullptr;
     std::int32_t* d_target_dummy = nullptr;
     execution::MoeSideStream moe_side;
-    std::array<execution::BatchDecodeGraph, 12> batch_graphs;
-    std::array<execution::MtpStepGraph, 12> mtp_graphs;
+    std::array<execution::BatchDecodeGraph, 32> batch_graphs;
+    std::array<execution::MtpStepGraph, 32> mtp_graphs;
     std::uint64_t graph_lru_clock = 0;
     std::size_t state_bytes = 0;
     std::uint8_t* state_base = nullptr;

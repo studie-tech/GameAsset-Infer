@@ -35,4 +35,18 @@ void cast_fp32_to_bf16(const Tensor& source, Tensor& destination, cudaStream_t s
 void split_packed_bf16(const Tensor& src, int count, Tensor* const* dsts,
                        const std::int32_t* offsets, cudaStream_t stream);
 
+
+struct GdpReplayScatterTargets {
+    static constexpr std::int32_t kMaxLanes = 16;
+    std::uint16_t* v_dst[kMaxLanes]  = {};
+    float* kn_dst[kMaxLanes]         = {};
+    float* dec_dst[kMaxLanes]        = {};
+    float* beta_dst[kMaxLanes]       = {};
+};
+
+void scatter_gdp_replay_records(std::int32_t lanes, std::int32_t tokens_per_lane,
+                                const Tensor& vc, const Tensor& k_norm, const Tensor& decay,
+                                const Tensor& beta, const GdpReplayScatterTargets& targets,
+                                cudaStream_t stream);
+
 } // namespace infernix::ops

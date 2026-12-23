@@ -159,6 +159,14 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
                                  reinterpret_cast<const __nv_bfloat162*>(w_bf16),
                                  reinterpret_cast<const __nv_bfloat162*>(z_bf16),
                                  reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps));
+    } else if (d == 5632 &&
+               ((reinterpret_cast<std::uintptr_t>(x_bf16) |
+                 reinterpret_cast<std::uintptr_t>(w_bf16) |
+                 reinterpret_cast<std::uintptr_t>(out_bf16) |
+                 (rms_gated(Epilogue) ? reinterpret_cast<std::uintptr_t>(z_bf16) : 0U)) & 15U) == 0) {
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(static_cast<unsigned int>(rows)), dim3(704), 0, stream},
+            rmsnorm_d5632_u4_kernel<Epilogue>, x_bf16, w_bf16, z_bf16, out_bf16, rows, eps));
     } else if (aligned2 && d > 3072 && d <= 8192 && d % 1024 == 0) {
         if constexpr (kGateOnGrid) {
             if (rows > multiprocessor_count) {

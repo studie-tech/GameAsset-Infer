@@ -204,4 +204,63 @@ void dsa_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v, con
                                 tokens, n, topk, scale));
 }
 
+
+void dsa_batch_attention_launch(std::int32_t lanes, std::int32_t tokens_per_lane, const Tensor& q,
+                                const DsaBatchAttendTargets& targets, bool fp8_kv, Tensor& out,
+                                float scale, cudaStream_t stream, WorkspaceArena* workspace) {
+    const std::int32_t d        = q.ne[0];
+    const std::int32_t heads    = q.ne[1];
+    const std::int32_t tokens   = lanes * tokens_per_lane;
+    const std::int32_t h_groups = heads / dsa_flash_detail::kH;
+    std::int32_t max_active     = 0;
+    for (std::int32_t b = 0; b < lanes; ++b) {
+        const std::int32_t ak = targets.idx[b] != nullptr ? targets.topk[b] : targets.n[b];
+        if (ak > max_active) max_active = ak;
+    }
+    const std::int32_t sms        = current_device_sm_count();
+    const std::int32_t base_ctas  = tokens * h_groups;
+    const std::int32_t max_ksplits = std::max<std::int32_t>(1, (max_active + 63) / 64);
+    const std::int32_t wave_splits = std::max<std::int32_t>(1, (sms + base_ctas - 1) / base_ctas);
+    const std::int32_t splits     = (workspace != nullptr && max_active > 64)
+                                        ? std::min<std::int32_t>({sms > 64 ? 32 : 16, max_ksplits, wave_splits})
+                                        : 1;
+    if (splits > 1) {
+        auto scope    = workspace->scope();
+        Tensor part_o = workspace->alloc(DType::FP32, {d, heads, tokens, splits});
+        Tensor part_m = workspace->alloc(DType::FP32, {heads, tokens, splits});
+        Tensor part_l = workspace->alloc(DType::FP32, {heads, tokens, splits});
+        const pdl::LaunchConfig cfg{
+            dim3(static_cast<std::uint32_t>(tokens), static_cast<std::uint32_t>(splits),
+                 static_cast<std::uint32_t>(h_groups)),
+            dim3(dsa_flash_detail::kThreads), 0, stream};
+        auto kernel = fp8_kv ? dsa_flash_mqa_256x16_batch_kernel<true, true>
+                             : dsa_flash_mqa_256x16_batch_kernel<true, false>;
+        CUDA_CHECK(pdl::launch_with(
+            pdl::Dependency::Serialized, cfg, kernel,
+            static_cast<const __nv_bfloat16*>(q.data), targets, tokens_per_lane,
+            static_cast<__nv_bfloat16*>(out.data),
+            static_cast<float*>(part_o.data), static_cast<float*>(part_m.data),
+            static_cast<float*>(part_l.data), heads, tokens, splits, scale));
+        const pdl::LaunchConfig merge_cfg{
+            dim3(static_cast<std::uint32_t>(tokens), static_cast<std::uint32_t>(heads)),
+            dim3(dsa_flash_detail::kD), 0, stream};
+        CUDA_CHECK(pdl::launch_with(
+            pdl::Dependency::Serialized, merge_cfg, dsa_flash_mqa_splitk_merge_kernel,
+            static_cast<const float*>(part_o.data), static_cast<const float*>(part_m.data),
+            static_cast<const float*>(part_l.data),
+            static_cast<__nv_bfloat16*>(out.data), heads, tokens, splits));
+    } else {
+        const pdl::LaunchConfig cfg{
+            dim3(static_cast<std::uint32_t>(tokens), 1U, static_cast<std::uint32_t>(h_groups)),
+            dim3(dsa_flash_detail::kThreads), 0, stream};
+        auto kernel = fp8_kv ? dsa_flash_mqa_256x16_batch_kernel<false, true>
+                             : dsa_flash_mqa_256x16_batch_kernel<false, false>;
+        CUDA_CHECK(pdl::launch_with(
+            pdl::Dependency::Serialized, cfg, kernel,
+            static_cast<const __nv_bfloat16*>(q.data), targets, tokens_per_lane,
+            static_cast<__nv_bfloat16*>(out.data), nullptr, nullptr, nullptr,
+            heads, tokens, 1, scale));
+    }
+}
+
 } // namespace infernix::ops::detail

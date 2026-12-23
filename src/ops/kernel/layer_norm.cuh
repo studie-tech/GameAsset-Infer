@@ -254,4 +254,95 @@ __global__ void layer_norm_kernel(const __nv_bfloat16* x, const __nv_bfloat16* w
     }
 }
 
+
+// Exact single-pass 704-thread (22 warps) uint4 LayerNorm kernel for D=5632 (704 * 8 = 5632).
+__global__ void __launch_bounds__(704, 2)
+layer_norm_d5632_u4_kernel(const __nv_bfloat16* __restrict__ x,
+                           const __nv_bfloat16* __restrict__ weight,
+                           const __nv_bfloat16* __restrict__ bias,
+                           __nv_bfloat16* __restrict__ out,
+                           std::int64_t rows, float eps) {
+    constexpr int kD     = 5632;
+    constexpr int kWarps = 22;
+    const std::int64_t row = static_cast<std::int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int i8  = tid * 8;
+    const std::int64_t base = row * kD + i8;
+
+    const uint4 xv = *reinterpret_cast<const uint4*>(x + base);
+    const uint4 wv = *reinterpret_cast<const uint4*>(weight + i8);
+    const uint4 bv = *reinterpret_cast<const uint4*>(bias + i8);
+    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    float fx[8];
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 f = __bfloat1622float2(xp[j]);
+        fx[j * 2 + 0] = f.x;
+        fx[j * 2 + 1] = f.y;
+        sum += f.x + f.y;
+    }
+    float mean_l = sum * (1.0f / 8.0f);
+    float m2_l = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float d = fx[j] - mean_l;
+        m2_l = fmaf(d, d, m2_l);
+    }
+    LayerNormMoments mom{mean_l, m2_l, 8};
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        LayerNormMoments other{
+            __shfl_down_sync(0xFFFFFFFFU, mom.mean, off),
+            __shfl_down_sync(0xFFFFFFFFU, mom.m2, off),
+            __shfl_down_sync(0xFFFFFFFFU, mom.count, off),
+        };
+        mom = layer_norm_merge(mom, other);
+    }
+    __shared__ float s_mean[kWarps];
+    __shared__ float s_m2[kWarps];
+    __shared__ int s_cnt[kWarps];
+    if ((tid & 31) == 0) {
+        s_mean[tid >> 5] = mom.mean;
+        s_m2[tid >> 5]   = mom.m2;
+        s_cnt[tid >> 5]  = mom.count;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        LayerNormMoments wm = (tid < kWarps)
+                                  ? LayerNormMoments{s_mean[tid], s_m2[tid], s_cnt[tid]}
+                                  : LayerNormMoments{0.0f, 0.0f, 0};
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            LayerNormMoments other{
+                __shfl_down_sync(0xFFFFFFFFU, wm.mean, off),
+                __shfl_down_sync(0xFFFFFFFFU, wm.m2, off),
+                __shfl_down_sync(0xFFFFFFFFU, wm.count, off),
+            };
+            wm = layer_norm_merge(wm, other);
+        }
+        if (tid == 0) {
+            s_mean[0] = wm.mean;
+            s_m2[0]   = rsqrtf(wm.m2 / static_cast<float>(kD) + eps);
+        }
+    }
+    __syncthreads();
+    const float mean = s_mean[0];
+    const float inv  = s_m2[0];
+    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    const __nv_bfloat162* bp = reinterpret_cast<const __nv_bfloat162*>(&bv);
+    uint4 ov;
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 wf = __bfloat1622float2(wp[j]);
+        const float2 bf = __bfloat1622float2(bp[j]);
+        op[j] = __floats2bfloat162_rn(
+            fmaf((fx[j * 2 + 0] - mean) * inv, wf.x, bf.x),
+            fmaf((fx[j * 2 + 1] - mean) * inv, wf.y, bf.y));
+    }
+    *reinterpret_cast<uint4*>(out + base) = ov;
+}
+
 } // namespace infernix::ops

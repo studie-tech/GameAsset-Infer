@@ -76,4 +76,21 @@ void dsa_batch_append_kvi(std::int32_t lanes, std::int32_t tokens_per_lane, cons
 /** Fill contiguous I32 `lens[i] = start_value + i` on device (avoids host-stack async memcpy). */
 void fill_causal_lens(Tensor& lens, std::int32_t start_value, cudaStream_t stream = nullptr);
 
+
+struct DsaBatchAttendTargets {
+    static constexpr std::int32_t kMaxLanes = 16;
+    const void* k_raw[kMaxLanes]           = {};
+    const void* v_raw[kMaxLanes]           = {};
+    const float* k_scales[kMaxLanes]       = {};
+    const float* v_scales[kMaxLanes]       = {};
+    const std::int32_t* idx[kMaxLanes]     = {};
+    std::int32_t start_pos[kMaxLanes]      = {};
+    std::int32_t n[kMaxLanes]              = {};
+    std::int32_t topk[kMaxLanes]           = {};
+};
+
+void dsa_batch_attention(std::int32_t lanes, std::int32_t tokens_per_lane, const Tensor& q,
+                         const DsaBatchAttendTargets& targets, bool fp8_kv, Tensor& out,
+                         float scale, cudaStream_t stream, WorkspaceArena* workspace = nullptr);
+
 } // namespace infernix::ops

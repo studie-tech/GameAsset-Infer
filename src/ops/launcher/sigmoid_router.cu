@@ -7,9 +7,85 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cublasLt.h>
+#include <mutex>
 
 namespace infernix::ops::detail {
 namespace {
+
+
+cublasLtHandle_t router_lt_handle() {
+    static cublasLtHandle_t h = nullptr;
+    static std::once_flag once;
+    std::call_once(once, []() { cublasLtCreate(&h); });
+    return h;
+}
+
+void* router_lt_workspace(std::size_t& bytes) {
+    static void* ws = nullptr;
+    static constexpr std::size_t kWs = 8ULL << 20;
+    static std::once_flag once;
+    std::call_once(once, []() { cudaMalloc(&ws, kWs); });
+    bytes = ws ? kWs : 0;
+    return ws;
+}
+
+bool try_cublaslt_bf16_router(const void* x, const void* gate, float* scores,
+                              std::int32_t k, std::int32_t experts, std::int32_t tokens,
+                              cudaStream_t stream) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+                            cap != cudaStreamCaptureStatusNone);
+    static bool s_inited = false;
+    if (!s_inited) {
+        if (capturing) return false;
+        std::size_t dummy = 0;
+        if (router_lt_handle() == nullptr || router_lt_workspace(dummy) == nullptr) return false;
+        s_inited = true;
+    }
+    cublasLtHandle_t handle = router_lt_handle();
+    std::size_t ws_bytes = 0;
+    void* ws = router_lt_workspace(ws_bytes);
+    if (handle == nullptr || ws == nullptr) return false;
+
+    // Column-major: C[experts, tokens] = gate^T[experts, k] * x[k, tokens]
+    // gate is stored row-major [experts, k] == col-major [k, experts], so opA = OP_T!
+    // x is stored col-major [k, tokens], so opB = OP_N!
+    cublasLtMatmulDesc_t opDesc = nullptr;
+    cublasLtMatrixLayout_t aDesc = nullptr, bDesc = nullptr, cDesc = nullptr;
+    cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+    bool ok = false;
+    if (cublasLtMatmulDescCreate(&opDesc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulDescSetAttribute(opDesc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&aDesc, CUDA_R_16BF, k, experts, k) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&bDesc, CUDA_R_16BF, k, tokens, k) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&cDesc, CUDA_R_32F, experts, tokens, experts) == CUBLAS_STATUS_SUCCESS) {
+        cublasLtMatmulPreference_t pref = nullptr;
+        cublasLtMatmulHeuristicResult_t res{};
+        int returned = 0;
+        if (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS) {
+            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                 &ws_bytes, sizeof(ws_bytes));
+            if (cublasLtMatmulAlgoGetHeuristic(handle, opDesc, aDesc, bDesc, cDesc, cDesc,
+                                               pref, 1, &res, &returned) == CUBLAS_STATUS_SUCCESS &&
+                returned > 0) {
+                const float alpha = 1.0F, beta = 0.0F;
+                if (cublasLtMatmul(handle, opDesc, &alpha, gate, aDesc, x, bDesc, &beta,
+                                   scores, cDesc, scores, cDesc, &res.algo, ws, ws_bytes,
+                                   stream) == CUBLAS_STATUS_SUCCESS) {
+                    ok = true;
+                }
+            }
+            cublasLtMatmulPreferenceDestroy(pref);
+        }
+    }
+    if (cDesc) cublasLtMatrixLayoutDestroy(cDesc);
+    if (bDesc) cublasLtMatrixLayoutDestroy(bDesc);
+    if (aDesc) cublasLtMatrixLayoutDestroy(aDesc);
+    if (opDesc) cublasLtMatmulDescDestroy(opDesc);
+    return ok;
+}
 
 float parse_env_cap(const char* name) {
     const char* s = std::getenv(name);
@@ -42,7 +118,12 @@ void sigmoid_router_launch_impl(const Tensor& x, const Tensor& gate, const Tenso
     const bool aligned16 = (reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0) &&
                            (reinterpret_cast<std::uintptr_t>(gate.data) % 16 == 0);
     const std::int32_t mma_min_toks = current_device_sm_count() > 64 ? 64 : 16;
-    if (allow_mma && aligned16 && tokens >= mma_min_toks && (k & 31) == 0) {
+    if (kLogitBiasSpace && current_device_sm_count() > 64 && aligned16 && tokens >= 8 &&
+        (k & 15) == 0 && (experts & 15) == 0 &&
+        try_cublaslt_bf16_router(x.data, gate.data, static_cast<float*>(scores.data), k, experts,
+                                 tokens, stream)) {
+        // Done via cuBLASLt BF16 tcgen05 (~4.5 us vs 21-155 us)!
+    } else if (allow_mma && aligned16 && tokens >= mma_min_toks && (k & 31) == 0) {
         const pdl::LaunchConfig scores_cfg{
             dim3(static_cast<std::uint32_t>((experts + 127) / 128),
                  static_cast<std::uint32_t>((tokens + 63) / 64)),

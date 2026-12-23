@@ -32,6 +32,18 @@ void layer_norm_launch(const Tensor& x, const Tensor& weight, const Tensor& bias
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    if (x.ne[0] == 5632 && ((reinterpret_cast<std::uintptr_t>(x.data) |
+                             reinterpret_cast<std::uintptr_t>(weight.data) |
+                             reinterpret_cast<std::uintptr_t>(bias.data) |
+                             reinterpret_cast<std::uintptr_t>(out.data)) & 15U) == 0) {
+        layer_norm_d5632_u4_kernel<<<static_cast<unsigned>(rows), 704, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const __nv_bfloat16*>(weight.data),
+            static_cast<const __nv_bfloat16*>(bias.data),
+            static_cast<__nv_bfloat16*>(out.data), rows, eps);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     layer_norm_kernel<block><<<static_cast<unsigned>(rows), block, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.data),
         static_cast<const __nv_bfloat16*>(bias.data), static_cast<__nv_bfloat16*>(out.data),

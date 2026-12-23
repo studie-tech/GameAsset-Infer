@@ -2205,11 +2205,11 @@ __global__ void __launch_bounds__(256)
 // Blackwell sm_103a (148+ SMs) register-cached T=1 Q2-g64 screen kernel for Hidden=5632.
 // Avoids throttled warp-level mma.sync.m16n8k32.s8.s8 and eliminates SMEM bank conflicts by
 // caching all <=3 groups/lane of xq in registers (~95 us vs 395 us).
-__global__ void __launch_bounds__(512, 2)
+__global__ void __launch_bounds__(256, 2)
 screen_reg_t1_5632_kernel(ScreenParams p) {
     constexpr int kHidden5632 = 5632;
     constexpr int kGroups     = kHidden5632 / 64; // 88
-    constexpr int kWarps      = 16;
+    constexpr int kWarps      = 8;
     const int tid             = static_cast<int>(threadIdx.x);
     const int warp            = tid >> 5;
     const int lane            = tid & 31;
@@ -2484,7 +2484,7 @@ void screened_head_argmax_fp8(const Tensor& x, const Weight& fp8_head, const Wei
             params.xs     = static_cast<float2*>(xs_buf.data);
             quantize_columns_gmem_kernel<5632><<<dim3(1), dim3(kScreenThreads), 0, stream>>>(params);
             constexpr int kFastGrid = 256;
-            screen_reg_t1_5632_kernel<<<dim3(kFastGrid), dim3(512), 0, stream>>>(params);
+            screen_reg_t1_5632_kernel<<<dim3(kFastGrid), dim3(256), 0, stream>>>(params);
             const ListParams list{.lists    = static_cast<const float2*>(scratch.lists.data),
                                   .grid     = kFastGrid,
                                   .margin   = policy.margin,
@@ -2584,7 +2584,7 @@ void screened_head_top_fp8(const Tensor& x, const Weight& fp8_head, const Weight
             params.xs     = static_cast<float2*>(xs_buf.data);
             quantize_columns_gmem_kernel<5632><<<dim3(1), dim3(kScreenThreads), 0, stream>>>(params);
             constexpr int kFastGrid = 256;
-            screen_reg_t1_5632_kernel<<<dim3(kFastGrid), dim3(512), 0, stream>>>(params);
+            screen_reg_t1_5632_kernel<<<dim3(kFastGrid), dim3(256), 0, stream>>>(params);
             const ListParams list{.lists    = static_cast<const float2*>(scratch.lists.data),
                                   .grid     = kFastGrid,
                                   .margin   = policy.margin,

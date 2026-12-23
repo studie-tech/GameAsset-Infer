@@ -700,6 +700,242 @@ __global__ void __launch_bounds__(dsa_flash_detail::kThreads)
     }
 }
 
+template <bool kSplitK, bool kFp8Kv = false>
+__global__ void __launch_bounds__(dsa_flash_detail::kThreads)
+    dsa_flash_mqa_256x16_batch_kernel(const __nv_bfloat16* __restrict__ q,
+                                DsaBatchAttendTargets targets,
+                                std::int32_t tokens_per_lane,
+                                __nv_bfloat16* __restrict__ out,
+                                float* __restrict__ part_o,
+                                float* __restrict__ part_m,
+                                float* __restrict__ part_l,
+                                std::int32_t heads, std::int32_t tokens, std::int32_t splits,
+                                float scale) {
+    using namespace dsa_flash_detail;
+    const std::int32_t t      = static_cast<std::int32_t>(blockIdx.x);
+    const std::int32_t s_id   = kSplitK ? static_cast<std::int32_t>(blockIdx.y) : 0;
+    const std::int32_t h_base = static_cast<std::int32_t>(blockIdx.z) * kH;
+    const std::int32_t tid  = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp = tid >> 5;
+    const std::int32_t lane = tid & 31;
+    const std::int32_t gid  = lane >> 2;
+    const std::int32_t l4   = lane & 3;
+
+    const std::int32_t lane_b         = t / tokens_per_lane;
+    const std::int32_t t_local        = t - lane_b * tokens_per_lane;
+    const void* __restrict__ k_raw    = targets.k_raw[lane_b];
+    const void* __restrict__ v_raw    = targets.v_raw[lane_b];
+    const float* __restrict__ k_scales = targets.k_scales[lane_b];
+    const float* __restrict__ v_scales = targets.v_scales[lane_b];
+    const std::int32_t* idx           = targets.idx[lane_b];
+    const std::int32_t start_position = targets.start_pos[lane_b];
+    const std::int32_t n              = targets.n[lane_b];
+    const std::int32_t topk           = targets.topk[lane_b];
+    const std::int32_t* ids       = idx != nullptr ? idx + static_cast<std::int64_t>(t_local) * topk : nullptr;
+    const std::int32_t causal_len = min(n, start_position + t_local + 1);
+    const std::int32_t active_k   = ids != nullptr ? topk : causal_len;
+
+    const std::int32_t chunk_k = kSplitK ? (((active_k + splits - 1) / splits + kTileN - 1) / kTileN) * kTileN
+                                         : active_k;
+    const std::int32_t j_begin = kSplitK ? s_id * chunk_k : 0;
+    const std::int32_t j_end   = kSplitK ? min(active_k, j_begin + chunk_k) : active_k;
+
+    __shared__ __align__(16) __nv_bfloat16 smem_q[kH][kKvLd];
+    __shared__ __align__(16) __nv_bfloat16 smem_k[kTileN][kKvLd];
+    __shared__ __align__(16) __nv_bfloat16 smem_v[kTileN][kKvLd];
+    __shared__ float smem_s[kH][kTileN];
+    __shared__ __align__(16) __nv_bfloat16 smem_p[kH][kTileN];
+    __shared__ std::int32_t s_idx[kTileN];
+    __shared__ float s_ks[kTileN];
+    __shared__ float s_vs[kTileN];
+    __shared__ float s_m[kH];
+    __shared__ float s_l[kH];
+    __shared__ float s_alpha[kH];
+
+    // Load Q [16, 256] (512 uint4 loads -> 2 per thread).
+    const __nv_bfloat16* q_base = q + (static_cast<std::int64_t>(t) * heads + h_base) * kD;
+    for (std::int32_t u = tid; u < (kH * kD) / 8; u += kThreads) {
+        const std::int32_t r  = u >> 5;
+        const std::int32_t c8 = (u & 31) * 8;
+        *reinterpret_cast<uint4*>(&smem_q[r][c8]) =
+            *reinterpret_cast<const uint4*>(q_base + r * kD + c8);
+    }
+    if (tid < kH) {
+        s_m[tid]     = -3.402823e38F;
+        s_l[tid]     = 0.0F;
+        s_alpha[tid] = 1.0F;
+    }
+
+    float o_acc[4][4] = {};
+    __syncthreads();
+
+    for (std::int32_t j0 = j_begin; j0 < j_end; j0 += kTileN) {
+        if (tid < kTileN) {
+            const std::int32_t j = j0 + tid;
+            const std::int32_t id = j < j_end ? (ids != nullptr ? ids[j] : (j < causal_len ? j : -1)) : -1;
+            const std::int32_t valid_id = (id >= 0 && id < n) ? id : -1;
+            s_idx[tid] = valid_id;
+            if constexpr (kFp8Kv) {
+                s_ks[tid] = valid_id >= 0 ? k_scales[valid_id] : 0.0F;
+                s_vs[tid] = valid_id >= 0 ? v_scales[valid_id] : 0.0F;
+            }
+        }
+        __syncthreads();
+
+        // Load K and V tiles [32, 256] ONCE (BF16: uint4; FP8: uint2 -> 2x less DRAM!).
+        for (std::int32_t u = tid; u < (kTileN * kD) / 8; u += kThreads) {
+            const std::int32_t r  = u >> 5;
+            const std::int32_t c8 = (u & 31) * 8;
+            const std::int32_t id = s_idx[r];
+            uint4 kv = make_uint4(0U, 0U, 0U, 0U);
+            uint4 vv = make_uint4(0U, 0U, 0U, 0U);
+            if (id >= 0) {
+                if constexpr (kFp8Kv) {
+                    const auto* k8 = static_cast<const std::uint8_t*>(k_raw);
+                    const auto* v8 = static_cast<const std::uint8_t*>(v_raw);
+                    const uint2 kp = *reinterpret_cast<const uint2*>(k8 + static_cast<std::int64_t>(id) * kD + c8);
+                    const uint2 vp = *reinterpret_cast<const uint2*>(v8 + static_cast<std::int64_t>(id) * kD + c8);
+                    kv = dsa_fp8_detail::unpack_fp8x8_to_bf16x8(kp);
+                    vv = dsa_fp8_detail::unpack_fp8x8_to_bf16x8(vp);
+                } else {
+                    const auto* k16 = static_cast<const __nv_bfloat16*>(k_raw);
+                    const auto* v16 = static_cast<const __nv_bfloat16*>(v_raw);
+                    kv = *reinterpret_cast<const uint4*>(k16 + static_cast<std::int64_t>(id) * kD + c8);
+                    vv = *reinterpret_cast<const uint4*>(v16 + static_cast<std::int64_t>(id) * kD + c8);
+                }
+            }
+            *reinterpret_cast<uint4*>(&smem_k[r][c8]) = kv;
+            *reinterpret_cast<uint4*>(&smem_v[r][c8]) = vv;
+        }
+        __syncthreads();
+
+        // QK^T: warps 0..3 each compute 8 columns of S [16, 32].
+        if (warp < 4) {
+            const std::int32_t n_base = warp * 8;
+            float s_acc[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+            for (std::int32_t k0 = 0; k0 < kD; k0 += 16) {
+                const std::int32_t kk = k0 + l4 * 2;
+                std::uint32_t a_frag[4];
+                a_frag[0] = load_bf16x2(&smem_q[gid][kk]);
+                a_frag[1] = load_bf16x2(&smem_q[gid + 8][kk]);
+                a_frag[2] = load_bf16x2(&smem_q[gid][kk + 8]);
+                a_frag[3] = load_bf16x2(&smem_q[gid + 8][kk + 8]);
+                const std::uint32_t b0 = load_bf16x2(&smem_k[n_base + gid][kk]);
+                const std::uint32_t b1 = load_bf16x2(&smem_k[n_base + gid][kk + 8]);
+                mma_m16n8k16(s_acc, a_frag, b0, b1);
+            }
+            const std::int32_t c0 = n_base + l4 * 2;
+            const std::int32_t c1 = c0 + 1;
+            const bool v0 = s_idx[c0] >= 0;
+            const bool v1 = s_idx[c1] >= 0;
+            const float sc0 = kFp8Kv ? (scale * s_ks[c0]) : scale;
+            const float sc1 = kFp8Kv ? (scale * s_ks[c1]) : scale;
+            smem_s[gid][c0]     = v0 ? (s_acc[0] * sc0) : -3.402823e38F;
+            smem_s[gid][c1]     = v1 ? (s_acc[1] * sc1) : -3.402823e38F;
+            smem_s[gid + 8][c0] = v0 ? (s_acc[2] * sc0) : -3.402823e38F;
+            smem_s[gid + 8][c1] = v1 ? (s_acc[3] * sc1) : -3.402823e38F;
+        }
+        __syncthreads();
+
+        // Online softmax: each warp handles 2 heads (w and w + 8), 1 lane per key in tile.
+#pragma unroll
+        for (int rh = 0; rh < 2; ++rh) {
+            const std::int32_t r = warp + rh * 8;
+            const float s = smem_s[r][lane];
+            float rmax = s;
+            for (int off = 16; off > 0; off >>= 1) {
+                rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFU, rmax, off));
+            }
+            const float m_old = s_m[r];
+            float m_new = m_old;
+            float alpha = 1.0F;
+            float p     = 0.0F;
+            if (rmax > -3.0e38F) {
+                m_new = fmaxf(m_old, rmax);
+                alpha = m_old > -3.0e38F ? expf(m_old - m_new) : 0.0F;
+                p     = s > -3.0e38F ? expf(s - m_new) : 0.0F;
+            }
+            smem_p[r][lane] = __float2bfloat16_rn(kFp8Kv ? (p * s_vs[lane]) : p);
+            float rsum = p;
+            for (int off = 16; off > 0; off >>= 1) {
+                rsum += __shfl_xor_sync(0xFFFFFFFFU, rsum, off);
+            }
+            if (lane == 0) {
+                s_alpha[r] = alpha;
+                s_m[r]     = m_new;
+                s_l[r]     = s_l[r] * alpha + rsum;
+            }
+        }
+        __syncthreads();
+
+        // PV: all 8 warps own 32 D-columns each (4 m16n8k16 tiles).
+        const float a0 = s_alpha[gid];
+        const float a1 = s_alpha[gid + 8];
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            o_acc[ni][0] *= a0;
+            o_acc[ni][1] *= a0;
+            o_acc[ni][2] *= a1;
+            o_acc[ni][3] *= a1;
+        }
+        const std::int32_t d_base = warp * 32;
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const std::int32_t k0 = ks * 16 + l4 * 2;
+            std::uint32_t a_frag[4];
+            a_frag[0] = load_bf16x2(&smem_p[gid][k0]);
+            a_frag[1] = load_bf16x2(&smem_p[gid + 8][k0]);
+            a_frag[2] = load_bf16x2(&smem_p[gid][k0 + 8]);
+            a_frag[3] = load_bf16x2(&smem_p[gid + 8][k0 + 8]);
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const std::int32_t dc = d_base + ni * 8 + gid;
+                const std::uint32_t b0 = pack2_bf16(smem_v[k0][dc], smem_v[k0 + 1][dc]);
+                const std::uint32_t b1 = pack2_bf16(smem_v[k0 + 8][dc], smem_v[k0 + 9][dc]);
+                mma_m16n8k16(o_acc[ni], a_frag, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+
+    const std::int32_t d_base = warp * 32;
+    if constexpr (kSplitK) {
+        const std::int64_t split_base = (static_cast<std::int64_t>(s_id) * tokens + t) * heads + h_base;
+        if (tid < kH) {
+            part_m[split_base + tid] = s_m[tid];
+            part_l[split_base + tid] = s_l[tid];
+        }
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const std::int32_t dc = d_base + ni * 8 + l4 * 2;
+            float* dst0 = part_o + (split_base + gid) * kD + dc;
+            float* dst1 = part_o + (split_base + gid + 8) * kD + dc;
+            dst0[0] = o_acc[ni][0];
+            dst0[1] = o_acc[ni][1];
+            dst1[0] = o_acc[ni][2];
+            dst1[1] = o_acc[ni][3];
+        }
+    } else {
+        const float l0 = s_l[gid];
+        const float l1 = s_l[gid + 8];
+        const float inv0 = l0 > 0.0F ? 1.0F / l0 : 0.0F;
+        const float inv1 = l1 > 0.0F ? 1.0F / l1 : 0.0F;
+        __nv_bfloat16* o_base = out + (static_cast<std::int64_t>(t) * heads + h_base) * kD;
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const std::int32_t dc = d_base + ni * 8 + l4 * 2;
+            __nv_bfloat16* dst0 = o_base + gid * kD + dc;
+            __nv_bfloat16* dst1 = o_base + (gid + 8) * kD + dc;
+            dst0[0] = __float2bfloat16_rn(o_acc[ni][0] * inv0);
+            dst0[1] = __float2bfloat16_rn(o_acc[ni][1] * inv0);
+            dst1[0] = __float2bfloat16_rn(o_acc[ni][2] * inv1);
+            dst1[1] = __float2bfloat16_rn(o_acc[ni][3] * inv1);
+        }
+    }
+}
+
+
 __global__ void __launch_bounds__(256)
     dsa_flash_mqa_splitk_merge_kernel(const float* __restrict__ part_o,
                                       const float* __restrict__ part_m,

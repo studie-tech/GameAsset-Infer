@@ -11,9 +11,68 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
+#include <unordered_map>
 
 namespace infernix::ops::detail {
 namespace {
+
+
+const std::uint64_t* get_or_build_live_mask(const void* table_ptr, std::int32_t experts,
+                                            std::int32_t latent, std::int32_t inter,
+                                            cudaStream_t stream) {
+    static const bool s_enabled = []() {
+        const char* e = std::getenv("INFERNIX_MOE_LIVE_MASK");
+        return (e == nullptr || e[0] != '0');
+    }();
+    if (!s_enabled || current_device_sm_count() <= 64 || (inter & 63) != 0 || (latent & 31) != 0 ||
+        experts < 128 || inter < 4096 || table_ptr == nullptr) {
+        return nullptr;
+    }
+    struct Key {
+        const void* ptr;
+        std::int32_t e, l, i;
+        bool operator==(const Key& o) const { return ptr == o.ptr && e == o.e && l == o.l && i == o.i; }
+    };
+    struct KeyHash {
+        std::size_t operator()(const Key& k) const {
+            return reinterpret_cast<std::uintptr_t>(k.ptr) ^ (static_cast<std::size_t>(k.e) << 1) ^
+                   (static_cast<std::size_t>(k.i) << 17);
+        }
+    };
+    static std::mutex s_mu;
+    static std::unordered_map<Key, std::uint64_t*, KeyHash> s_cache;
+    const Key key{table_ptr, experts, latent, inter};
+    {
+        std::lock_guard<std::mutex> lk(s_mu);
+        auto it = s_cache.find(key);
+        if (it != s_cache.end()) return it->second;
+    }
+    // Never cudaMalloc inside CUDA graph capture! Warmup builds the cache for all layers first.
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    const std::size_t words = static_cast<std::size_t>(experts) * static_cast<std::size_t>(inter >> 6);
+    std::uint64_t* d_mask = nullptr;
+    if (cudaMalloc(&d_mask, words * sizeof(std::uint64_t)) != cudaSuccess) {
+        return nullptr;
+    }
+    // Build on the calling stream so it's ordered before the kernel; min_scale_u8=112 -> < 2^-15 -> ReLU^2 < 2^-30 == 0.
+    mxfp4_moe_build_live_mask_kernel<<<static_cast<std::uint32_t>(experts), 256, 0, stream>>>(
+        static_cast<const std::uint64_t*>(table_ptr), d_mask, experts, latent, inter, 112U);
+    if (cudaGetLastError() != cudaSuccess) {
+        cudaFree(d_mask);
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(s_mu);
+    auto [it, inserted] = s_cache.emplace(key, d_mask);
+    if (!inserted) {
+        cudaFree(d_mask);
+        return it->second;
+    }
+    return d_mask;
+}
 
 float parse_draft_prune_env() {
     const char* s = std::getenv("INFERNIX_DRAFT_EXPERT_PRUNE");
@@ -92,15 +151,17 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
             static_cast<const __nv_bfloat16*>(x.data),
             static_cast<__half*>(x_fp16.data), xu4));
 
+        const std::uint64_t* live_mask =
+            get_or_build_live_mask(table.data, experts, latent, inter, stream);
         constexpr std::int32_t kWUp = 4, kLUp = 16, kRUp = kWUp * (32 / kLUp) * 4;
         const pdl::LaunchConfig up_cfg{
             dim3(static_cast<std::uint32_t>((inter + kRUp - 1) / kRUp),
                  static_cast<std::uint32_t>(max_u)),
             dim3(kWUp * 32), 0, stream};
         CUDA_CHECK(pdl::launch_with(
-            pdl::Dependency::Serialized, up_cfg, mxfp4_moe_up_dedup_4r_csr_kernel<kWUp, kLUp>,
+            pdl::Dependency::Serialized, up_cfg, mxfp4_moe_up_dedup_4r_k2_csr_kernel<kWUp, kLUp>,
             static_cast<const __half*>(x_fp16.data),
-            static_cast<const std::uint64_t*>(table.data),
+            static_cast<const std::uint64_t*>(table.data), live_mask,
             static_cast<const std::int32_t*>(u_expert.data),
             static_cast<const std::int32_t*>(u_count.data),
             static_cast<const std::int32_t*>(u_off.data),
@@ -115,7 +176,7 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
                  static_cast<std::uint32_t>(max_u)),
             dim3(kWDn * 32), 0, stream};
         CUDA_CHECK(pdl::launch_with(
-            pdl::Dependency::Serialized, down_cfg, mxfp4_moe_down_dedup_4r_csr_kernel<kWDn, kLDn>,
+            pdl::Dependency::Serialized, down_cfg, mxfp4_moe_down_dedup_4r_k2_csr_kernel<kWDn, kLDn>,
             static_cast<const __half*>(act.data),
             static_cast<const std::uint64_t*>(table.data),
             static_cast<const std::int32_t*>(u_expert.data),

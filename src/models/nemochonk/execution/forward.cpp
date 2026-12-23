@@ -411,29 +411,16 @@ void gdp_attention_batched(const Config& c, const GdpParameters& g, const Tensor
     }
 
     if (recording && !direct_rec) {
+        ops::GdpReplayScatterTargets st{};
         for (std::int32_t b = 0; b < lanes; ++b) {
             const auto& rep          = *replays[b];
             const std::int64_t l_off = static_cast<std::int64_t>(gdp_idx) * rep.window_stride;
-            const std::int64_t t_off = static_cast<std::int64_t>(b) * tokens_per_lane;
-            const std::size_t v_bytes  = static_cast<std::size_t>(tokens_per_lane) * v_w * 2;
-            const std::size_t kn_bytes = static_cast<std::size_t>(tokens_per_lane) * heads * h * kd * 4;
-            const std::size_t d_bytes  = static_cast<std::size_t>(tokens_per_lane) * heads * 4;
-            const std::size_t bt_bytes = static_cast<std::size_t>(tokens_per_lane) * heads * h * 4;
-            if (cudaMemcpyAsync(rep.v_out_rec + l_off * v_w,
-                                static_cast<const std::uint16_t*>(vc.data) + t_off * v_w,
-                                v_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-                cudaMemcpyAsync(rep.k_norm_rec + l_off * heads * h * kd,
-                                static_cast<const float*>(k_norm.data) + t_off * heads * h * kd,
-                                kn_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-                cudaMemcpyAsync(rep.decay_rec + l_off * heads,
-                                static_cast<const float*>(decay.data) + t_off * heads,
-                                d_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
-                cudaMemcpyAsync(rep.beta_rec + l_off * heads * h,
-                                static_cast<const float*>(beta.data) + t_off * heads * h,
-                                bt_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-                throw std::runtime_error("nemochonk gdp batched: replay scatter copy failed");
-            }
+            st.v_dst[b]              = rep.v_out_rec + l_off * v_w;
+            st.kn_dst[b]             = rep.k_norm_rec + l_off * heads * h * kd;
+            st.dec_dst[b]            = rep.decay_rec + l_off * heads;
+            st.beta_dst[b]           = rep.beta_rec + l_off * heads * h;
         }
+        ops::scatter_gdp_replay_records(lanes, tokens_per_lane, vc, k_norm, decay, beta, st, stream);
     }
 
     Tensor compact = alloc_bf16(arena, vd, vh, tokens);
@@ -970,6 +957,40 @@ void dsa_batch_cache_and_attend(const Config& c, std::int32_t lanes, std::int32_
         }
         ops::dsa_batch_append_kvi(lanes, tokens_per_lane, rec.k, rec.v, rec.ik, targets, fp8_kv,
                                   fp8_ik, stream);
+    }
+
+    // Fast path: when lanes > 1 and all lanes are dense (n <= top_k) with uniform FP8/BF16 KV and
+    // aligned D=256, run ALL lanes in ONE batched dsa_flash_mqa_256x16_batch_kernel launch!
+    if (lanes > 1 && qsa_prepare_fused && kd == 256 && (qh % 16 == 0) &&
+        lanes <= ops::DsaBatchAttendTargets::kMaxLanes) {
+        const std::int32_t top_k = static_cast<std::int32_t>(ix.top_k);
+        const bool fp8_kv0 = (layer_states[0]->k_cache.dtype == DType::FP8_E4M3FN);
+        bool all_dense_same = true;
+        ops::DsaBatchAttendTargets bt{};
+        for (std::int32_t b = 0; b < lanes; ++b) {
+            LayerDecodeState& ls = *layer_states[b];
+            const std::int32_t pos = positions[b];
+            const std::int32_t n   = pos + tokens_per_lane;
+            if (n > top_k || (ls.k_cache.dtype == DType::FP8_E4M3FN) != fp8_kv0) {
+                all_dense_same = false;
+                break;
+            }
+            bt.k_raw[b]     = ls.k_cache.data;
+            bt.v_raw[b]     = ls.v_cache.data;
+            bt.k_scales[b]  = fp8_kv0 ? static_cast<const float*>(ls.k_scales.data) : nullptr;
+            bt.v_scales[b]  = fp8_kv0 ? static_cast<const float*>(ls.v_scales.data) : nullptr;
+            bt.idx[b]       = nullptr;
+            bt.start_pos[b] = pos;
+            bt.n[b]         = n;
+            bt.topk[b]      = n;
+        }
+        if (all_dense_same) {
+            Tensor q_all   = rec.q.view({kd, qh, lanes * tokens_per_lane});
+            Tensor out_all = rec.attn.view({kd, qh, lanes * tokens_per_lane});
+            ops::dsa_batch_attention(lanes, tokens_per_lane, q_all, bt, fp8_kv0, out_all,
+                                     attn_scale, stream, &dsa_arena);
+            return;
+        }
     }
 
     for (std::int32_t b = 0; b < lanes; ++b) {

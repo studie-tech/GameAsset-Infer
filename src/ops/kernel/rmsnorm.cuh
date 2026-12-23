@@ -594,4 +594,68 @@ __launch_bounds__(256) __global__
     }
 }
 
+
+// Exact single-pass 704-thread (22 warps) uint4 kernel for D=5632 (704 * 8 = 5632).
+template <RmsEpilogue Epilogue>
+__launch_bounds__(704, 2) __global__
+    void rmsnorm_d5632_u4_kernel(const __nv_bfloat16* __restrict__ x,
+                                 const __nv_bfloat16* __restrict__ weight,
+                                 const __nv_bfloat16* __restrict__ z,
+                                 __nv_bfloat16* __restrict__ out,
+                                 std::int64_t rows, float eps) {
+    pdl::enter();
+    constexpr int kD     = 5632;
+    constexpr int kWarps = 22;
+    const std::int64_t row = static_cast<std::int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int i8  = tid * 8;
+    const std::int64_t base = row * kD + i8;
+
+    const uint4 xv = *reinterpret_cast<const uint4*>(x + base);
+    const uint4 wv = *reinterpret_cast<const uint4*>(weight + i8);
+    uint4 zv{};
+    if constexpr (rms_gated(Epilogue)) {
+        zv = *reinterpret_cast<const uint4*>(z + base);
+    }
+    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    float fx[8];
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 f = __bfloat1622float2(xp[j]);
+        fx[j * 2 + 0] = f.x;
+        fx[j * 2 + 1] = f.y;
+        ss = fmaf(f.x, f.x, fmaf(f.y, f.y, ss));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xFFFFFFFFU, ss, off);
+    __shared__ float smem[kWarps];
+    if ((tid & 31) == 0) smem[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < kWarps) ? smem[tid] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFU, v, off);
+        if (tid == 0) smem[0] = rsqrtf(v / static_cast<float>(kD) + eps);
+    }
+    __syncthreads();
+    const float inv = smem[0];
+
+    const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    const __nv_bfloat162* zp = reinterpret_cast<const __nv_bfloat162*>(&zv);
+    uint4 ov;
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 wf = __bfloat1622float2(wp[j]);
+        float2 zf{0.0f, 0.0f};
+        if constexpr (rms_gated(Epilogue)) zf = __bfloat1622float2(zp[j]);
+        op[j] = __floats2bfloat162_rn(
+            rmsnorm_epilogue<Epilogue>(fx[j * 2 + 0], inv, wf.x, zf.x),
+            rmsnorm_epilogue<Epilogue>(fx[j * 2 + 1], inv, wf.y, zf.y));
+    }
+    *reinterpret_cast<uint4*>(out + base) = ov;
+}
+
 } // namespace infernix::ops

@@ -140,4 +140,17 @@ void fill_causal_lens(Tensor& lens, std::int32_t start_value, cudaStream_t strea
     detail::fill_causal_lens_launch(lens, start_value, stream);
 }
 
+
+void dsa_batch_attention(std::int32_t lanes, std::int32_t tokens_per_lane, const Tensor& q,
+                         const DsaBatchAttendTargets& targets, bool fp8_kv, Tensor& out,
+                         float scale, cudaStream_t stream, WorkspaceArena* workspace) {
+    if (lanes <= 0 || lanes > DsaBatchAttendTargets::kMaxLanes || tokens_per_lane <= 0 ||
+        q.data == nullptr || out.data == nullptr || q.dtype != DType::BF16 ||
+        out.dtype != DType::BF16 || q.ne[2] != lanes * tokens_per_lane) {
+        throw std::invalid_argument("dsa_batch_attention: invalid arguments");
+    }
+    detail::dsa_batch_attention_launch(lanes, tokens_per_lane, q, targets, fp8_kv, out, scale,
+                                       stream, workspace);
+}
+
 } // namespace infernix::ops

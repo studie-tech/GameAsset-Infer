@@ -26,4 +26,8 @@ void dsa_batch_append_kvi_launch(std::int32_t lanes, std::int32_t tokens_per_lan
                                  cudaStream_t stream);
 void fill_causal_lens_launch(Tensor& lens, std::int32_t start_value, cudaStream_t stream);
 
+void dsa_batch_attention_launch(std::int32_t lanes, std::int32_t tokens_per_lane, const Tensor& q,
+                                const DsaBatchAttendTargets& targets, bool fp8_kv, Tensor& out,
+                                float scale, cudaStream_t stream, WorkspaceArena* workspace);
+
 } // namespace infernix::ops::detail
