@@ -1278,7 +1278,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         throw std::invalid_argument("--kv-capacity must be at least --max-context");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("--max-concurrency must be in [1,64]");
+        throw std::invalid_argument("--max-concurrency must be in [1,128]");
     }
     // Serve default: with more than one lane, keep resident decoders alive while a long prompt
     // prefills (GB10 measurement: a 22k-token prompt otherwise freezes every other stream for its

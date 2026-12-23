@@ -280,6 +280,13 @@ struct AbortResult {
     SpeculativeStats speculative;
 };
 
+struct PrefillGroupProgress {
+    std::vector<PrefillProgress> lanes;
+    std::optional<PendingBatch> pending;
+    std::vector<std::uint32_t> completed;
+    runtime::ExecutionTiming timing;
+};
+
 struct ReplayProgress {
     std::uint32_t processed_tokens = 0;
     bool complete                  = false;
@@ -664,6 +671,10 @@ public:
     // `masks` (null when no row is constrained) supplies the rows' grammar masks for this call.
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing = nullptr,
                                                   runtime::TokenMaskProvider* masks = nullptr);
+    [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const;
+    [[nodiscard]] PrefillGroupProgress advance_prefill_group(std::span<const SequenceHandle> sequences,
+                                                             runtime::ExecutionTiming* failed_timing = nullptr,
+                                                             runtime::TokenMaskProvider* masks       = nullptr);
     [[nodiscard]] PendingBatch decode(std::span<const SequenceHandle> sequences,
                                       std::span<const runtime::RoundBudget> budgets,
                                       runtime::ExecutionTiming* failed_timing = nullptr,

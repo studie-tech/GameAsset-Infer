@@ -411,8 +411,10 @@ void Forward::begin_call(const ForwardBatch& batch, const Tensor* logits) {
                                logits->ne[0] != dim(config_.vocab_size)))) {
         throw std::invalid_argument("Qwen4Exp forward: batch geometry is invalid");
     }
+    const std::int32_t seq_count =
+        batch.packed_widths.empty() ? batch.batch : static_cast<std::int32_t>(batch.packed_widths.size());
     if (batch.rope_positions.ne[0] != T || batch.rope_positions.ne[1] != 3 ||
-        batch.block_start_rope.ne[0] != batch.batch || batch.block_start_rope.ne[1] != 3) {
+        batch.block_start_rope.ne[0] != seq_count || batch.block_start_rope.ne[1] != 3) {
         throw std::invalid_argument("Qwen4Exp forward: RoPE positions must be [T, 3] and block starts [batch, 3]");
     }
     for (const auto& events : batch.layer_waits) {
@@ -589,7 +591,18 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
         Tensor inject   = work_.alloc(DType::FP32, {dim(config_.hc.streams), T});
         Tensor xa       = mix(block.attn_hc, residual, &inject_a, nullptr, active_pre_norm);
         if (draft_taps_from_attn_mix_ && batch.draft_features.data != nullptr) {
-            capture_draft_attn_mix(layer, xa, batch.draft_features);
+            if (!batch.packed_widths.empty()) {
+                for (std::size_t b = 0; b < batch.packed_widths.size(); ++b) {
+                    const std::int32_t keep = batch.packed_dflash_keeps[b];
+                    if (keep > 0) {
+                        capture_draft_attn_mix(layer,
+                            xa.slice(1, batch.packed_offsets[b], batch.packed_widths[b]),
+                            batch.draft_features.slice(1, batch.packed_dflash_offsets[b], keep));
+                    }
+                }
+            } else {
+                capture_draft_attn_mix(layer, xa, batch.draft_features);
+            }
         }
         Tensor y        = mixer(layer, batch, xa);
         if (layer + 1 == config_.num_hidden_layers && batch.logit_columns.ne[0] == 0 &&
@@ -602,7 +615,7 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
         Tensor xm       = inject_mix(block.mlp_hc, y, inject_a, residual, &inject, nullptr, residual_fp8_scale);
         // The combine injects its output directly unless a tap records it.
         const bool fused_inject = tap == nullptr || tap->moe_outputs == nullptr;
-        if (fused_inject && !draft_taps_from_attn_mix_ && batch.draft_features.data != nullptr &&
+        if (fused_inject && batch.packed_widths.empty() && !draft_taps_from_attn_mix_ && batch.draft_features.data != nullptr &&
             batch.draft_features.ne[0] ==
                 dim(config_.hidden_size) * static_cast<std::int32_t>(draft_taps_.size()) &&
             batch.draft_features.ne[1] <= T) {
@@ -636,9 +649,20 @@ void Forward::layer(std::uint32_t layer, const ForwardBatch& batch, Tensor& resi
         throw std::runtime_error("qwen4_exp/layers/" + std::to_string(layer) + ": " + error.what());
     }
     if (!draft_taps_from_attn_mix_ && batch.draft_features.data != nullptr && draft_mean_ptr == nullptr) {
-        const std::int32_t n = batch.draft_features.ne[1], T = residual.ne[1];
-        if (n > T) { throw std::invalid_argument("Qwen4Exp forward: DFlash2 features exceed the call"); }
-        capture_draft_features(layer, residual.slice(1, T - n, n), batch.draft_features);
+        if (!batch.packed_widths.empty()) {
+            for (std::size_t b = 0; b < batch.packed_widths.size(); ++b) {
+                const std::int32_t keep = batch.packed_dflash_keeps[b];
+                if (keep > 0) {
+                    capture_draft_features(layer,
+                        residual.slice(1, batch.packed_offsets[b] + batch.packed_widths[b] - keep, keep),
+                        batch.draft_features.slice(1, batch.packed_dflash_offsets[b], keep));
+                }
+            }
+        } else {
+            const std::int32_t n = batch.draft_features.ne[1], T = residual.ne[1];
+            if (n > T) { throw std::invalid_argument("Qwen4Exp forward: DFlash2 features exceed the call"); }
+            capture_draft_features(layer, residual.slice(1, T - n, n), batch.draft_features);
+        }
     }
     if (tap != nullptr && tap->residuals != nullptr) {
         Tensor& copy = tap->residuals->at(layer);
@@ -703,6 +727,8 @@ Tensor Forward::mixer(std::uint32_t layer, const ForwardBatch& batch, const Tens
                              .table_rows       = batch.table_rows,
                              .batch            = batch.batch,
                              .width            = batch.width,
+                             .packed_widths    = batch.packed_widths,
+                             .packed_offsets   = batch.packed_offsets,
                              .tree_rows        = (batch.verify != nullptr && batch.verify->tree_rows.data != nullptr)
                                                      ? &batch.verify->tree_rows
                                                      : nullptr};
@@ -1047,11 +1073,32 @@ void Forward::ple(const PleParameters& p, Tensor& residual, const ForwardBatch& 
     const Tensor* tree_rows = (batch.verify != nullptr && batch.verify->tree_rows.data != nullptr)
                                   ? &batch.verify->tree_rows
                                   : nullptr;
-    ops::ple_gate_conv_inject(key, value, residual, p.key_norm, p.query_norm, p.conv_norm,
-                              dim(config_.hc.streams), config_.rms_norm_eps, p.convolution,
-                              dim(config_.ple.conv_dilation), state_.ple_conv, batch.slots,
-                              batch.verify != nullptr ? Tensor{} : batch.slots, gated, normalized, s,
-                              next_norm_weight, next_norm_out, config_.rms_norm_eps, tree_rows);
+    if (!batch.packed_widths.empty()) {
+        for (std::size_t b = 0; b < batch.packed_widths.size(); ++b) {
+            const std::int32_t off = batch.packed_offsets[b];
+            const std::int32_t w   = batch.packed_widths[b];
+            Tensor k_b = key.slice(1, off, w);
+            Tensor v_b = value.slice(1, off, w);
+            Tensor r_b = residual.slice(1, off, w);
+            Tensor g_b = gated.slice(1, off, w);
+            Tensor n_b = normalized.slice(1, off, w);
+            Tensor slot_b = batch.slots.slice(0, static_cast<std::int32_t>(b), 1);
+            Tensor nn_b;
+            if (next_norm_out != nullptr) { nn_b = next_norm_out->slice(1, off, w); }
+            ops::ple_gate_conv_inject(k_b, v_b, r_b, p.key_norm, p.query_norm, p.conv_norm,
+                                      dim(config_.hc.streams), config_.rms_norm_eps, p.convolution,
+                                      dim(config_.ple.conv_dilation), state_.ple_conv, slot_b, slot_b,
+                                      g_b, n_b, s, next_norm_weight,
+                                      next_norm_out != nullptr ? &nn_b : nullptr,
+                                      config_.rms_norm_eps, nullptr);
+        }
+    } else {
+        ops::ple_gate_conv_inject(key, value, residual, p.key_norm, p.query_norm, p.conv_norm,
+                                  dim(config_.hc.streams), config_.rms_norm_eps, p.convolution,
+                                  dim(config_.ple.conv_dilation), state_.ple_conv, batch.slots,
+                                  batch.verify != nullptr ? Tensor{} : batch.slots, gated, normalized, s,
+                                  next_norm_weight, next_norm_out, config_.rms_norm_eps, tree_rows);
+    }
 }
 
 Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index, const ForwardBatch& batch) {
@@ -1203,16 +1250,37 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
                                                records.value, records.gate, o_rows, s);
         }
     } else if (batch.width > 1) {
-        // One sequence of several positions (a prefill chunk): chunked recurrence.
+        // One or more packed sequences (prefill chunk): chunked recurrence per sequence.
         if (batch.batch != 1) { throw std::invalid_argument("Qwen4Exp GDN: multi-position calls hold one sequence"); }
         if (batch.host_slots.empty()) { throw std::invalid_argument("Qwen4Exp GDN: missing host slot"); }
-        const std::int32_t slot = batch.host_slots[0];
-        Tensor conv_state = state_.gdn->conv_slot(index, slot);
-        ops::causal_conv1d_silu_split(qkv, p.convolution, conv_state, conv_state, q, k, v, s);
-        Tensor state = state_.gdn->recurrent_slot(index, slot);
-        ops::gated_delta_net(q.view({DK, NK, T}), k.view({DK, NK, T}), v.view({DV, NV, T}), gate, beta, scale,
-                             /*normalize_qk=*/true, work_, state, state, o, device_.execution_view(),
-                             fast_.gdn_arithmetic);
+        if (!batch.packed_widths.empty()) {
+            for (std::size_t b = 0; b < batch.packed_widths.size(); ++b) {
+                const std::int32_t off  = batch.packed_offsets[b];
+                const std::int32_t w    = batch.packed_widths[b];
+                const std::int32_t slot = batch.host_slots[b];
+                Tensor qkv_b  = qkv.slice(1, off, w);
+                Tensor q_b    = q.slice(1, off, w);
+                Tensor k_b    = k.slice(1, off, w);
+                Tensor v_b    = v.slice(1, off, w);
+                Tensor gate_b = gate.slice(1, off, w);
+                Tensor beta_b = beta.slice(1, off, w);
+                Tensor o_b    = o.slice(2, off, w);
+                Tensor conv_state = state_.gdn->conv_slot(index, slot);
+                ops::causal_conv1d_silu_split(qkv_b, p.convolution, conv_state, conv_state, q_b, k_b, v_b, s);
+                Tensor state = state_.gdn->recurrent_slot(index, slot);
+                ops::gated_delta_net(q_b.view({DK, NK, w}), k_b.view({DK, NK, w}), v_b.view({DV, NV, w}),
+                                     gate_b, beta_b, scale, /*normalize_qk=*/true, work_, state, state, o_b,
+                                     device_.execution_view(), fast_.gdn_arithmetic);
+            }
+        } else {
+            const std::int32_t slot = batch.host_slots[0];
+            Tensor conv_state = state_.gdn->conv_slot(index, slot);
+            ops::causal_conv1d_silu_split(qkv, p.convolution, conv_state, conv_state, q, k, v, s);
+            Tensor state = state_.gdn->recurrent_slot(index, slot);
+            ops::gated_delta_net(q.view({DK, NK, T}), k.view({DK, NK, T}), v.view({DV, NV, T}), gate, beta, scale,
+                                 /*normalize_qk=*/true, work_, state, state, o, device_.execution_view(),
+                                 fast_.gdn_arithmetic);
+        }
     } else {
         // One position per sequence (decode): the recurrent update with device-chosen slots.
         auto layer = state_.gdn->layer_view(index);
@@ -1376,12 +1444,90 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
             }
         }
     }
+    Tensor out = work_.alloc(DType::BF16, {D, dim(a.heads), T});
+    const bool encode_gate = producer_encodes(p.output, QW, T, dense_routes(), scan_ != nullptr && eager_chunk_);
+    const bool qsa_fast    = fast_.dense_routes != ops::LinearRoutes::Exact ||
+                             fast_.prefill_routes != ops::LinearRoutes::Exact || fast_.expert_a4_terms != 0 ||
+                             fast_.expert_a4_narrow || fast_.router_mma || fast_.a8_experts || fast_.a8_experts_wide;
+    const std::int32_t KVH = dim(a.kv_heads);
+    const ops::QsaGeometry geometry = qsa_geometry(config_);
+
+    if (!call.packed_widths.empty()) {
+        for (std::size_t b = 0; b < call.packed_widths.size(); ++b) {
+            auto sub_scope = work_.scope();
+            const std::int32_t off = call.packed_offsets[b];
+            const std::int32_t w   = call.packed_widths[b];
+            Tensor q_b    = q.slice(2, off, w);
+            Tensor k_b    = k.slice(2, off, w);
+            Tensor v_b    = v.slice(2, off, w);
+            Tensor iq_b   = iq.slice(2, off, w);
+            Tensor ik_b   = ik.slice(1, off, w);
+            Tensor out_b  = out.slice(2, off, w);
+            Tensor gate_b = gate.slice(1, off, w);
+            Tensor pos_b  = call.positions.slice(0, off, w);
+            Tensor slot_b = call.slots.slice(0, static_cast<std::int32_t>(b), 1);
+            Tensor trow_b = call.table_rows.slice(0, static_cast<std::int32_t>(b), 1);
+            Tensor rope_b(static_cast<std::byte*>(call.rope_positions.data) + 3ULL * static_cast<std::size_t>(off) * 4ULL,
+                          DType::I32, {w, 3});
+            Tensor brope_b(static_cast<std::byte*>(call.block_start_rope.data) + 3ULL * b * 4ULL,
+                           DType::I32, {1, 3});
+            ops::QsaKVLayer layer = call.layer;
+            if (layer.kv.window.present()) { layer.kv.window.slots = slot_b; }
+            const bool vq = layer.kv.storage == KvCacheStorage::Vq2 || layer.kv.storage == KvCacheStorage::Q4KeyVq2Value;
+            const ops::QsaBatch qsa_batch{.block_tables     = kv_.block_tables,
+                                          .table_rows       = trow_b,
+                                          .positions        = pos_b,
+                                          .tail_slots       = slot_b,
+                                          .rope_positions   = rope_b,
+                                          .block_start_rope = brope_b,
+                                          .batch            = 1,
+                                          .width            = w,
+                                          .update_tails     = call.update_tails};
+            Tensor qn_b = q_b;
+            ops::QsaAppend append{};
+            if (fast_.qsa_prepare_fused && ops::qsa_prepare_supports(layer.kv.storage)) {
+                const ops::QsaPrepareInputs inputs{.q = q_b, .k = k_b, .v = v_b, .index_q = iq_b, .index_k = ik_b};
+                const ops::QsaPrepareNorms norms{.query       = p.query_norm,
+                                                 .key         = p.key_norm,
+                                                 .index_query = p.index_query_norm,
+                                                 .index_key   = p.index_key_norm};
+                ops::qsa_prepare(inputs, norms, call.tails, layer, qsa_batch, geometry, q_b, iq_b, s, nullptr);
+            } else {
+                Tensor kn_b    = work_.alloc(DType::BF16, {D, KVH, w});
+                qn_b           = work_.alloc(DType::BF16, {D, dim(a.heads), w});
+                Tensor kn_rows = kn_b.view({D, KVH * w});
+                Tensor qn_rows = qn_b.view({D, dim(a.heads) * w});
+                ops::rmsnorm(q_b.view({D, dim(a.heads) * w}), p.query_norm, config_.rms_norm_eps, true, qn_rows, s);
+                ops::rmsnorm(k_b.view({D, KVH * w}), p.key_norm, config_.rms_norm_eps, true, kn_rows, s);
+                ops::rope(rope_b, rope_, qn_b, kn_b, device_.execution_view().on_stream(s));
+                append = ops::QsaAppend{.k = kn_b.view({D, KVH, w, 1}), .v = v_b.view({D, KVH, w, 1})};
+                if (!vq) {
+                    const PagedKVBatchLayerView view{.k_pages       = layer.kv.k_pages,
+                                                     .v_pages       = layer.kv.v_pages,
+                                                     .k_scale_pages = layer.kv.k_scale_pages,
+                                                     .v_scale_pages = layer.kv.v_scale_pages,
+                                                     .block_tables  = kv_.block_tables,
+                                                     .head_dim      = layer.kv.head_dim,
+                                                     .num_kv_heads  = layer.kv.num_kv_heads,
+                                                     .storage       = layer.kv.storage,
+                                                     .window        = layer.kv.window};
+                    ops::kv_cache_append_batch(append.k, append.v, pos_b.view({w, 1}), trow_b, view, s);
+                }
+                ops::qsa_pool_keys(ik_b, p.index_key_norm, call.tails, layer, qsa_batch, geometry, s, nullptr);
+                ops::qsa_index_query(iq_b, p.index_query_norm, rope_b, geometry, s);
+            }
+            const std::size_t scratch = ops::qsa_attention_workspace_bytes(geometry, w, max_context_, layer.kv.storage);
+            const DeviceSpan span     = work_.alloc_bytes(scratch);
+            ops::qsa_attention(qn_b, iq_b, layer, qsa_batch, geometry,
+                               static_cast<float>(1.0 / std::sqrt(static_cast<double>(D))), max_context_, span.data,
+                               span.bytes, out_b, s, vq ? &append : nullptr, encode_gate ? nullptr : &gate_b, qsa_fast,
+                               nullptr, fast_.qsa_blk8_pool || fast_.qsa_hier64_16, fast_.qsa_hier64_16);
+        }
+    } else {
     // The vector-quantized storages' exact window is addressed by the sequences' state slots.
     ops::QsaKVLayer layer = call.layer;
     if (layer.kv.window.present()) { layer.kv.window.slots = call.slots; }
     const bool vq = layer.kv.storage == KvCacheStorage::Vq2 || layer.kv.storage == KvCacheStorage::Q4KeyVq2Value;
-    const std::int32_t KVH = dim(a.kv_heads);
-    const ops::QsaGeometry geometry = qsa_geometry(config_);
     const ops::QsaBatch qsa_batch{.block_tables     = kv_.block_tables,
                                   .table_rows       = call.table_rows,
                                   .positions        = call.positions,
@@ -1445,17 +1591,13 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, const A
         ops::qsa_index_query(iq, p.index_query_norm, call.rope_positions, geometry, s);
     }
 
-    Tensor out = work_.alloc(DType::BF16, {D, dim(a.heads), T});
     const std::size_t scratch = ops::qsa_attention_workspace_bytes(geometry, T, max_context_, layer.kv.storage);
     const DeviceSpan span     = work_.alloc_bytes(scratch);
-    const bool encode_gate    = producer_encodes(p.output, QW, T, dense_routes(), scan_ != nullptr && eager_chunk_);
-    const bool qsa_fast       = fast_.dense_routes != ops::LinearRoutes::Exact ||
-                                fast_.prefill_routes != ops::LinearRoutes::Exact || fast_.expert_a4_terms != 0 ||
-                                fast_.expert_a4_narrow || fast_.router_mma || fast_.a8_experts || fast_.a8_experts_wide;
     ops::qsa_attention(qn, iq, layer, qsa_batch, geometry,
                        static_cast<float>(1.0 / std::sqrt(static_cast<double>(D))), max_context_, span.data,
                        span.bytes, out, s, vq ? &append : nullptr, encode_gate ? nullptr : &gate, qsa_fast,
                        call.tree_rows, fast_.qsa_blk8_pool || fast_.qsa_hier64_16, fast_.qsa_hier64_16);
+    }
     Tensor gated = out.view({QW, T});
     Tensor y     = work_.alloc(DType::BF16, {H, T});
     if (encode_gate) {

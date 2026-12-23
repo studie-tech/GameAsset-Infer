@@ -13,6 +13,8 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace infernix::ops::detail {
 namespace {
@@ -50,8 +52,18 @@ struct CublasLtBf16State {
         bool valid = false;
         cublasLtMatmulAlgo_t algo{};
     };
+    struct CachedPlan {
+        cublasLtMatmulDesc_t desc = nullptr;
+        cublasLtMatrixLayout_t lA = nullptr;
+        cublasLtMatrixLayout_t lB = nullptr;
+        cublasLtMatrixLayout_t lD = nullptr;
+        cublasLtMatmulAlgo_t algo{};
+        bool valid = false;
+    };
     std::unordered_map<Bf16GemmKey, CachedAlgo, Bf16GemmKeyHash> algo_cache;
+    std::unordered_map<Bf16GemmKey, CachedPlan, Bf16GemmKeyHash> plan_cache;
     std::unordered_map<const void*, CachedWeightEntry> weight_cache;
+    std::unordered_set<const void*> padded_ptrs;
 
     static CublasLtBf16State& get() {
         static CublasLtBf16State* inst = new CublasLtBf16State();
@@ -334,10 +346,43 @@ __global__ void hc_down_silu_fp8_kernel(const float* __restrict__ in_fp32,
     out_fp8[idx] = static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(m_val, __NV_SATFINITE, __NV_E4M3));
 }
 
+__global__ void unpad_rows_bf16_kernel(const __nv_bfloat16* __restrict__ src,
+                                       __nv_bfloat16* __restrict__ dst,
+                                       int n, int n_pad, int t) {
+    const int row = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int col = static_cast<int>(blockIdx.y);
+    if (row >= n || col >= t) return;
+    dst[static_cast<std::size_t>(col) * n + row] = src[static_cast<std::size_t>(col) * n_pad + row];
+}
+
+__global__ void unpad_rows_f32_kernel(const float* __restrict__ src,
+                                      float* __restrict__ dst,
+                                      int n, int n_pad, int t) {
+    const int row = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int col = static_cast<int>(blockIdx.y);
+    if (row >= n || col >= t) return;
+    dst[static_cast<std::size_t>(col) * n + row] = src[static_cast<std::size_t>(col) * n_pad + row];
+}
+
 void run_cublaslt_bf16_or_fp8(const void* a_ptr, const void* b_ptr, void* d_ptr,
                               std::int32_t n, std::int32_t k, std::int32_t t,
                               std::uint8_t mode, cudaStream_t stream) {
     auto& st = CublasLtBf16State::get();
+    const Bf16GemmKey exact_key{n, k, t, mode};
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        const auto pit = st.plan_cache.find(exact_key);
+        if (pit != st.plan_cache.end() && pit->second.valid) {
+            const auto& pl = pit->second;
+            const float alpha = 1.0f, beta = 0.0f;
+            if (cublasLtMatmul(st.handle, pl.desc, &alpha, a_ptr, pl.lA, b_ptr, pl.lB, &beta,
+                               nullptr, pl.lD, d_ptr, pl.lD, &pl.algo, st.ws, st.ws_bytes,
+                               stream) == CUBLAS_STATUS_SUCCESS) {
+                return;
+            }
+        }
+    }
+
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
                             cap_st != cudaStreamCaptureStatusNone);
@@ -356,66 +401,73 @@ void run_cublaslt_bf16_or_fp8(const void* a_ptr, const void* b_ptr, void* d_ptr,
     cublasLtMatrixLayoutCreate(&lB, ab_type, k, t, k);
     cublasLtMatrixLayoutCreate(&lD, d_type,  n, t, n);
 
-    cublasLtMatmulAlgo_t algo{};
+    auto bucket_t = [](std::int32_t x) -> std::int32_t {
+        if (x <= 16) return x;
+        if (x <= 24) return 24;
+        if (x <= 32) return 32;
+        if (x <= 48) return 48;
+        if (x <= 64) return 64;
+        if (x <= 96) return 96;
+        if (x <= 128) return 128;
+        if (x <= 256) return 256;
+        if (x <= 1024) return 1024;
+        if (x <= 2048) return 2048;
+        if (x <= 4096) return 4096;
+        return 8192;
+    };
+
     bool ok = false;
+    bool cached_plan = false;
     {
         std::lock_guard<std::mutex> lock(st.mu);
-        if (!capturing) (void)st.ensure_init();
-        if (st.handle != nullptr) {
-            const std::int32_t t_bucket =
-                (t <= 16) ? t :
-                (t <= 32) ? ((t + 7) & ~7) :
-                (t <= 64) ? ((t + 15) & ~15) :
-                (t <= 128) ? ((t + 31) & ~31) :
-                (t <= 256) ? 256 :
-                (t <= 1024) ? 1024 :
-                (t <= 3072) ? 2048 :
-                (t <= 6144) ? 4096 : 8192;
-            const Bf16GemmKey key{n, k, t_bucket, mode};
+        if (st.ensure_init()) {
+            const Bf16GemmKey key{n, k, bucket_t(t), mode};
             auto it = st.algo_cache.find(key);
             if (it == st.algo_cache.end()) {
+                CublasLtBf16State::CachedAlgo entry{};
                 cublasLtMatmulPreference_t pref = nullptr;
                 cublasLtMatmulPreferenceCreate(&pref);
                 cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                                      &st.ws_bytes, sizeof(st.ws_bytes));
-                cublasLtMatmulHeuristicResult_t res[16];
-                int returned = 0;
-                const auto hst = cublasLtMatmulAlgoGetHeuristic(st.handle, desc, lA, lB, lD, lD,
-                                                                pref, capturing ? 1 : 16, res, &returned);
-                cublasLtMatmulPreferenceDestroy(pref);
-                CublasLtBf16State::CachedAlgo entry;
-                if (hst == CUBLAS_STATUS_SUCCESS && returned > 0) {
-                    entry.valid = true;
+                constexpr int kMaxCand = 64;
+                cublasLtMatmulHeuristicResult_t res[kMaxCand];
+                int ret = 0;
+                if (cublasLtMatmulAlgoGetHeuristic(st.handle, desc, lA, lB, lD, lD, pref, kMaxCand, res, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
                     entry.algo  = res[0].algo;
-                    if (!capturing && returned > 1 && st.ws != nullptr) {
+                    entry.valid = true;
+                    if (!capturing && ret > 1) {
                         cudaEvent_t e0 = nullptr, e1 = nullptr;
-                        if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
-                            const float alpha = 1.0f, beta = 0.0f;
-                            float best_ms = 1e9f;
-                            for (int i = 0; i < returned; ++i) {
-                                if (cublasLtMatmul(st.handle, desc, &alpha, a_ptr, lA, b_ptr, lB, &beta,
-                                                   nullptr, lD, d_ptr, lD, &res[i].algo, st.ws, st.ws_bytes,
-                                                   stream) != CUBLAS_STATUS_SUCCESS) continue;
-                                cudaEventRecord(e0, stream);
-                                for (int r = 0; r < 2; ++r) {
-                                    cublasLtMatmul(st.handle, desc, &alpha, a_ptr, lA, b_ptr, lB, &beta,
-                                                   nullptr, lD, d_ptr, lD, &res[i].algo, st.ws, st.ws_bytes, stream);
-                                }
-                                cudaEventRecord(e1, stream);
-                                cudaEventSynchronize(e1);
-                                float ms = 1e9f;
-                                cudaEventElapsedTime(&ms, e0, e1);
-                                if (ms < best_ms) { best_ms = ms; entry.algo = res[i].algo; }
+                        cudaEventCreate(&e0);
+                        cudaEventCreate(&e1);
+                        float best_ms = 1e30f;
+                        const float alpha = 1.0f, beta = 0.0f;
+                        for (int i = 0; i < ret; ++i) {
+                            if (cublasLtMatmul(st.handle, desc, &alpha, a_ptr, lA, b_ptr, lB, &beta,
+                                               nullptr, lD, d_ptr, lD, &res[i].algo, st.ws, st.ws_bytes, stream) != CUBLAS_STATUS_SUCCESS) {
+                                continue;
+                            }
+                            cudaEventRecord(e0, stream);
+                            for (int r = 0; r < 3; ++r) {
+                                cublasLtMatmul(st.handle, desc, &alpha, a_ptr, lA, b_ptr, lB, &beta,
+                                               nullptr, lD, d_ptr, lD, &res[i].algo, st.ws, st.ws_bytes, stream);
+                            }
+                            cudaEventRecord(e1, stream);
+                            cudaEventSynchronize(e1);
+                            float ms = 0.0f;
+                            cudaEventElapsedTime(&ms, e0, e1);
+                            if (ms < best_ms) {
+                                best_ms = ms;
+                                entry.algo = res[i].algo;
                             }
                         }
                         if (e0) cudaEventDestroy(e0);
                         if (e1) cudaEventDestroy(e1);
                     }
                 }
+                cublasLtMatmulPreferenceDestroy(pref);
                 if (!capturing) {
                     it = st.algo_cache.emplace(key, entry).first;
                 } else {
-                    // During CUDA-graph capture, use res[0] without poisoning cache
                     if (entry.valid) {
                         const float alpha = 1.0f, beta = 0.0f;
                         ok = (cublasLtMatmul(st.handle, desc, &alpha, a_ptr, lA, b_ptr, lB, &beta,
@@ -425,12 +477,11 @@ void run_cublaslt_bf16_or_fp8(const void* a_ptr, const void* b_ptr, void* d_ptr,
                 }
             }
             if (it != st.algo_cache.end() && it->second.valid) {
-                algo = it->second.algo;
+                cublasLtMatmulAlgo_t algo = it->second.algo;
                 const float alpha = 1.0f, beta = 0.0f;
                 auto mst = cublasLtMatmul(st.handle, desc, &alpha, a_ptr, lA, b_ptr, lB, &beta,
                                           nullptr, lD, d_ptr, lD, &algo, st.ws, st.ws_bytes, stream);
                 if (mst != CUBLAS_STATUS_SUCCESS) {
-                    // Fallback if bucketed algo rejects an unaligned t
                     cublasLtMatmulPreference_t pref = nullptr;
                     cublasLtMatmulPreferenceCreate(&pref);
                     cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
@@ -438,26 +489,32 @@ void run_cublaslt_bf16_or_fp8(const void* a_ptr, const void* b_ptr, void* d_ptr,
                     cublasLtMatmulHeuristicResult_t fb{};
                     int ret = 0;
                     if (cublasLtMatmulAlgoGetHeuristic(st.handle, desc, lA, lB, lD, lD, pref, 1, &fb, &ret) == CUBLAS_STATUS_SUCCESS && ret > 0) {
+                        algo = fb.algo;
                         mst = cublasLtMatmul(st.handle, desc, &alpha, a_ptr, lA, b_ptr, lB, &beta,
-                                             nullptr, lD, d_ptr, lD, &fb.algo, st.ws, st.ws_bytes, stream);
+                                             nullptr, lD, d_ptr, lD, &algo, st.ws, st.ws_bytes, stream);
                     }
                     cublasLtMatmulPreferenceDestroy(pref);
                 }
                 ok = (mst == CUBLAS_STATUS_SUCCESS);
+                if (ok && !capturing) {
+                    st.plan_cache[exact_key] = CublasLtBf16State::CachedPlan{desc, lA, lB, lD, algo, true};
+                    cached_plan = true;
+                }
             }
         }
     }
-    cublasLtMatrixLayoutDestroy(lA);
-    cublasLtMatrixLayoutDestroy(lB);
-    cublasLtMatrixLayoutDestroy(lD);
-    cublasLtMatmulDescDestroy(desc);
+    if (!cached_plan) {
+        cublasLtMatrixLayoutDestroy(lA);
+        cublasLtMatrixLayoutDestroy(lB);
+        cublasLtMatrixLayoutDestroy(lD);
+        cublasLtMatmulDescDestroy(desc);
+    }
     if (!ok) {
         throw std::runtime_error("bf16_cublaslt: cublasLtMatmul failed (N=" + std::to_string(n) +
                                  " K=" + std::to_string(k) + " T=" + std::to_string(t) +
                                  " mode=" + std::to_string(mode) + ")");
     }
 }
-
 } // namespace
 
 bool bf16_cublaslt_enabled() noexcept {
@@ -472,38 +529,71 @@ bool bf16_cublaslt_enabled() noexcept {
 void bf16_cublaslt_ensure_ready() noexcept {
     if (!bf16_cublaslt_enabled()) return;
     auto& st = CublasLtBf16State::get();
-    bool need_pre = false;
+    std::lock_guard<std::mutex> lock(st.mu);
+    (void)st.ensure_init();
+}
+
+void bf16_cublaslt_preautotune_all() noexcept {
+    if (!bf16_cublaslt_enabled()) return;
+    auto& st = CublasLtBf16State::get();
+    struct Shape {
+        std::int32_t n, k;
+        std::uint8_t mode;
+        bool operator==(const Shape& o) const noexcept { return n == o.n && k == o.k && mode == o.mode; }
+    };
+    std::vector<Shape> shapes;
+    auto add_shape = [&](std::int32_t n, std::int32_t k, std::uint8_t mode) {
+        const Shape sh{n, k, mode};
+        if (std::find(shapes.begin(), shapes.end(), sh) == shapes.end()) shapes.push_back(sh);
+    };
     {
         std::lock_guard<std::mutex> lock(st.mu);
-        if (st.ensure_init() && st.algo_cache.empty() && st.scratch != nullptr) {
-            need_pre = true;
-        }
-    }
-    if (need_pre) {
-        // Pre-autotune key Qwen4 decode & prefill buckets on scratch buffer once at startup
-        // so CUDA-graph captures NEVER miss cache or fall back to cutlass_80!
-        auto* raw   = static_cast<std::uint8_t*>(st.scratch);
-        auto* buf_a = reinterpret_cast<const __nv_bfloat16*>(raw);
-        auto* buf_b = reinterpret_cast<const __nv_bfloat16*>(raw + (64ULL << 20));
-        auto* buf_d = reinterpret_cast<void*>(raw + (128ULL << 20));
-        struct Shape { std::int32_t n, k; std::uint8_t mode; };
-        static constexpr Shape kShapes[] = {
-            {12288, 2048, 0}, {2048, 4096, 0}, {9856, 2048, 0}, {4096, 2048, 0},
-            {1024, 2048, 0}, {2048, 512, 0}, {2560, 2048, 0}, {260, 8192, 1},
-            {256, 8192, 1}, {8192, 256, 0}
-        };
-        static constexpr std::int32_t kTs[] = {1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256, 2048, 4096};
-        for (const auto& sh : kShapes) {
-            for (const auto t : kTs) {
-                const std::size_t bytes_a = static_cast<std::size_t>(sh.n) * sh.k * 2ULL;
-                const std::size_t bytes_b = static_cast<std::size_t>(sh.k) * t * 2ULL;
-                const std::size_t bytes_d = static_cast<std::size_t>(sh.n) * t * (sh.mode == 0 ? 2ULL : 4ULL);
-                if (bytes_a > (64ULL << 20) || bytes_b > (64ULL << 20) || bytes_d > (128ULL << 20)) continue;
-                run_cublaslt_bf16_or_fp8(buf_a, buf_b, buf_d, sh.n, sh.k, t, sh.mode, nullptr);
+        if (!st.ensure_init() || st.scratch == nullptr) return;
+        for (const auto& kv : st.weight_cache) {
+            if (kv.second.n > 0 && kv.second.k > 0) {
+                const std::int32_t np = (kv.second.n + 7) & ~7;
+                add_shape(np, kv.second.k, 0);
+                if (kv.second.n != np) add_shape(np, kv.second.k, 1);
             }
         }
-        cudaDeviceSynchronize();
     }
+    // Always include BF16/FP32-out/FP8-HC Qwen4 & DFlash2 shapes (16B-aligned N=264 for HC down!)
+    add_shape(256, 2048, 1);  // MoE router (FP32 out)
+    add_shape(256, 2048, 0);  // MoE router (BF16 out)
+    add_shape(64, 2048, 0);   // GDN control
+    add_shape(264, 8192, 0);  // HC down BF16 -> BF16 (padded from 260!)
+    add_shape(264, 8192, 1);  // HC down BF16 -> FP32 (padded from 260!)
+    add_shape(256, 8192, 1);  // HC down (final) BF16 -> FP32
+    add_shape(8192, 256, 0);  // HC up BF16 -> BF16
+    add_shape(264, 8192, 2);  // HC down FP8 -> FP32
+    add_shape(256, 8192, 2);  // HC down FP8 -> FP32
+    add_shape(8192, 256, 3);  // HC up FP8 -> BF16
+
+    // Partition 256 MiB scratch: A=[0, 32M), B=[32M, 64M), D=[64M, 256M) (192M fits N=12288 x T=8192!)
+    auto* raw   = static_cast<std::uint8_t*>(st.scratch);
+    auto* buf_a = reinterpret_cast<const void*>(raw);
+    auto* buf_b = reinterpret_cast<const void*>(raw + (32ULL << 20));
+    auto* buf_d = reinterpret_cast<void*>(raw + (64ULL << 20));
+    constexpr std::size_t kLimA = 32ULL << 20;
+    constexpr std::size_t kLimB = 32ULL << 20;
+    constexpr std::size_t kLimD = 192ULL << 20;
+    static constexpr std::int32_t kTs[] = {
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        24, 32, 48, 64, 96, 128, 256, 1024, 2048, 4096, 8192
+    };
+    for (const auto& sh : shapes) {
+        const std::size_t elem_ab = (sh.mode == 2 || sh.mode == 3) ? 1ULL : 2ULL;
+        const std::size_t elem_d  = (sh.mode == 0 || sh.mode == 3) ? 2ULL : 4ULL;
+        const std::size_t bytes_a = static_cast<std::size_t>(sh.n) * sh.k * elem_ab;
+        if (bytes_a > kLimA) continue;
+        for (const auto t : kTs) {
+            const std::size_t bytes_b = static_cast<std::size_t>(sh.k) * t * elem_ab;
+            const std::size_t bytes_d = static_cast<std::size_t>(sh.n) * t * elem_d;
+            if (bytes_b > kLimB || bytes_d > kLimD) continue;
+            run_cublaslt_bf16_or_fp8(buf_a, buf_b, buf_d, sh.n, sh.k, t, sh.mode, nullptr);
+        }
+    }
+    cudaDeviceSynchronize();
 }
 
 static int bf16_mask() noexcept {
@@ -535,10 +625,15 @@ void bf16_cublaslt_prewarm_weight(const Weight& w, cudaStream_t stream) {
         if (st.weight_cache.find(w.qdata) != st.weight_cache.end()) return;
     }
 
-    const std::size_t bytes = static_cast<std::size_t>(w.n) * static_cast<std::size_t>(w.k) * sizeof(__nv_bfloat16);
+    const std::int32_t n_pad = (w.n + 7) & ~7;
+    const std::size_t bytes = static_cast<std::size_t>(n_pad) * static_cast<std::size_t>(w.k) * sizeof(__nv_bfloat16);
     __nv_bfloat16* buf = nullptr;
     if (cudaMalloc(&buf, bytes) != cudaSuccess) {
         throw std::runtime_error("bf16_cublaslt_prewarm_weight: cudaMalloc failed");
+    }
+    if (n_pad > w.n) {
+        CUDA_CHECK(cudaMemsetAsync(buf + static_cast<std::size_t>(w.n) * w.k, 0,
+                                   static_cast<std::size_t>(n_pad - w.n) * w.k * sizeof(__nv_bfloat16), stream));
     }
     if (is_q8) {
         const int groups = w.k >> 5;
@@ -566,6 +661,7 @@ void bf16_cublaslt_prewarm_weight(const Weight& w, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
     std::lock_guard<std::mutex> lock(st.mu);
     st.weight_cache.emplace(w.qdata, CachedWeightEntry{buf, w.n, w.k});
+    if (n_pad > w.n) st.padded_ptrs.insert(buf);
 }
 
 const __nv_bfloat16* bf16_cublaslt_find(const void* qdata) noexcept {
@@ -587,6 +683,35 @@ std::size_t bf16_cublaslt_scratch_bytes() noexcept {
 void bf16_cublaslt_gemm(const __nv_bfloat16* x, const __nv_bfloat16* w, void* out,
                         std::int32_t n, std::int32_t k, std::int32_t t,
                         bool out_is_fp32, cudaStream_t stream) {
+    if ((n & 7) != 0 && t > 0) {
+        auto& st = CublasLtBf16State::get();
+        bool is_padded = false;
+        {
+            std::lock_guard<std::mutex> lock(st.mu);
+            is_padded = (st.padded_ptrs.find(w) != st.padded_ptrs.end());
+        }
+        if (is_padded) {
+            const std::int32_t n_pad = (n + 7) & ~7;
+            const std::size_t elem_b = out_is_fp32 ? 4ULL : 2ULL;
+            const std::size_t max_t  = std::max<std::size_t>(1, bf16_cublaslt_scratch_bytes() / (static_cast<std::size_t>(n_pad) * elem_b));
+            void* tmp = bf16_cublaslt_scratch_ptr();
+            for (std::int32_t pos = 0; pos < t; pos += static_cast<std::int32_t>(max_t)) {
+                const std::int32_t chunk = std::min<std::int32_t>(static_cast<std::int32_t>(max_t), t - pos);
+                run_cublaslt_bf16_or_fp8(w, x + static_cast<std::size_t>(pos) * k, tmp, n_pad, k, chunk, out_is_fp32 ? 1 : 0, stream);
+                if (out_is_fp32) {
+                    unpad_rows_f32_kernel<<<dim3((n + 255) / 256, static_cast<unsigned>(chunk)), 256, 0, stream>>>(
+                        static_cast<const float*>(tmp),
+                        static_cast<float*>(out) + static_cast<std::size_t>(pos) * n, n, n_pad, chunk);
+                } else {
+                    unpad_rows_bf16_kernel<<<dim3((n + 255) / 256, static_cast<unsigned>(chunk)), 256, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(tmp),
+                        static_cast<__nv_bfloat16*>(out) + static_cast<std::size_t>(pos) * n, n, n_pad, chunk);
+                }
+                CUDA_CHECK(cudaGetLastError());
+            }
+            return;
+        }
+    }
     run_cublaslt_bf16_or_fp8(w, x, out, n, k, t, out_is_fp32 ? 1 : 0, stream);
 }
 

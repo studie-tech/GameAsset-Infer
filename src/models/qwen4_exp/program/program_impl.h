@@ -25,6 +25,7 @@
 #include "models/qwen3_5/program/ngram_proposer.h"
 #include "models/qwen4_exp/execution/dflash2.h"
 #include "models/qwen4_exp/execution/forward.h"
+#include "ops/linear/bf16/bf16_cublaslt.h"
 #include "runtime/speculative/draft_length.h"
 #include "text/script_ban.h"
 #include "runtime/speculative/gamma_downshift.h"
@@ -923,6 +924,9 @@ public:
             const DFlash2Config& f = *config.dflash2;
             d.dflash_round_columns = lanes * W;
             d.dflash_columns       = d.dflash_round_columns + dim(f.window);
+            if (ops::detail::bf16_cublaslt_enabled() && o.device_experts) {
+                d.dflash_columns = std::max<std::int32_t>(d.dflash_columns, 8 * dim(f.window));
+            }
             d.dflash_features      = align(2ULL * f.feature_width(c.hidden_size) * static_cast<std::size_t>(d.dflash_columns));
             LayoutBuilder ring_builder;
             d.dflash_ring_layout = plan_cyclic_kv_cache(ring_builder, f.layers, f.window, dim(f.attention.kv_heads),
@@ -2857,6 +2861,256 @@ public:
             prefill_compact = run(1, width, 1, chunk ? &*chunk : nullptr, vision, streamed);
         }
         return complete_prefill_call(lane, index, begin, width, last, promotions, start, prefill_compact, vision);
+    }
+
+    // Variable-width multi-request packed prefill for B300/GB300 (zero change on GB10!).
+    [[nodiscard]] std::int32_t packed_prefill_cap() const noexcept {
+        static const std::int32_t env_cap = [] {
+            const char* s = std::getenv("INFERNIX_B300_QWEN4_PACKED_PREFILL_CAP");
+            if (s != nullptr && s[0] != 0) return std::atoi(s);
+            return ops::detail::bf16_cublaslt_enabled() ? 16384 : 0;
+        }();
+        if (env_cap <= 0 || !options_.device_experts || c_.lossless || options_.causal_scoring ||
+            mtp_ || scoring_) {
+            return 0;
+        }
+        return std::min<std::int32_t>(env_cap, chunk_);
+    }
+
+    [[nodiscard]] bool lane_packable(std::uint32_t index) const {
+        if (index >= options_.max_concurrency) { return false; }
+        const Lane& lane = lanes_[index];
+        if (lane.phase != Phase::Prefill || lane.replay || lane.vision || !lane.readout.empty()) { return false; }
+        if (lane.next_call >= lane.calls.size() || lane.calls[lane.next_call] <= lane.state_tokens) { return false; }
+        const std::int32_t w = static_cast<std::int32_t>(lane.calls[lane.next_call] - lane.state_tokens);
+        if (w < 128) { return false; }
+        return true;
+    }
+
+    [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const {
+        const std::int32_t cap = packed_prefill_cap();
+        if (cap <= 0 || walk_.active || step_.active || units.empty() || units.size() >= 12) { return false; }
+        const std::uint32_t comp_idx = ContractAccess::lane(companion);
+        if (!lane_packable(comp_idx)) { return false; }
+        const Lane& cl = lanes_[comp_idx];
+        const std::int32_t cw = static_cast<std::int32_t>(cl.calls[cl.next_call] - cl.state_tokens);
+        std::int32_t total_w  = cw;
+        std::int32_t total_df = dflash2_ ? std::min<std::int32_t>(cw, dim(plan_.dflash2_config->window)) : 0;
+        for (const SequenceHandle& s : units) {
+            const std::uint32_t idx = ContractAccess::lane(s);
+            if (idx == comp_idx || !lane_packable(idx)) { return false; }
+            const Lane& l = lanes_[idx];
+            const std::int32_t w = static_cast<std::int32_t>(l.calls[l.next_call] - l.state_tokens);
+            total_w += w;
+            if (dflash2_) { total_df += std::min<std::int32_t>(w, dim(plan_.dflash2_config->window)); }
+        }
+        if (total_w > cap) { return false; }
+        if (dflash2_ && total_df > plan_.dflash_columns) { return false; }
+        return true;
+    }
+
+    class GroupRowSubset final : public runtime::TokenMaskProvider {
+    public:
+        GroupRowSubset(runtime::TokenMaskProvider& base, std::span<const std::uint32_t> rows) noexcept
+            : base_(base), rows_(rows) {}
+        [[nodiscard]] bool constrained(std::size_t row) const noexcept override { return base_.constrained(rows_[row]); }
+        [[nodiscard]] runtime::ReasoningBan reasoning_ban(std::size_t row) const noexcept override {
+            return base_.reasoning_ban(rows_[row]);
+        }
+        std::uint64_t fill(std::size_t row, std::span<const TokenId> drafts, std::span<std::uint32_t> words) override {
+            return base_.fill(rows_[row], drafts, words);
+        }
+        void uploaded(std::size_t row, std::size_t bytes) noexcept override { base_.uploaded(rows_[row], bytes); }
+    private:
+        runtime::TokenMaskProvider& base_;
+        std::span<const std::uint32_t> rows_;
+    };
+
+    PrefillGroupProgress advance_prefill_group(std::span<const SequenceHandle> sequences,
+                                               runtime::TokenMaskProvider* masks) {
+        if (sequences.empty()) { throw std::invalid_argument("Qwen4Exp: empty prefill group"); }
+        if (sequences.size() == 1) {
+            PrefillGroupProgress out;
+            PrefillProgress p = advance_prefill(sequences[0], masks);
+            out.timing = p.timing;
+            if (p.complete && p.pending) {
+                out.completed.push_back(0);
+                out.pending.emplace(std::move(*p.pending));
+            }
+            out.lanes.push_back(std::move(p));
+            return out;
+        }
+        const auto start = Clock::now();
+        const std::size_t B = sequences.size();
+        struct Unit {
+            std::uint32_t index = 0;
+            std::int32_t begin = 0, width = 0, offset = 0;
+            std::int32_t df_keep = 0, df_off = 0;
+            bool last = false;
+        };
+        std::vector<Unit> units;
+        units.reserve(B);
+        std::vector<std::int32_t> packed_widths, packed_offsets, df_keeps, df_offsets;
+        packed_widths.reserve(B); packed_offsets.reserve(B);
+        df_keeps.reserve(B); df_offsets.reserve(B);
+        std::int32_t total_T = 0, total_df = 0;
+
+        auto* ids       = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.ids);
+        auto* positions = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.positions);
+        auto* columns   = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.columns);
+        auto* slots     = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.slots);
+        auto* rows      = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.rows);
+
+        std::vector<std::uint32_t> comp_group_rows, comp_lanes;
+        std::vector<std::int32_t> comp_positions;
+        std::vector<SequenceHandle> comp_handles;
+
+        for (std::size_t b = 0; b < B; ++b) {
+            const std::uint32_t index = lane_of(sequences[b]);
+            Lane& lane                = lanes_[index];
+            if (lane.phase != Phase::Prefill) { throw std::logic_error("Qwen4Exp: packed prefill lane not prefilling"); }
+            const std::int32_t begin = static_cast<std::int32_t>(lane.state_tokens);
+            const std::int32_t width = static_cast<std::int32_t>(lane.calls[lane.next_call++] - lane.state_tokens);
+            const bool last          = begin + width == static_cast<std::int32_t>(lane.prefill_end);
+            const std::int32_t df_k  = dflash2_ ? std::min<std::int32_t>(width, dim(plan_.dflash2_config->window)) : 0;
+            Unit u{index, begin, width, total_T, df_k, total_df, last};
+
+            for (std::int32_t i = 0; i < width; ++i) {
+                ids[total_T + i]       = lane.history[static_cast<std::size_t>(begin + i)];
+                positions[total_T + i] = begin + i;
+            }
+            stage_rope(lane.rope, static_cast<std::uint32_t>(begin), width,
+                       io_words(io_layout_.rope + 3ULL * static_cast<std::size_t>(total_T) * 4ULL, 3ULL * width),
+                       width, 0);
+            stage_rope_value(block_start_rope(lane.rope, static_cast<std::uint32_t>(begin), static_cast<std::uint32_t>(r_)),
+                             io_words(io_layout_.block_rope + 3ULL * b * 4ULL, 3ULL), 1, 0);
+            slots[b]       = static_cast<std::int32_t>(index);
+            rows[b]        = static_cast<std::int32_t>(index);
+            host_lanes_[b] = static_cast<std::int32_t>(index);
+
+            if (use_direct_ple()) {
+                stage_ple_windows_seq(lane.history, begin, width, total_T);
+            } else {
+                stage_ngram(lane, lane.history, begin, width, static_cast<std::size_t>(total_T), true);
+            }
+            if (last) {
+                columns[comp_lanes.size()] = total_T + width - 1;
+                comp_group_rows.push_back(static_cast<std::uint32_t>(b));
+                comp_lanes.push_back(index);
+                comp_positions.push_back(begin + width - 1);
+                comp_handles.push_back(handle(index));
+            }
+            packed_widths.push_back(width);
+            packed_offsets.push_back(total_T);
+            df_keeps.push_back(df_k);
+            df_offsets.push_back(total_df);
+            total_T  += width;
+            total_df += df_k;
+            units.push_back(u);
+        }
+
+        const std::int32_t logit_cols = static_cast<std::int32_t>(comp_lanes.size());
+        const std::int32_t fwd_logit_cols = std::max<std::int32_t>(1, logit_cols);
+        if (logit_cols == 0) { columns[0] = total_T - 1; }
+        const cudaStream_t s          = device_.stream;
+        reset_l2_persist_for_prefill();
+        for (const Unit& u : units) {
+            for (const auto& evs : prefix_waits(lanes_[u.index])) {
+                for (cudaEvent_t ev : evs) {
+                    if (ev != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(s, ev, 0)); }
+                }
+            }
+        }
+        next_waits_ = {};
+
+        const std::size_t prefix = io_prefix(total_T);
+        upload_pinned(io_device_.p, io_host_.data(), prefix, s);
+
+        std::optional<WideWork> wide;
+        const bool screened = logit_cols > 0 &&
+            screened_round(std::span<const std::uint32_t>(comp_lanes.data(), comp_lanes.size()), logit_cols);
+        bool prefill_compact = false;
+        {
+            wide.emplace(*this, total_T);
+            flush_pending_gdn_fold();
+            PreparedCall call;
+            prepare_forward(call, static_cast<std::byte*>(io_device_.p), 1, total_T, fwd_logit_cols,
+                            nullptr, nullptr, nullptr, nullptr, /*streamed=*/false, /*decode_round=*/false, screened);
+            auto* dev_base = static_cast<std::byte*>(io_device_.p);
+            call.batch.block_start_rope      = Tensor(dev_base + io_layout_.block_rope, DType::I32, {static_cast<std::int32_t>(B), 3});
+            call.batch.slots                 = Tensor(dev_base + io_layout_.slots, DType::I32, {static_cast<std::int32_t>(B)});
+            call.batch.table_rows            = Tensor(dev_base + io_layout_.rows, DType::I32, {static_cast<std::int32_t>(B)});
+            call.batch.host_slots            = std::span<const std::int32_t>(host_lanes_.data(), B);
+            call.batch.host_table_rows       = call.batch.host_slots;
+            call.batch.packed_widths         = packed_widths;
+            call.batch.packed_offsets        = packed_offsets;
+            call.batch.packed_dflash_keeps   = df_keeps;
+            call.batch.packed_dflash_offsets = df_offsets;
+            if (dflash2_ && total_df > 0) {
+                call.batch.draft_features = dflash_feature_columns(0, total_df);
+            }
+            forward_->run(call.batch, call.logits);
+            if (!call.compact && logit_cols > 0) { round_logits(logit_cols, s); }
+            prefill_compact = call.compact;
+        }
+        if (dflash2_) {
+            for (const Unit& u : units) {
+                if (u.df_keep > 0) {
+                    dflash2_wait_copies(lanes_[u.index]);
+                    dflash2_context(u.df_off, u.df_keep, u.begin + u.width - u.df_keep, static_cast<std::int32_t>(u.index));
+                    CUDA_CHECK(cudaStreamSynchronize(s));
+                }
+            }
+        }
+        for (const Unit& u : units) {
+            Lane& lane = lanes_[u.index];
+            lane.state_tokens += static_cast<std::uint32_t>(u.width);
+            if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
+            prefix_after_prefill_call(lane, u.index, u.last);
+        }
+
+        PrefillGroupProgress out;
+        out.lanes.reserve(B);
+        if (!comp_lanes.empty()) {
+            std::optional<GroupRowSubset> subset;
+            runtime::TokenMaskProvider* comp_masks = nullptr;
+            if (masks != nullptr) {
+                subset.emplace(*masks, comp_group_rows);
+                comp_masks = &*subset;
+            }
+            const GrammarScope grammar(*this, comp_masks);
+            sample(comp_lanes, comp_positions, {.compact = prefill_compact});
+            apply_vram_target(false);
+        } else {
+            device_.synchronize();
+            check_expert_error();
+            apply_vram_target(false);
+        }
+        const std::uint64_t host_ns = elapsed_ns(start);
+        out.timing.submit_host_ns   = host_ns;
+        for (std::size_t b = 0; b < B; ++b) {
+            const Unit& u = units[b];
+            Lane& lane    = lanes_[u.index];
+            PrefillProgress p;
+            p.summary                 = prefill_summary(lane);
+            p.processed_prompt_tokens = lane.state_tokens > lane.counted_tokens ? lane.state_tokens - lane.counted_tokens : 0U;
+            lane.counted_tokens       = std::max(lane.counted_tokens, lane.state_tokens);
+            p.complete                = u.last;
+            p.capacity_released       = !u.last && leases_returnable();
+            p.timing.submit_host_ns   = host_ns;
+            lane.prefill_ns          += host_ns;
+            out.lanes.push_back(std::move(p));
+        }
+        if (!comp_lanes.empty()) {
+            out.completed = comp_group_rows;
+            out.pending.emplace(ContractAccess::make_pending(
+                this, ++next_transaction_, comp_handles,
+                {pending_tokens_.data(), comp_lanes.size()}, out.timing));
+            mark_row_failures(*out.pending, {});
+            plain_round_         = false;
+            pending_transaction_ = next_transaction_;
+        }
+        return out;
     }
 
     // A prefill call's routes into the residency: the lane's prompt uses (note_prompt_routes), then the
@@ -5021,9 +5275,10 @@ private:
     }
 
     void stage_ple_windows_seq(const std::vector<std::int32_t>& history, std::int32_t begin,
-                               std::int32_t width) const {
+                               std::int32_t width, std::int32_t dst_col = 0) const {
         const auto n_ctx = static_cast<std::int32_t>(c_.ple.ngram.ngram_size);
-        auto* dst        = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.ple_windows);
+        auto* dst        = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.ple_windows) +
+                           static_cast<std::size_t>(dst_col) * n_ctx;
         for (std::int32_t c = 0; c < width; ++c) {
             const std::int32_t p = begin + c;
             for (std::int32_t s = 0; s < n_ctx; ++s) {

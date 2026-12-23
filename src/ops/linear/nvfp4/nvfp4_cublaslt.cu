@@ -452,9 +452,16 @@ bool nvfp4_cublaslt_enabled() noexcept {
     return en;
 }
 
-bool use_2term_for_policy(LinearPolicy policy) noexcept {
+bool use_2term_for_policy(LinearPolicy policy, std::int32_t T = 0) noexcept {
     // AllowA4 (e.g. opt-in NemoChonk NVFP4) uses 1-term; AllowA4Residual / A16Only (e.g. Qwen4) uses exact 2-term!
-    return policy != LinearPolicy::AllowA4;
+    if (policy == LinearPolicy::AllowA4) return false;
+    static const std::int32_t one_term_min_t = [] {
+        const char* env = std::getenv("INFERNIX_NVFP4_CUBLASLT_1TERM_MIN_T");
+        if (env != nullptr && env[0] != 0) return std::atoi(env);
+        return 999999;
+    }();
+    if (T > 0 && T >= one_term_min_t) return false;
+    return true;
 }
 
 } // namespace
@@ -513,7 +520,7 @@ void nvfp4_cublaslt_linear_impl(const Tensor& x, const Weight& weight,
     const std::int32_t N = weight.n;
     const std::int32_t K = weight.k;
     const std::int32_t T = x.ne[1];
-    const bool two_term  = use_2term_for_policy(policy);
+    const bool two_term  = use_2term_for_policy(policy, T);
     const bool rht16     = (weight.layout == QuantLayout::BlockScaleK16M128x4Rht16);
 
     // Chunk large 2-term prefills to <= 2048 tokens (4096 columns) to cap workspace memory

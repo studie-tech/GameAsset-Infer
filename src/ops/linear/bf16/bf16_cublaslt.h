@@ -13,6 +13,7 @@ namespace infernix::ops::detail {
 [[nodiscard]] bool bf16_cublaslt_enabled() noexcept;
 
 void bf16_cublaslt_ensure_ready() noexcept;
+void bf16_cublaslt_preautotune_all() noexcept;
 
 // Pre-dequantizes a Q8_G32_FP16 or NVFP4 weight to exact BF16 (with inverse RHT-16 folded in)
 // on sm_103a (> 64 SMs, no warp block-scaled MMA). Safe to call repeatedly; caches by weight.qdata.

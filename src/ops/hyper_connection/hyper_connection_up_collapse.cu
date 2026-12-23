@@ -768,6 +768,7 @@ bool hc_up_collapse_supported(const Weight& up, std::int32_t hidden, std::int32_
     // 5..16 take the 16-token tile, whose measured win over the separate linear and collapse is what
     // moved the boundary from 17 (where the 48-token tile lost 2..4 % at 5 and 9..16 in the
     // 2026-10-30 GB10 retune) down to the fused mix's edge (infernix_hyper_connection_bench, GB10).
+    if (bf16_cublaslt_enabled() && bf16_cublaslt_find(up.qdata) != nullptr) return false;
     if (streams != kStreams || hidden <= 0 || hidden % 16 != 0 || columns <= 4 || up.qdata == nullptr ||
         up.n != streams * hidden || up.layout != QuantLayout::RowSplit || up.scales == nullptr ||
         up.padded_shape[1] % 128 != 0 || up.padded_shape[1] < up.k) {
@@ -1090,7 +1091,7 @@ void hc_up_collapse_hn_fp8(const Tensor& m_fp8, const Weight& up, const Tensor& 
     const auto* m_ptr  = static_cast<const std::uint8_t*>(m_fp8.data);
     const auto* hn_ptr = static_cast<const std::uint8_t*>(hn_fp8.data);
     auto* x_ptr        = static_cast<bf16*>(x.data);
-    if (bf16_cublaslt_enabled() && T >= 64) {
+    if (bf16_cublaslt_enabled() && T >= 16) {
         fp8_cublaslt_hc_up_collapse(m_ptr, up.prepacked_fp8, hn_ptr,
                                     reinterpret_cast<__nv_bfloat16*>(x_ptr),
                                     up.k, T, hidden, stream);

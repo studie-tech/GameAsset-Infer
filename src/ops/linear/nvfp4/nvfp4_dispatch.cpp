@@ -94,7 +94,17 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
                     WorkspaceArena* workspace, cudaStream_t stream, LinearRoutes routes) {
     validate_nvfp4_weight(weight, "nvfp4 linear");
     if (x.ne[1] <= 0) throw std::invalid_argument("nvfp4 linear: T must be positive");
-    if (!column_invariant(policy)) {
+    static const std::int32_t nvfp4_dense_min_t = [] {
+        const char* env = std::getenv("INFERNIX_B300_NVFP4_DENSE_MIN_T");
+        if (env != nullptr && env[0] != 0) return std::atoi(env);
+        return 999999; // default BF16 until A/B verified; set e.g. 256 or 512 to test NVFP4 cuBLASLt prefill
+    }();
+    const bool prefer_nvfp4_prefill =
+        x.ne[1] >= nvfp4_dense_min_t && out.dtype == DType::BF16 && workspace != nullptr &&
+        nvfp4_cublaslt_eligible(weight.n, weight.k) &&
+        (weight.layout == QuantLayout::BlockScaleK16M128x4 ||
+         weight.layout == QuantLayout::BlockScaleK16M128x4Rht16);
+    if (!column_invariant(policy) && !prefer_nvfp4_prefill) {
         if (const __nv_bfloat16* bw = bf16_cublaslt_find(weight.qdata); bw != nullptr) {
             bf16_cublaslt_gemm(static_cast<const __nv_bfloat16*>(x.data), bw, out.data,
                                weight.n, weight.k, x.ne[1], out.dtype == DType::FP32, stream);

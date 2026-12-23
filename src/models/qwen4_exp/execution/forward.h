@@ -251,6 +251,10 @@ struct ForwardBatch {
     // its own keys); for generation, a bound on every column's position + 1, and the call runs the cache
     // form: K/V, pooled keys and tails, PLE history and GDN state through the lanes' slots and rows.
     std::int32_t lossless_keys = 0;
+    std::span<const std::int32_t> packed_widths{};
+    std::span<const std::int32_t> packed_offsets{};
+    std::span<const std::int32_t> packed_dflash_keeps{};
+    std::span<const std::int32_t> packed_dflash_offsets{};
 };
 
 // One call of the MTP drafter (design §11.2). Cell c of a sequence pairs a residual at position c
@@ -448,6 +452,8 @@ private:
         const Tensor& slots;
         const Tensor& table_rows;
         std::int32_t batch = 0, width = 0;
+        std::span<const std::int32_t> packed_widths{};
+        std::span<const std::int32_t> packed_offsets{};
         const Tensor* tree_rows = nullptr;
     };
     Tensor attention(const AttentionParameters& p, const Tensor& x, const AttentionCall& call);

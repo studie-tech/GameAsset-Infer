@@ -1799,7 +1799,12 @@ private:
         return request && request->sequence && request->is_prefilling() && !request->is_replaying() &&
                !request->background && request->model_state != EngineRequestState::Pausing &&
                !request->cancelled.load(std::memory_order_acquire) &&
-               !instance_.program->context_blocks(*request->sequence) && !request->output.constraint_pending();
+               !instance_.program->context_blocks(*request->sequence) && [&] {
+                   if constexpr (requires { request->output.constraint_pending(); }) {
+                       return !request->output.constraint_pending();
+                   }
+                   return true;
+               }();
     }
 
     void run_prefill_group(std::span<const std::uint32_t> lanes,

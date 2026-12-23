@@ -599,6 +599,7 @@ Parameters::Parameters(const Model& source) : model(source) {
                 pre(l.moe.shared_down);
                 if (l.ple) pre(l.ple->projection);
             }
+            if (draft_head.rows) pre(*draft_head.rows);
             if (dflash2) {
                 pre(dflash2->feature_projection);
                 pre(dflash2->selector_hidden);
@@ -614,6 +615,7 @@ Parameters::Parameters(const Model& source) : model(source) {
                 }
             }
             CUDA_CHECK(cudaDeviceSynchronize());
+            ops::detail::bf16_cublaslt_preautotune_all();
         }
     }
     if (ops::qwen4_b300_moe_enabled() && !c.lossless &&

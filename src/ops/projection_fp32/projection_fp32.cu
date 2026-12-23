@@ -874,6 +874,16 @@ void projection_fp32(const Tensor& x, std::span<const Tensor* const> weights, Te
     detail::projection_fp32_route(x, weights, out, detail::ProjectionRoute::Automatic, stream);
 }
 
+namespace {
+__global__ void scatter_f32_rows_kernel(const float* __restrict__ src, float* __restrict__ dst,
+                                        int src_rows, int dst_rows, int cols) {
+    const int r = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int c = static_cast<int>(blockIdx.y);
+    if (r >= src_rows || c >= cols) return;
+    dst[static_cast<std::size_t>(c) * dst_rows + r] = src[static_cast<std::size_t>(c) * src_rows + r];
+}
+} // namespace
+
 void projection_fp32_router_mma(const Tensor& x, std::span<const Tensor* const> weights, Tensor& out,
                                 cudaStream_t stream) {
     require(x.data != nullptr && x.dtype == DType::BF16 && x.is_contiguous() && x.ne[2] == 1 && x.ne[3] == 1 &&
@@ -897,6 +907,34 @@ void projection_fp32_router_mma(const Tensor& x, std::span<const Tensor* const> 
     }
     require(out.ne[0] == rows && out.ne[1] == columns && out.ne[2] == 1 && out.ne[3] == 1,
             "out must be FP32 [sum N, T]");
+    if (detail::bf16_cublaslt_enabled() && columns >= 16 && (k % 8) == 0) {
+        const int first_r = weights[0]->ne[1];
+        if (segments.count == 1 && (rows % 8) == 0) {
+            detail::bf16_cublaslt_gemm(static_cast<const __nv_bfloat16*>(x.data),
+                                       reinterpret_cast<const __nv_bfloat16*>(segments.data[0]),
+                                       out.data, rows, k, columns, true, stream);
+            return;
+        }
+        if (segments.count == 2 && (first_r % 8) == 0 && rows - first_r == 1 &&
+            static_cast<std::size_t>(first_r) * static_cast<std::size_t>(columns) * sizeof(float) <=
+                detail::bf16_cublaslt_scratch_bytes()) {
+            auto* tmp = static_cast<float*>(detail::bf16_cublaslt_scratch_ptr());
+            detail::bf16_cublaslt_gemm(static_cast<const __nv_bfloat16*>(x.data),
+                                       reinterpret_cast<const __nv_bfloat16*>(segments.data[0]),
+                                       tmp, first_r, k, columns, true, stream);
+            scatter_f32_rows_kernel<<<dim3((first_r + 255) / 256, static_cast<unsigned>(columns)), 256, 0, stream>>>(
+                tmp, static_cast<float*>(out.data), first_r, rows, columns);
+            const std::size_t w_bytes = static_cast<std::size_t>(k) * sizeof(bf16);
+            projection_tail_row_kernel<<<(columns + kTailRowWarps - 1) / kTailRowWarps, kTailRowThreads, w_bytes, stream>>>(
+                static_cast<const bf16*>(x.data), k, columns, segments.data[1],
+                static_cast<float*>(out.data) + first_r, rows);
+            const cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) {
+                throw std::runtime_error(std::string("projection_fp32_router_mma cublaslt: ") + cudaGetErrorString(err));
+            }
+            return;
+        }
+    }
     const int first_rows = weights[0]->ne[1];
     require(detail::projection_fp32_bf16_wide_mma_supported(first_rows, k) && first_rows % kWideRows == 0,
             "router-mma: the first weight's rows and K must be multiples of 64");
@@ -1016,6 +1054,13 @@ void detail::projection_fp32_route(const Tensor& x, std::span<const Tensor* cons
             "out must be FP32 [sum N, T]");
     const std::size_t staged = static_cast<std::size_t>(std::min(kColumns, columns)) * k * sizeof(bf16);
     const dim3 column_groups(1, (columns + kColumns - 1) / kColumns);
+    if (segments.count == 1 && detail::bf16_cublaslt_enabled() && columns >= 16 &&
+        (rows % 8) == 0 && (k % 8) == 0) {
+        detail::bf16_cublaslt_gemm(static_cast<const __nv_bfloat16*>(x.data),
+                                   reinterpret_cast<const __nv_bfloat16*>(segments.data[0]),
+                                   out.data, rows, k, columns, true, stream);
+        return;
+    }
     if (segments.count == 1 &&
         mma_route(rows, columns, detail::projection_fp32_bf16_mma_supported(rows, k, columns), route)) {
         detail::projection_fp32_bf16_mma(x, segments.data[0], rows, out, stream);

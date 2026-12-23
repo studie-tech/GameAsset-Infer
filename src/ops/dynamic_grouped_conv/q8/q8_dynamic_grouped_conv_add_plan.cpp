@@ -1,6 +1,7 @@
 #include "infernix/types.h"
 #include "core/weight.h"
 #include "infernix/ops/linear.h"
+#include "ops/linear/bf16/bf16_cublaslt.h"
 #include "ops/dynamic_grouped_conv/q8/q8_dynamic_grouped_conv_add_plan.h"
 #include "ops/dynamic_grouped_conv/q8/q8_dynamic_grouped_conv_add_kernels.h"
 #include <cstdlib>
@@ -92,7 +93,7 @@ void q8_linear_dynamic_grouped_conv_add_dispatch(const Tensor& x, const Weight& 
     auto scope               = workspace.scope();
     const DeviceSpan storage = workspace.alloc_bytes(plan.workspace_bytes);
     Tensor projected(storage.data, DType::BF16, {hidden, x.ne[1], x.ne[2]});
-    if (weight.qtype == QType::NVFP4) {
+    if (weight.qtype == QType::NVFP4 || bf16_cublaslt_find(weight.qdata) != nullptr) {
         // The NVFP4 linear's A16 route projects every column, then the finish (the Q8 route's, on its matrix).
         const int tokens  = x.ne[1] * x.ne[2];
         const Tensor flat = x.view({x.ne[0], tokens});

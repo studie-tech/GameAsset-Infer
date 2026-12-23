@@ -23,6 +23,9 @@
 // scheduling (hc_down_partials_v4 / hc_up_collapse_v4 below).
 
 #include "ops/hyper_connection/hyper_connection_mix_fused.h"
+#include "ops/linear/bf16/bf16_cublaslt.h"
+#include <cstdlib>
+#include <cstring>
 
 #include "ops/hyper_connection/hyper_connection_inject.cuh"
 #include "ops/linear/q4/q4_rowsplit_storage.cuh"
@@ -2840,6 +2843,22 @@ void mix_fused(const Tensor& residual, const Tensor& norm_weight, const Weight& 
     const auto with_hidden = [&](auto tag) {
         constexpr int kHidden = decltype(tag)::value;
         if (down.qtype == QType::Q8_G32_FP16) {
+            static const int b300_bf16_max_t = [] {
+                const char* s = std::getenv("INFERNIX_B300_HC_BF16_MAX_T");
+                if (s != nullptr && s[0] != 0) return std::atoi(s);
+                return 0; // A/B toggle: test 0 vs 8 vs 16 on B300!
+            }();
+            if (residual.ne[1] <= std::min(b300_bf16_max_t, kHcMixFusedMaxColumnsBf16) && bf16_cublaslt_enabled()) {
+                const __nv_bfloat16* bd = bf16_cublaslt_find(down.qdata);
+                const __nv_bfloat16* bu = bf16_cublaslt_find(up.qdata);
+                if (bd != nullptr && bu != nullptr) {
+                    launch_norm<kHidden, Bf16Codec>(residual, norm_weight,
+                                                    Bf16Codec::Params{bd, down.k},
+                                                    Bf16Codec::Params{bu, up.k},
+                                                    down.n, rank, streams, eps, x, inject, partials, pending, stream);
+                    return;
+                }
+            }
             launch_norm<kHidden, Q8Codec>(residual, norm_weight, q8_params(down), q8_params(up), down.n, rank, streams,
                                           eps, x, inject, partials, pending, stream);
         } else if (down.qtype == QType::Q4_G64_FP16) {
@@ -2861,6 +2880,11 @@ void mix_fused(const Tensor& residual, const Tensor& norm_weight, const Weight& 
 
 bool hc_mix_fused_supported(const Weight& down, const Weight& up, std::int32_t hidden, std::int32_t streams,
                             std::int32_t rank, std::int32_t columns) noexcept {
+    static const bool b300_unfused = [] {
+        const char* s = std::getenv("INFERNIX_B300_HC_UNFUSED");
+        return s != nullptr && std::strcmp(s, "1") == 0;
+    }();
+    if (b300_unfused && bf16_cublaslt_enabled() && bf16_cublaslt_find(down.qdata) != nullptr) return false;
     const bool q8   = q8_rowsplit(down) && q8_rowsplit(up);
     const bool q4   = q4_rowsplit(down) && q4_rowsplit(up);
     const bool bf16 = bf16_contiguous(down) && bf16_contiguous(up);

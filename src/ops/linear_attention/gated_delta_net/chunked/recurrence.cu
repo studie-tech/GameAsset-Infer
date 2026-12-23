@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "ops/linear_attention/gated_delta_net/chunked/launch.h"
 #include "ops/common/math.cuh"
 #include "ops/common/mma.cuh"
@@ -571,6 +572,11 @@ namespace {
 
 int select_recurrence_value_tile(int qk_heads, int value_heads, int tokens,
                                  int multiprocessor_count) {
+    static const int env_dv = [] {
+        const char* s = std::getenv("INFERNIX_GDN_CHUNK_DV");
+        return (s != nullptr && s[0] != 0) ? std::atoi(s) : 0;
+    }();
+    if (env_dv == 8 || env_dv == 16 || env_dv == 32 || env_dv == 64) return env_dv;
     if (qk_heads == 8 && value_heads == 24) return tokens <= 128 ? 32 : 64;
     if (static_cast<std::int64_t>(value_heads) * 16 <= multiprocessor_count) return 8;
     if (tokens <= 128) return 16;
