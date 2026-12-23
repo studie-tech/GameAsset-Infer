@@ -25,6 +25,7 @@
 #include "infernix/ops/rmsnorm.h"
 #include "infernix/ops/scatter.h"
 #include "infernix/ops/screened_head.h"
+#include "infernix/ops/argmax.h"
 #include "infernix/ops/sigmoid_router.h"
 #include "infernix/ops/wide_residual.h"
 
@@ -626,16 +627,37 @@ void dense_ffn(const Config& c, const LayerParameters& lp, const Tensor& x, Tens
 }
 
 // Routed MoE branch only (runs either on main stream or forked onto MoeSideStream).
+int mtp_topk_override() noexcept {
+    static const int val = [] {
+        const char* s = std::getenv("INFERNIX_MTP_TOPK");
+        if (s == nullptr || s[0] == '\0') return -1;
+        return std::atoi(s);
+    }();
+    return val;
+}
+
+std::int32_t mtp_hot_vocab_cap(std::int32_t vocab) noexcept {
+    static const int cap = [] {
+        const char* s = std::getenv("INFERNIX_MTP_HOT_VOCAB");
+        if (s == nullptr || s[0] == '\0') return 0;
+        return std::atoi(s);
+    }();
+    if (cap > 0 && cap < vocab) return static_cast<std::int32_t>(cap);
+    return vocab;
+}
+
 void moe_routed_into(const Config& c, const MoeParameters& m, const Tensor& shortcut,
                      Tensor& routed_out, WorkspaceArena& arena, cudaStream_t stream,
                      bool allow_draft_prune = false, std::uint32_t base_token_mask = 0xFFU,
-                     const ForwardFastPaths& fast = {}) {
+                     const ForwardFastPaths& fast = {}, std::int32_t top_k_override = -1) {
     const auto& t             = c.text;
     const std::int32_t tokens = shortcut.ne[1];
     const std::int32_t inter  = static_cast<std::int32_t>(t.moe.intermediate);
     const std::int32_t latent = static_cast<std::int32_t>(t.moe.latent);
     const std::int32_t experts = static_cast<std::int32_t>(t.moe.experts);
-    const std::int32_t top_k  = static_cast<std::int32_t>(t.moe.top_k);
+    const std::int32_t top_k  = (top_k_override > 0 && top_k_override < static_cast<std::int32_t>(t.moe.top_k))
+                                    ? top_k_override
+                                    : static_cast<std::int32_t>(t.moe.top_k);
     const float clamp         = t.activation_tanh_clamp_scale;
     auto scope                = arena.scope();
 
@@ -2164,22 +2186,34 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
             Tensor ffn_in  = alloc_bf16(ga, h, lanes);
             ops::rmsnorm(attn_out, ml.ffn_norm, t.rms_norm_eps, false, ffn_in, stream);
             Tensor ffn_out = alloc_bf16(ga, h, lanes);
+            const int mtp_tk = mtp_topk_override();
             if (use_side) {
                 moe_shared_into(c, ml.moe, ffn_in, ffn_out, ga, stream, fast);
                 moe_join_side(stream, *moe_side);
                 ops::residual_add(routed_out, ffn_out, stream);
+            } else if (mtp_tk == 0) {
+                moe_shared_into(c, ml.moe, ffn_in, ffn_out, ga, stream, fast);
             } else {
-                moe_routed_into(c, ml.moe, has_shortcut ? shortcut : ffn_in, routed_out, ga, stream, false, 0xFFU, fast);
+                moe_routed_into(c, ml.moe, has_shortcut ? shortcut : ffn_in, routed_out, ga, stream, false, 0xFFU, fast, mtp_tk);
                 moe_shared_into(c, ml.moe, ffn_in, ffn_out, ga, stream, fast);
                 ops::residual_add(routed_out, ffn_out, stream);
             }
             ops::residual_add(attn_out, ffn_out, stream);
             ops::rmsnorm(ffn_out, mtp.final_norm, t.rms_norm_eps, false, out_hiddens, stream);
-            if (logits != nullptr) { project_into(p.output_head, out_hiddens, *logits, ga, stream); }
+            const LinearParameters& draft_head = (lanes >= 2 && mtp.draft_output_head.has_value())
+                                                     ? *mtp.draft_output_head
+                                                     : p.output_head;
+            if (logits != nullptr) { project_into(draft_head, out_hiddens, *logits, ga, stream); }
             if (do_screen) {
-                ops::screened_head_argmax_fp8(out_hiddens, p.output_head.weight,
-                                              *p.output_head_screen, vocab,
-                                              ops::ScreenedHeadPolicy{}, *screened_out, ga, stream);
+                if (lanes >= 2 && mtp.draft_output_head.has_value()) {
+                    Tensor draft_logits = alloc_bf16(ga, draft_head.weight.n, lanes);
+                    project_into(draft_head, out_hiddens, draft_logits, ga, stream);
+                    ops::argmax(draft_logits, *screened_out, mtp_hot_vocab_cap(vocab), stream);
+                } else {
+                    ops::screened_head_argmax_fp8(out_hiddens, p.output_head.weight,
+                                                  *p.output_head_screen, mtp_hot_vocab_cap(vocab),
+                                                  ops::ScreenedHeadPolicy{}, *screened_out, ga, stream);
+                }
             }
             if (do_screen_top) {
                 ops::screened_head_top_fp8(out_hiddens, p.output_head.weight,
@@ -2268,21 +2302,33 @@ void mtp_step_batch(const Parameters& p, const Config& c, std::int32_t lanes, co
     Tensor ffn_in  = alloc_bf16(arena, h, lanes);
     ops::rmsnorm(attn_out, ml.ffn_norm, t.rms_norm_eps, false, ffn_in, stream);
     Tensor ffn_out = alloc_bf16(arena, h, lanes);
+    const int mtp_tk = mtp_topk_override();
     if (use_side) {
         moe_shared_into(c, ml.moe, ffn_in, ffn_out, arena, stream, fast);
         moe_join_side(stream, *moe_side);
         ops::residual_add(routed_out, ffn_out, stream);
+    } else if (mtp_tk == 0) {
+        moe_shared_into(c, ml.moe, ffn_in, ffn_out, arena, stream, fast);
     } else {
-        moe_routed_into(c, ml.moe, has_shortcut ? shortcut : ffn_in, routed_out, arena, stream, false, 0xFFU, fast);
+        moe_routed_into(c, ml.moe, has_shortcut ? shortcut : ffn_in, routed_out, arena, stream, false, 0xFFU, fast, mtp_tk);
         moe_shared_into(c, ml.moe, ffn_in, ffn_out, arena, stream, fast);
         ops::residual_add(routed_out, ffn_out, stream);
     }
     ops::residual_add(attn_out, ffn_out, stream);
     ops::rmsnorm(ffn_out, mtp.final_norm, t.rms_norm_eps, false, out_hiddens, stream);
-    if (logits != nullptr) { project_into(p.output_head, out_hiddens, *logits, arena, stream); }
+    const LinearParameters& draft_head = (lanes >= 2 && mtp.draft_output_head.has_value())
+                                             ? *mtp.draft_output_head
+                                             : p.output_head;
+    if (logits != nullptr) { project_into(draft_head, out_hiddens, *logits, arena, stream); }
     if (do_screen) {
-        ops::screened_head_argmax_fp8(out_hiddens, p.output_head.weight, *p.output_head_screen,
-                                      vocab, ops::ScreenedHeadPolicy{}, *screened_out, arena, stream);
+        if (lanes >= 2 && mtp.draft_output_head.has_value()) {
+            Tensor draft_logits = alloc_bf16(arena, draft_head.weight.n, lanes);
+            project_into(draft_head, out_hiddens, draft_logits, arena, stream);
+            ops::argmax(draft_logits, *screened_out, mtp_hot_vocab_cap(vocab), stream);
+        } else {
+            ops::screened_head_argmax_fp8(out_hiddens, p.output_head.weight, *p.output_head_screen,
+                                          mtp_hot_vocab_cap(vocab), ops::ScreenedHeadPolicy{}, *screened_out, arena, stream);
+        }
     }
     if (do_screen_top) {
         ops::screened_head_top_fp8(out_hiddens, p.output_head.weight, *p.output_head_screen, vocab,

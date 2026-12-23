@@ -4,6 +4,7 @@
 
 #include "infernix/ops/screened_head.h"
 #include "core/device.h"
+#include "ops/linear/nvfp4/nvfp4_cublaslt.h"
 #include <cstdlib>
 
 #include <cuda_runtime.h>
@@ -88,6 +89,31 @@ IndexerParameters indexer(const Model& model, const Config& c, const IndexerWeig
     return out;
 }
 
+
+
+int dense_nvfp4_tier() noexcept {
+    if (!ops::detail::nvfp4_cublaslt_eligible(128, 64)) return 0;
+    const char* s = std::getenv("INFERNIX_DENSE_NVFP4");
+    if (s == nullptr || s[0] == '\0') return 0;
+    return std::atoi(s);
+}
+
+bool mtp_nvfp4_enabled() noexcept {
+    static const bool en = [] {
+        if (!ops::detail::nvfp4_cublaslt_eligible(128, 64)) return false;
+        const char* s = std::getenv("INFERNIX_MTP_NVFP4");
+        return (s != nullptr && s[0] == '1');
+    }();
+    return en;
+}
+
+void maybe_convert_nvfp4(LinearParameters& lp, std::vector<void*>& owned) {
+    if (lp.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+        ops::detail::nvfp4_cublaslt_eligible(lp.weight.n, lp.weight.k)) {
+        lp.weight = ops::detail::convert_fp8_row_bf16_to_nvfp4(lp.weight, owned, nullptr);
+        lp.policy = ops::LinearPolicy::AllowA4;
+    }
+}
 
 bool fuse_projections_enabled() {
     if (current_device_sm_count() <= 64) return false;
@@ -180,6 +206,10 @@ GdpParameters gdp(const Model& model, const Config& c, const GdpWeights& w, std:
                           {static_cast<std::int32_t>(g.v_width()), static_cast<std::int32_t>(g.conv_kernel)});
     out.o_norm = tensor(model, w.o_norm, {static_cast<std::int32_t>(g.value_width())});
     out.w_qkvgbd = fuse_fp8_row_bf16({&out.wq, &out.wk, &out.wv, &out.wo_gate, &out.w_decay, &out.w_beta}, owned);
+    if (dense_nvfp4_tier() >= 1) {
+        if (out.w_qkvgbd.has_value()) { maybe_convert_nvfp4(*out.w_qkvgbd, owned); }
+        maybe_convert_nvfp4(out.wo, owned);
+    }
     return out;
 }
 
@@ -197,6 +227,16 @@ MoeParameters moe(const Model& model, const Config& c, const MoeWeights& w, bool
     out.routed_norm = tensor(model, w.routed_norm, {latent});
     out.shared_w1 = linear(model, w.shared_w1);
     out.shared_w2 = linear(model, w.shared_w2);
+    if (wide_reader) {
+        if (dense_nvfp4_tier() >= 1) {
+            maybe_convert_nvfp4(out.shared_w1, owned);
+            maybe_convert_nvfp4(out.shared_w2, owned);
+        }
+        if (dense_nvfp4_tier() >= 2) {
+            maybe_convert_nvfp4(out.routed_up_proj, owned);
+            maybe_convert_nvfp4(out.routed_down_proj, owned);
+        }
+    }
     if (w.shortcut_norm.valid()) {
         out.shortcut_norm = tensor(model, w.shortcut_norm, {h});
     }
@@ -253,6 +293,11 @@ LayerParameters layer(const Model& model, const Config& c, std::uint32_t index, 
         if (w.has_indexer) {
             out.indexer = indexer(model, c, w.indexer);
             out.dsa.w_qkv_idx = fuse_fp8_row_bf16({&out.dsa.wq, &out.dsa.wk, &out.dsa.wv, &out.indexer.wk, &out.indexer.weights_proj}, owned);
+            if (dense_nvfp4_tier() >= 2) {
+                if (out.dsa.w_qkv_idx.has_value()) { maybe_convert_nvfp4(*out.dsa.w_qkv_idx, owned); }
+                maybe_convert_nvfp4(out.dsa.wo, owned);
+                maybe_convert_nvfp4(out.indexer.wq_b, owned);
+            }
         }
     }
     out.has_ffn = w.has_ffn;
@@ -260,6 +305,10 @@ LayerParameters layer(const Model& model, const Config& c, std::uint32_t index, 
     if (w.has_ffn && !w.is_moe) {
         out.dense_w1 = linear(model, w.dense.w1);
         out.dense_w2 = linear(model, w.dense.w2);
+        if (dense_nvfp4_tier() >= 1) {
+            maybe_convert_nvfp4(out.dense_w1, owned);
+            maybe_convert_nvfp4(out.dense_w2, owned);
+        }
     } else if (w.is_moe) {
         out.moe = moe(model, c, w.moe, true, owned);
     }
@@ -329,15 +378,36 @@ Parameters::Parameters(const Model& model) : config_(&model.config()) {
             out.attention.wk = linear(model, mw.attention.wk);
             out.attention.wv = linear(model, mw.attention.wv);
             out.attention.wo = linear(model, mw.attention.wo);
-            if (mw.has_indexer) { out.indexer = indexer(model, c, mw.indexer); }
+            if (mw.has_indexer) {
+                out.indexer = indexer(model, c, mw.indexer);
+                out.attention.w_qkv_idx = fuse_fp8_row_bf16(
+                    {&out.attention.wq, &out.attention.wk, &out.attention.wv, &out.indexer.wk,
+                     &out.indexer.weights_proj},
+                    owned_buffers_);
+            }
             if (mw.moe.experts.size() != 0) { out.moe = moe(model, c, mw.moe, false, owned_buffers_); }
+            if (mtp_nvfp4_enabled()) {
+                if (out.attention.w_qkv_idx.has_value()) { maybe_convert_nvfp4(*out.attention.w_qkv_idx, owned_buffers_); }
+                maybe_convert_nvfp4(out.attention.wo, owned_buffers_);
+                if (mw.has_indexer) { maybe_convert_nvfp4(out.indexer.wq_b, owned_buffers_); }
+                if (mw.moe.experts.size() != 0) {
+                    maybe_convert_nvfp4(out.moe.shared_w1, owned_buffers_);
+                    maybe_convert_nvfp4(out.moe.shared_w2, owned_buffers_);
+                    maybe_convert_nvfp4(out.moe.routed_up_proj, owned_buffers_);
+                    maybe_convert_nvfp4(out.moe.routed_down_proj, owned_buffers_);
+                }
+            }
         }
         mtp.input_projection = linear(model, w.mtp->input_projection);
+        if (mtp_nvfp4_enabled()) {
+            maybe_convert_nvfp4(mtp.input_projection, owned_buffers_);
+        }
         mtp.embedding_norm = tensor(model, w.mtp->embedding_norm, {static_cast<std::int32_t>(t.hidden_size)});
         mtp.hidden_norm = tensor(model, w.mtp->hidden_norm, {static_cast<std::int32_t>(t.hidden_size)});
         mtp.final_norm = tensor(model, w.mtp->final_norm, {static_cast<std::int32_t>(t.hidden_size)});
         this->mtp = std::move(mtp);
     }
+    if (dense_nvfp4_tier() > 0 || mtp_nvfp4_enabled()) { (void)cudaDeviceSynchronize(); }
     if (w.vision && c.vision) {
         const auto& v          = *c.vision;
         const auto vh          = static_cast<std::int32_t>(v.hidden_size);

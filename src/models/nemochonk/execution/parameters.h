@@ -86,6 +86,7 @@ struct MtpLayerParameters {
 struct MtpParameters {
     std::vector<MtpLayerParameters> layers;
     LinearParameters input_projection;
+    std::optional<LinearParameters> draft_output_head; // Optional NVFP4 copy of output_head for batched MTP
     Tensor embedding_norm, hidden_norm, final_norm;
 };
 
