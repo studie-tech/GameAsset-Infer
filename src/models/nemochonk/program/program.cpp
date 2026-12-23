@@ -523,7 +523,7 @@ public:
     static constexpr std::size_t kMaxPrefixEntries  = 64;
     static constexpr std::uint32_t kPrefixBlockToks = 2048;
     static constexpr std::size_t kMaxPrefixBlocks   = 256; // 524,288 deduplicated KV tokens (512K shared pool)
-    static constexpr std::uint32_t kTapStep         = 256;
+    static constexpr std::uint32_t kTapStep         = 64;
     std::uint32_t max_cached_tokens                 = 32768;
 
     struct PrefixKvBlock {
@@ -1905,8 +1905,9 @@ public:
                 ? std::min<std::uint32_t>(prefill_chunk, 2048U)
                 : prefill_chunk;
         std::uint32_t count = std::min(step_chunk, remaining);
-        if (options.context_cache_enabled && begin + count >= n && n <= max_cached_tokens && n > 2048U) {
-            const std::uint32_t last_tap = ((n - 64U) / kTapStep) * kTapStep;
+        if (options.context_cache_enabled && begin + count >= n && n <= max_cached_tokens &&
+            n > 2048U && remaining >= 4096U) {
+            const std::uint32_t last_tap = ((n - 16U) / kTapStep) * kTapStep;
             if (last_tap > begin && last_tap < n) { count = last_tap - begin; }
         }
         const bool is_final       = (begin + count >= n);
@@ -2087,16 +2088,24 @@ public:
         const std::size_t verify_budget = large_gpu ? 64U : 16U;
         const std::uint32_t max_k_budget =
             static_cast<std::uint32_t>(std::max<std::size_t>(1, verify_budget / rows) - 1);
+        static const std::uint32_t s_b300_high_c_k = []() -> std::uint32_t {
+            const char* e = std::getenv("INFERNIX_B300_HIGH_C_K");
+            if (e != nullptr && e[0] >= '0' && e[0] <= '7') {
+                return static_cast<std::uint32_t>(e[0] - '0');
+            }
+            return 1U;
+        }();
         std::uint32_t K_cap = std::min<std::uint32_t>(mtp_draft_tokens, max_k_budget);
         if (rows == 1) {
-            if (options.mtp_draft_tokens_auto) { K_cap = std::min<std::uint32_t>(K_cap, 3U); }
+            if (options.mtp_draft_tokens_auto) { K_cap = std::min<std::uint32_t>(K_cap, large_gpu ? 5U : 3U); }
         } else if (rows == 2) {
             K_cap = std::min<std::uint32_t>(K_cap, large_gpu ? 3U : 2U);
         } else if (rows <= 4) {
-            K_cap = std::min<std::uint32_t>(K_cap, large_gpu ? 3U : 1U);
+            K_cap = std::min<std::uint32_t>(K_cap, large_gpu ? 2U : 1U);
         } else {
-            K_cap = std::min<std::uint32_t>(K_cap, large_gpu ? 3U : 1U);
+            K_cap = std::min<std::uint32_t>(K_cap, large_gpu ? s_b300_high_c_k : 1U);
         }
+        if (K_cap == 0U) { return false; }
 
         bool all_greedy_unpenalized = true;
         bool any_constrained        = false;

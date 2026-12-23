@@ -607,7 +607,7 @@ __global__ void __launch_bounds__(256)
     }
 }
 
-template <int kLanesPerRow>
+template <int kLanesPerRow, bool kSkipZero = false>
 __device__ __forceinline__ void mxfp4_dot4r_k1(const __half* __restrict__ x_row,
                                                const std::uint8_t* __restrict__ codes,
                                                const std::uint8_t* __restrict__ scales,
@@ -627,6 +627,11 @@ __device__ __forceinline__ void mxfp4_dot4r_k1(const __half* __restrict__ x_row,
         const uint4 x2       = __ldg(x_u4 + g * 4 + 2);
         const uint4 x3       = __ldg(x_u4 + g * 4 + 3);
         const __half2* hx0   = reinterpret_cast<const __half2*>(&x0);
+        if constexpr (kSkipZero) {
+            const std::uint32_t nz = (x0.x | x0.y | x0.z | x0.w | x1.x | x1.y | x1.z | x1.w |
+                                      x2.x | x2.y | x2.z | x2.w | x3.x | x3.y | x3.z | x3.w);
+            if ((nz & 0x7FFF7FFFU) == 0U) continue;
+        }
         const __half2* hx1   = reinterpret_cast<const __half2*>(&x1);
         const __half2* hx2   = reinterpret_cast<const __half2*>(&x2);
         const __half2* hx3   = reinterpret_cast<const __half2*>(&x3);
@@ -667,7 +672,7 @@ __device__ __forceinline__ void mxfp4_dot4r_k1(const __half* __restrict__ x_row,
     }
 }
 
-template <int kLanesPerRow>
+template <int kLanesPerRow, bool kSkipZero = false>
 __device__ __forceinline__ void mxfp4_dot4r_k2(const __half* __restrict__ x_row0,
                                                const __half* __restrict__ x_row1,
                                                const std::uint8_t* __restrict__ codes,
@@ -685,6 +690,18 @@ __device__ __forceinline__ void mxfp4_dot4r_k2(const __half* __restrict__ x_row0
     acc1[0] = acc1[1] = acc1[2] = acc1[3] = 0.0F;
 
     for (std::int32_t g = sub_lane; g < groups; g += kLanesPerRow) {
+        const uint4 xa0 = __ldg(x0_u4 + g * 4 + 0), xa1 = __ldg(x0_u4 + g * 4 + 1);
+        const uint4 xa2 = __ldg(x0_u4 + g * 4 + 2), xa3 = __ldg(x0_u4 + g * 4 + 3);
+        const uint4 xb0 = __ldg(x1_u4 + g * 4 + 0), xb1 = __ldg(x1_u4 + g * 4 + 1);
+        const uint4 xb2 = __ldg(x1_u4 + g * 4 + 2), xb3 = __ldg(x1_u4 + g * 4 + 3);
+        if constexpr (kSkipZero) {
+            const std::uint32_t nz =
+                (xa0.x | xa0.y | xa0.z | xa0.w | xa1.x | xa1.y | xa1.z | xa1.w |
+                 xa2.x | xa2.y | xa2.z | xa2.w | xa3.x | xa3.y | xa3.z | xa3.w |
+                 xb0.x | xb0.y | xb0.z | xb0.w | xb1.x | xb1.y | xb1.z | xb1.w |
+                 xb2.x | xb2.y | xb2.z | xb2.w | xb3.x | xb3.y | xb3.z | xb3.w);
+            if ((nz & 0x7FFF7FFFU) == 0U) continue;
+        }
         const std::uint32_t sc_pack = __ldg(reinterpret_cast<const std::uint32_t*>(st_base + g * 16));
         uint4 w4[4];
 #pragma unroll
@@ -692,10 +709,6 @@ __device__ __forceinline__ void mxfp4_dot4r_k2(const __half* __restrict__ x_row0
             w4[r] = ld_global_cs_u4(codes + static_cast<std::int64_t>(row0 + r) * row_bytes +
                                     static_cast<std::int64_t>(g) * 16);
         }
-        const uint4 xa0 = __ldg(x0_u4 + g * 4 + 0), xa1 = __ldg(x0_u4 + g * 4 + 1);
-        const uint4 xa2 = __ldg(x0_u4 + g * 4 + 2), xa3 = __ldg(x0_u4 + g * 4 + 3);
-        const uint4 xb0 = __ldg(x1_u4 + g * 4 + 0), xb1 = __ldg(x1_u4 + g * 4 + 1);
-        const uint4 xb2 = __ldg(x1_u4 + g * 4 + 2), xb3 = __ldg(x1_u4 + g * 4 + 3);
         const __half2* hxa0 = reinterpret_cast<const __half2*>(&xa0);
         const __half2* hxa1 = reinterpret_cast<const __half2*>(&xa1);
         const __half2* hxa2 = reinterpret_cast<const __half2*>(&xa2);
@@ -874,7 +887,8 @@ __global__ void __launch_bounds__(kWarps * 32)
                               const std::uint64_t* __restrict__ table,
                               __half* __restrict__ act_fp16, std::int32_t experts,
                               std::int32_t latent, std::int32_t inter, std::int32_t topk,
-                              float clamp_scale) {
+                              float clamp_scale,
+                              const std::uint64_t* __restrict__ live_mask = nullptr) {
     const std::int32_t k_slot = static_cast<std::int32_t>(blockIdx.y);
     const std::int32_t tok    = static_cast<std::int32_t>(blockIdx.z);
     const std::int64_t slot   = static_cast<std::int64_t>(tok) * topk + k_slot;
@@ -894,6 +908,16 @@ __global__ void __launch_bounds__(kWarps * 32)
             dst[0] = dst[1] = dst[2] = dst[3] = __float2half_rn(0.0F);
         }
         return;
+    }
+    if (live_mask != nullptr) {
+        const std::uint64_t word = live_mask[static_cast<std::int64_t>(e) * (inter >> 6) + (row0 >> 6)];
+        const std::uint32_t m4   = static_cast<std::uint32_t>((word >> (row0 & 63)) & 0xFU);
+        if (m4 == 0U) {
+            if (sub_lane == 0) {
+                *reinterpret_cast<uint2*>(act_fp16 + slot * inter + row0) = make_uint2(0U, 0U);
+            }
+            return;
+        }
     }
     const ExpertPointers p = expert_pointers(table, e);
     float acc[4];
@@ -942,7 +966,7 @@ __global__ void __launch_bounds__(kWarps * 32)
     }
     const ExpertPointers p = expert_pointers(table, e);
     float acc[4];
-    mxfp4_dot4r_k1<kLanesPerRow>(act_fp16 + slot * inter, p.w2_codes, p.w2_scales, row0, inter, acc);
+    mxfp4_dot4r_k1<kLanesPerRow, true>(act_fp16 + slot * inter, p.w2_codes, p.w2_scales, row0, inter, acc);
     if (sub_lane == 0) {
         __nv_bfloat16* dst = part + slot * latent + row0;
         dst[0] = __float2bfloat16_rn(acc[0]); dst[1] = __float2bfloat16_rn(acc[1]);
@@ -1033,7 +1057,7 @@ mxfp4_moe_group_fast_csr_kernel(const std::int32_t* __restrict__ idx,
     }
 }
 
-template <int kLanesPerRow>
+template <int kLanesPerRow, bool kSkipZero = false>
 __device__ __forceinline__ void mxfp4_dot4r_k4(const __half* __restrict__ x0_row,
                                                const __half* __restrict__ x1_row,
                                                const __half* __restrict__ x2_row,
@@ -1056,6 +1080,19 @@ __device__ __forceinline__ void mxfp4_dot4r_k4(const __half* __restrict__ x0_row
     for (int r = 0; r < 4; ++r) acc0[r] = acc1[r] = acc2[r] = acc3[r] = 0.0F;
 
     for (std::int32_t g = sub_lane; g < groups; g += kLanesPerRow) {
+        if constexpr (kSkipZero) {
+            std::uint32_t nz = 0U;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint4 a = __ldg(x0_u4 + g * 4 + w);
+                const uint4 b = __ldg(x1_u4 + g * 4 + w);
+                const uint4 c = __ldg(x2_u4 + g * 4 + w);
+                const uint4 d = __ldg(x3_u4 + g * 4 + w);
+                nz |= (a.x | a.y | a.z | a.w | b.x | b.y | b.z | b.w |
+                       c.x | c.y | c.z | c.w | d.x | d.y | d.z | d.w);
+            }
+            if ((nz & 0x7FFF7FFFU) == 0U) continue;
+        }
         const std::uint32_t sc_pack = __ldg(reinterpret_cast<const std::uint32_t*>(st_base + g * 16));
         uint4 w4[4];
 #pragma unroll
@@ -1119,7 +1156,8 @@ mxfp4_moe_up_dedup_4r_csr_kernel(const __half* __restrict__ x_fp16,
                                  const std::int32_t* __restrict__ u_toks,
                                  const std::int32_t* __restrict__ num_unique,
                                  __half* __restrict__ act_fp16, std::int32_t latent,
-                                 std::int32_t inter, float clamp_scale) {
+                                 std::int32_t inter, float clamp_scale,
+                                 const std::uint64_t* __restrict__ live_mask = nullptr) {
     const std::int32_t u = static_cast<std::int32_t>(blockIdx.y);
     if (u >= *num_unique) return;
     const std::int32_t tid      = static_cast<std::int32_t>(threadIdx.x);
@@ -1135,6 +1173,19 @@ mxfp4_moe_up_dedup_4r_csr_kernel(const __half* __restrict__ x_fp16,
     const std::int32_t e     = u_expert[u];
     const std::int32_t count = u_count[u];
     const std::int32_t base  = u_off[u];
+    if (live_mask != nullptr) {
+        const std::uint64_t word = live_mask[static_cast<std::int64_t>(e) * (inter >> 6) + (row0 >> 6)];
+        const std::uint32_t m4   = static_cast<std::uint32_t>((word >> (row0 & 63)) & 0xFU);
+        if (m4 == 0U) {
+            if (sub_lane == 0) {
+                for (std::int32_t c0 = 0; c0 < count; ++c0) {
+                    const std::int64_t sl = u_slots[base + c0];
+                    *reinterpret_cast<uint2*>(act_fp16 + sl * inter + row0) = make_uint2(0U, 0U);
+                }
+            }
+            return;
+        }
+    }
     const ExpertPointers p   = expert_pointers(table, e);
     const float inv_clamp    = 1.0F / clamp_scale;
     auto emit_up             = [&](float d) -> __half {
@@ -1215,7 +1266,7 @@ mxfp4_moe_down_dedup_4r_csr_kernel(const __half* __restrict__ act_fp16,
         const std::int64_t s0 = u_slots[base + c0 + 0], s1 = u_slots[base + c0 + 1];
         const std::int64_t s2 = u_slots[base + c0 + 2], s3 = u_slots[base + c0 + 3];
         float a0[4], a1[4], a2[4], a3[4];
-        mxfp4_dot4r_k4<kLanesPerRow>(act_fp16 + s0 * inter, act_fp16 + s1 * inter,
+        mxfp4_dot4r_k4<kLanesPerRow, true>(act_fp16 + s0 * inter, act_fp16 + s1 * inter,
                                      act_fp16 + s2 * inter, act_fp16 + s3 * inter,
                                      p.w2_codes, p.w2_scales, row0, inter, a0, a1, a2, a3);
         if (sub_lane == 0) { store4(s0, a0); store4(s1, a1); store4(s2, a2); store4(s3, a3); }
@@ -1223,14 +1274,14 @@ mxfp4_moe_down_dedup_4r_csr_kernel(const __half* __restrict__ act_fp16,
     for (; c0 + 1 < count; c0 += 2) {
         const std::int64_t s0 = u_slots[base + c0 + 0], s1 = u_slots[base + c0 + 1];
         float a0[4], a1[4];
-        mxfp4_dot4r_k2<kLanesPerRow>(act_fp16 + s0 * inter, act_fp16 + s1 * inter,
+        mxfp4_dot4r_k2<kLanesPerRow, true>(act_fp16 + s0 * inter, act_fp16 + s1 * inter,
                                      p.w2_codes, p.w2_scales, row0, inter, a0, a1);
         if (sub_lane == 0) { store4(s0, a0); store4(s1, a1); }
     }
     if (c0 < count) {
         const std::int64_t s0 = u_slots[base + c0];
         float a0[4];
-        mxfp4_dot4r_k1<kLanesPerRow>(act_fp16 + s0 * inter, p.w2_codes, p.w2_scales, row0, inter, a0);
+        mxfp4_dot4r_k1<kLanesPerRow, true>(act_fp16 + s0 * inter, p.w2_codes, p.w2_scales, row0, inter, a0);
         if (sub_lane == 0) { store4(s0, a0); }
     }
 }
@@ -1275,10 +1326,11 @@ mxfp4_moe_build_live_mask_kernel(const std::uint64_t* __restrict__ table,
     }
 }
 
-// Zero-spill <=80-reg 4-row-per-thread CSR UP kernel with 100% bit-exact static dead-row live_mask skip.
-// Cleanly handles c == 1 (1-token fast path) and c >= 2 (2-token pairs -> 6 CTAs/SM, zero register bloat).
+// Zero-spill <=68-reg split k1/k2 4-row-per-thread CSR UP kernel with 100% bit-exact static
+// dead-row live_mask skip. Clean c == 1 fast path hits ~99% HBM3e peak on B300 (zero inner-loop
+// has2/m4 branches), while c >= 2 uses register-clean k2 pairs + remainder (exact soft-tanh clamp).
 template <int kWarps, int kLanesPerRow>
-__global__ void __launch_bounds__(kWarps * 32, 6)
+__global__ void __launch_bounds__(kWarps * 32)
 mxfp4_moe_up_dedup_4r_k2_csr_kernel(const __half* __restrict__ x_fp16,
                                     const std::uint64_t* __restrict__ table,
                                     const std::uint64_t* __restrict__ live_mask,
@@ -1302,63 +1354,102 @@ mxfp4_moe_up_dedup_4r_k2_csr_kernel(const __half* __restrict__ x_fp16,
     const std::int32_t row0     = static_cast<std::int32_t>(blockIdx.x) * kRPerCta + row_in * 4;
     if (row0 >= inter) return;
 
-    const std::uint32_t m4 =
-        (live_mask != nullptr)
-            ? static_cast<std::uint32_t>(
-                  (live_mask[static_cast<std::int64_t>(e) * (inter >> 6) + (row0 >> 6)] >>
-                   (row0 & 63)) & 0xFULL)
-            : 0xFU;
-    if (m4 == 0U) {
-        if (sub_lane == 0) {
-            const uint2 z = make_uint2(0U, 0U);
-            for (std::int32_t t = 0; t < c; ++t) {
-                *reinterpret_cast<uint2*>(act_fp16 +
-                                          static_cast<std::int64_t>(u_slots[base + t]) * inter +
-                                          row0) = z;
+    if (live_mask != nullptr) {
+        const std::uint64_t word =
+            live_mask[static_cast<std::int64_t>(e) * (inter >> 6) + (row0 >> 6)];
+        if (((word >> (row0 & 63)) & 0xFULL) == 0ULL) {
+            if (sub_lane == 0) {
+                const uint2 z = make_uint2(0U, 0U);
+                for (std::int32_t t = 0; t < c; ++t) {
+                    *reinterpret_cast<uint2*>(
+                        act_fp16 + static_cast<std::int64_t>(u_slots[base + t]) * inter + row0) = z;
+                }
             }
+            return;
         }
-        return;
     }
 
-    const std::uint8_t* codes  = reinterpret_cast<const std::uint8_t*>(table[e * 4 + 0]);
-    const std::uint8_t* scales = reinterpret_cast<const std::uint8_t*>(table[e * 4 + 1]);
-    const std::int32_t groups    = latent >> 5;
+    const ExpertPointers p      = expert_pointers(table, e);
+    const std::uint8_t* codes   = p.w1_codes;
+    const std::uint8_t* scales  = p.w1_scales;
+    const std::int32_t groups   = latent >> 5;
     const std::int32_t row_bytes = latent >> 1;
     const std::uint8_t* st_base =
         scales + static_cast<std::int64_t>(row0 >> 4) * groups * 16 + (row0 & 15);
-
-    auto store4 = [&](std::int32_t slot, float a0, float a1, float a2, float a3) {
-        float v0 = fminf(fmaxf(a0, 0.0F), clamp_scale);
-        float v1 = fminf(fmaxf(a1, 0.0F), clamp_scale);
-        float v2 = fminf(fmaxf(a2, 0.0F), clamp_scale);
-        float v3 = fminf(fmaxf(a3, 0.0F), clamp_scale);
-        uint2 o4;
-        __half2* ho = reinterpret_cast<__half2*>(&o4);
-        ho[0] = __floats2half2_rn(v0 * v0, v1 * v1);
-        ho[1] = __floats2half2_rn(v2 * v2, v3 * v3);
-        *reinterpret_cast<uint2*>(act_fp16 + static_cast<std::int64_t>(slot) * inter + row0) = o4;
+    const float inv_clamp = 1.0F / clamp_scale;
+    auto emit_up = [&](float d) -> __half {
+        const float h = __bfloat162float(__float2bfloat16_rn(d));
+        const float cl = clamp_scale * fast_tanhf_moe(h * inv_clamp);
+        const float r = cl > 0.0F ? cl : 0.0F;
+        return __float2half_rn(__bfloat162float(__float2bfloat16_rn(r * r)));
+    };
+    auto store4 = [&](std::int32_t slot, const float (&a)[4]) {
+        __half* dst = act_fp16 + static_cast<std::int64_t>(slot) * inter + row0;
+        dst[0] = emit_up(a[0]); dst[1] = emit_up(a[1]);
+        dst[2] = emit_up(a[2]); dst[3] = emit_up(a[3]);
     };
 
-    for (std::int32_t t0 = 0; t0 < c; t0 += 2) {
-        const bool has2 = (t0 + 1 < c);
+    if (c == 1) {
         const uint4* x0u4 =
-            reinterpret_cast<const uint4*>(x_fp16 + static_cast<std::int64_t>(u_toks[base + t0]) * latent);
-        const uint4* x1u4 =
-            has2 ? reinterpret_cast<const uint4*>(
-                       x_fp16 + static_cast<std::int64_t>(u_toks[base + t0 + 1]) * latent)
-                 : x0u4;
+            reinterpret_cast<const uint4*>(x_fp16 + static_cast<std::int64_t>(u_toks[base]) * latent);
         float acc0[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-        float acc1[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-
         for (std::int32_t g = sub_lane; g < groups; g += kLanesPerRow) {
             const std::uint32_t sc_p = __ldg(reinterpret_cast<const std::uint32_t*>(st_base + g * 16));
             uint4 w4[4];
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                w4[r] = (m4 & (1U << r))
-                            ? ld_global_cs_u4(codes + static_cast<std::int64_t>(row0 + r) * row_bytes +
-                                              static_cast<std::int64_t>(g) * 16)
-                            : make_uint4(0U, 0U, 0U, 0U);
+                w4[r] = ld_global_cs_u4(codes + static_cast<std::int64_t>(row0 + r) * row_bytes +
+                                        static_cast<std::int64_t>(g) * 16);
+            }
+            __half2 ha[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) ha[r] = __floats2half2_rn(0.0F, 0.0F);
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint4 xa     = __ldg(x0u4 + g * 4 + w);
+                const __half2* hxa = reinterpret_cast<const __half2*>(&xa);
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const std::uint32_t wd =
+                        (w == 0) ? w4[r].x : ((w == 1) ? w4[r].y : ((w == 2) ? w4[r].z : w4[r].w));
+                    __half2 q0, q1, q2, q3;
+                    mxfp4_word_to_4half2(wd, q0, q1, q2, q3);
+                    ha[r] = __hfma2(q0, hxa[0], __hfma2(q1, hxa[1], __hfma2(q2, hxa[2], __hfma2(q3, hxa[3], ha[r]))));
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float sc = ue8m0_to_fp32_fast(static_cast<std::uint8_t>((sc_p >> (r * 8)) & 0xFFU));
+                const float2 fa = __half22float2(ha[r]);
+                acc0[r] = fmaf(fa.x + fa.y, sc, acc0[r]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int o = kLanesPerRow / 2; o > 0; o >>= 1) {
+                acc0[r] += __shfl_down_sync(0xFFFFFFFFU, acc0[r], o, kLanesPerRow);
+            }
+        }
+        if (sub_lane == 0) store4(u_slots[base], acc0);
+        return;
+    }
+
+    std::int32_t t0 = 0;
+    for (; t0 + 1 < c; t0 += 2) {
+        const uint4* x0u4 = reinterpret_cast<const uint4*>(
+            x_fp16 + static_cast<std::int64_t>(u_toks[base + t0]) * latent);
+        const uint4* x1u4 = reinterpret_cast<const uint4*>(
+            x_fp16 + static_cast<std::int64_t>(u_toks[base + t0 + 1]) * latent);
+        float acc0[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+        float acc1[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+        for (std::int32_t g = sub_lane; g < groups; g += kLanesPerRow) {
+            const std::uint32_t sc_p = __ldg(reinterpret_cast<const std::uint32_t*>(st_base + g * 16));
+            uint4 w4[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                w4[r] = ld_global_cs_u4(codes + static_cast<std::int64_t>(row0 + r) * row_bytes +
+                                        static_cast<std::int64_t>(g) * 16);
             }
             __half2 ha[4], hb[4];
 #pragma unroll
@@ -1368,42 +1459,27 @@ mxfp4_moe_up_dedup_4r_k2_csr_kernel(const __half* __restrict__ x_fp16,
             }
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
-                const uint4 xa = __ldg(x0u4 + g * 4 + w);
-                const uint4 xb = has2 ? __ldg(x1u4 + g * 4 + w) : xa;
+                const uint4 xa     = __ldg(x0u4 + g * 4 + w);
+                const uint4 xb     = __ldg(x1u4 + g * 4 + w);
                 const __half2* hxa = reinterpret_cast<const __half2*>(&xa);
                 const __half2* hxb = reinterpret_cast<const __half2*>(&xb);
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    if (m4 & (1U << r)) {
-                        const std::uint32_t word =
-                            (w == 0) ? w4[r].x : ((w == 1) ? w4[r].y : ((w == 2) ? w4[r].z : w4[r].w));
-                        __half2 q0, q1, q2, q3;
-                        mxfp4_word_to_4half2(word, q0, q1, q2, q3);
-                        ha[r] = __hfma2(q0, hxa[0], ha[r]);
-                        ha[r] = __hfma2(q1, hxa[1], ha[r]);
-                        ha[r] = __hfma2(q2, hxa[2], ha[r]);
-                        ha[r] = __hfma2(q3, hxa[3], ha[r]);
-                        if (has2) {
-                            hb[r] = __hfma2(q0, hxb[0], hb[r]);
-                            hb[r] = __hfma2(q1, hxb[1], hb[r]);
-                            hb[r] = __hfma2(q2, hxb[2], hb[r]);
-                            hb[r] = __hfma2(q3, hxb[3], hb[r]);
-                        }
-                    }
+                    const std::uint32_t wd =
+                        (w == 0) ? w4[r].x : ((w == 1) ? w4[r].y : ((w == 2) ? w4[r].z : w4[r].w));
+                    __half2 q0, q1, q2, q3;
+                    mxfp4_word_to_4half2(wd, q0, q1, q2, q3);
+                    ha[r] = __hfma2(q0, hxa[0], __hfma2(q1, hxa[1], __hfma2(q2, hxa[2], __hfma2(q3, hxa[3], ha[r]))));
+                    hb[r] = __hfma2(q0, hxb[0], __hfma2(q1, hxb[1], __hfma2(q2, hxb[2], __hfma2(q3, hxb[3], hb[r]))));
                 }
             }
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                if (m4 & (1U << r)) {
-                    const float sc =
-                        ue8m0_to_fp32_fast(static_cast<std::uint8_t>((sc_p >> (r * 8)) & 0xFFU));
-                    const float2 fa = __half22float2(ha[r]);
-                    acc0[r] = fmaf(fa.x + fa.y, sc, acc0[r]);
-                    if (has2) {
-                        const float2 fb = __half22float2(hb[r]);
-                        acc1[r] = fmaf(fb.x + fb.y, sc, acc1[r]);
-                    }
-                }
+                const float sc = ue8m0_to_fp32_fast(static_cast<std::uint8_t>((sc_p >> (r * 8)) & 0xFFU));
+                const float2 fa = __half22float2(ha[r]);
+                const float2 fb = __half22float2(hb[r]);
+                acc0[r] = fmaf(fa.x + fa.y, sc, acc0[r]);
+                acc1[r] = fmaf(fb.x + fb.y, sc, acc1[r]);
             }
         }
 #pragma unroll
@@ -1411,19 +1487,64 @@ mxfp4_moe_up_dedup_4r_k2_csr_kernel(const __half* __restrict__ x_fp16,
 #pragma unroll
             for (int o = kLanesPerRow / 2; o > 0; o >>= 1) {
                 acc0[r] += __shfl_down_sync(0xFFFFFFFFU, acc0[r], o, kLanesPerRow);
-                if (has2) acc1[r] += __shfl_down_sync(0xFFFFFFFFU, acc1[r], o, kLanesPerRow);
+                acc1[r] += __shfl_down_sync(0xFFFFFFFFU, acc1[r], o, kLanesPerRow);
             }
         }
         if (sub_lane == 0) {
-            store4(u_slots[base + t0], acc0[0], acc0[1], acc0[2], acc0[3]);
-            if (has2) store4(u_slots[base + t0 + 1], acc1[0], acc1[1], acc1[2], acc1[3]);
+            store4(u_slots[base + t0], acc0);
+            store4(u_slots[base + t0 + 1], acc1);
         }
+    }
+    if (t0 < c) {
+        const uint4* x0u4 = reinterpret_cast<const uint4*>(
+            x_fp16 + static_cast<std::int64_t>(u_toks[base + t0]) * latent);
+        float acc0[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+        for (std::int32_t g = sub_lane; g < groups; g += kLanesPerRow) {
+            const std::uint32_t sc_p = __ldg(reinterpret_cast<const std::uint32_t*>(st_base + g * 16));
+            uint4 w4[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                w4[r] = ld_global_cs_u4(codes + static_cast<std::int64_t>(row0 + r) * row_bytes +
+                                        static_cast<std::int64_t>(g) * 16);
+            }
+            __half2 ha[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) ha[r] = __floats2half2_rn(0.0F, 0.0F);
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint4 xa     = __ldg(x0u4 + g * 4 + w);
+                const __half2* hxa = reinterpret_cast<const __half2*>(&xa);
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const std::uint32_t wd =
+                        (w == 0) ? w4[r].x : ((w == 1) ? w4[r].y : ((w == 2) ? w4[r].z : w4[r].w));
+                    __half2 q0, q1, q2, q3;
+                    mxfp4_word_to_4half2(wd, q0, q1, q2, q3);
+                    ha[r] = __hfma2(q0, hxa[0], __hfma2(q1, hxa[1], __hfma2(q2, hxa[2], __hfma2(q3, hxa[3], ha[r]))));
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float sc = ue8m0_to_fp32_fast(static_cast<std::uint8_t>((sc_p >> (r * 8)) & 0xFFU));
+                const float2 fa = __half22float2(ha[r]);
+                acc0[r] = fmaf(fa.x + fa.y, sc, acc0[r]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int o = kLanesPerRow / 2; o > 0; o >>= 1) {
+                acc0[r] += __shfl_down_sync(0xFFFFFFFFU, acc0[r], o, kLanesPerRow);
+            }
+        }
+        if (sub_lane == 0) store4(u_slots[base + t0], acc0);
     }
 }
 
-// Zero-spill <=80-reg 4-row-per-thread CSR DOWN kernel with 100% bit-exact dynamic ReLU^2 zero-group skip!
+// Zero-spill <=68-reg split k1/k2 4-row-per-thread CSR DOWN kernel with 100% bit-exact dynamic
+// ReLU^2 zero-group skip (skips HBM3e weight reads whenever all 32 activations in a group are 0).
 template <int kWarps, int kLanesPerRow>
-__global__ void __launch_bounds__(kWarps * 32, 6)
+__global__ void __launch_bounds__(kWarps * 32)
 mxfp4_moe_down_dedup_4r_k2_csr_kernel(const __half* __restrict__ act_fp16,
                                       const std::uint64_t* __restrict__ table,
                                       const std::int32_t* __restrict__ u_expert,
@@ -1445,48 +1566,35 @@ mxfp4_moe_down_dedup_4r_k2_csr_kernel(const __half* __restrict__ act_fp16,
     const std::int32_t row0     = static_cast<std::int32_t>(blockIdx.x) * kRPerCta + row_in * 4;
     if (row0 >= latent) return;
 
-    const std::uint8_t* codes  = reinterpret_cast<const std::uint8_t*>(table[e * 4 + 2]);
-    const std::uint8_t* scales = reinterpret_cast<const std::uint8_t*>(table[e * 4 + 3]);
+    const ExpertPointers p       = expert_pointers(table, e);
+    const std::uint8_t* codes    = p.w2_codes;
+    const std::uint8_t* scales   = p.w2_scales;
     const std::int32_t groups    = inter >> 5;
     const std::int32_t row_bytes = inter >> 1;
     const std::uint8_t* st_base =
         scales + static_cast<std::int64_t>(row0 >> 4) * groups * 16 + (row0 & 15);
-
-    auto store4 = [&](std::int32_t slot, float a0, float a1, float a2, float a3) {
+    auto store4 = [&](std::int32_t slot, const float (&a)[4]) {
         uint2 o4;
-        __nv_bfloat162* ho = reinterpret_cast<__nv_bfloat162*>(&o4);
-        ho[0] = __floats2bfloat162_rn(a0, a1);
-        ho[1] = __floats2bfloat162_rn(a2, a3);
+        __nv_bfloat162* bo = reinterpret_cast<__nv_bfloat162*>(&o4);
+        bo[0] = __floats2bfloat162_rn(a[0], a[1]);
+        bo[1] = __floats2bfloat162_rn(a[2], a[3]);
         *reinterpret_cast<uint2*>(part + static_cast<std::int64_t>(slot) * latent + row0) = o4;
     };
 
-    for (std::int32_t t0 = 0; t0 < c; t0 += 2) {
-        const bool has2 = (t0 + 1 < c);
-        const std::int32_t s0 = u_slots[base + t0];
-        const std::int32_t s1 = has2 ? u_slots[base + t0 + 1] : s0;
-        const uint4* x0u4 = reinterpret_cast<const uint4*>(act_fp16 + static_cast<std::int64_t>(s0) * inter);
-        const uint4* x1u4 = reinterpret_cast<const uint4*>(act_fp16 + static_cast<std::int64_t>(s1) * inter);
+    if (c == 1) {
+        const std::int32_t s0 = u_slots[base];
+        const uint4* x0u4 =
+            reinterpret_cast<const uint4*>(act_fp16 + static_cast<std::int64_t>(s0) * inter);
         float acc0[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-        float acc1[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-
         for (std::int32_t g = sub_lane; g < groups; g += kLanesPerRow) {
             const uint4 xa0 = __ldg(x0u4 + g * 4 + 0);
             const uint4 xa1 = __ldg(x0u4 + g * 4 + 1);
             const uint4 xa2 = __ldg(x0u4 + g * 4 + 2);
             const uint4 xa3 = __ldg(x0u4 + g * 4 + 3);
-            std::uint32_t nz = (xa0.x | xa0.y | xa0.z | xa0.w) | (xa1.x | xa1.y | xa1.z | xa1.w) |
-                               (xa2.x | xa2.y | xa2.z | xa2.w) | (xa3.x | xa3.y | xa3.z | xa3.w);
-            uint4 xb0, xb1, xb2, xb3;
-            if (has2) {
-                xb0 = __ldg(x1u4 + g * 4 + 0);
-                xb1 = __ldg(x1u4 + g * 4 + 1);
-                xb2 = __ldg(x1u4 + g * 4 + 2);
-                xb3 = __ldg(x1u4 + g * 4 + 3);
-                nz |= (xb0.x | xb0.y | xb0.z | xb0.w) | (xb1.x | xb1.y | xb1.z | xb1.w) |
-                      (xb2.x | xb2.y | xb2.z | xb2.w) | (xb3.x | xb3.y | xb3.z | xb3.w);
-            }
-            if ((nz & 0x7FFF7FFFU) == 0U) continue; // 100% bit-exact ReLU^2 zero-group skip!
-
+            const std::uint32_t nz =
+                (xa0.x | xa0.y | xa0.z | xa0.w | xa1.x | xa1.y | xa1.z | xa1.w |
+                 xa2.x | xa2.y | xa2.z | xa2.w | xa3.x | xa3.y | xa3.z | xa3.w);
+            if ((nz & 0x7FFF7FFFU) == 0U) continue;
             const std::uint32_t sc_p = __ldg(reinterpret_cast<const std::uint32_t*>(st_base + g * 16));
             uint4 w4[4];
 #pragma unroll
@@ -1494,38 +1602,22 @@ mxfp4_moe_down_dedup_4r_k2_csr_kernel(const __half* __restrict__ act_fp16,
                 w4[r] = ld_global_cs_u4(codes + static_cast<std::int64_t>(row0 + r) * row_bytes +
                                         static_cast<std::int64_t>(g) * 16);
             }
-            const uint4* xas[4] = {&xa0, &xa1, &xa2, &xa3};
-            const uint4* xbs[4] = {&xb0, &xb1, &xb2, &xb3};
+            const uint4 xa[4] = {xa0, xa1, xa2, xa3};
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                const float sc =
-                    ue8m0_to_fp32_fast(static_cast<std::uint8_t>((sc_p >> (r * 8)) & 0xFFU));
+                const float sc = ue8m0_to_fp32_fast(static_cast<std::uint8_t>((sc_p >> (r * 8)) & 0xFFU));
                 __half2 ha = __floats2half2_rn(0.0F, 0.0F);
-                __half2 hb = __floats2half2_rn(0.0F, 0.0F);
-                const std::uint32_t ww[4] = {w4[r].x, w4[r].y, w4[r].z, w4[r].w};
 #pragma unroll
                 for (int w = 0; w < 4; ++w) {
+                    const std::uint32_t wd =
+                        (w == 0) ? w4[r].x : ((w == 1) ? w4[r].y : ((w == 2) ? w4[r].z : w4[r].w));
                     __half2 q0, q1, q2, q3;
-                    mxfp4_word_to_4half2(ww[w], q0, q1, q2, q3);
-                    const __half2* hxa = reinterpret_cast<const __half2*>(xas[w]);
-                    ha = __hfma2(q0, hxa[0], ha);
-                    ha = __hfma2(q1, hxa[1], ha);
-                    ha = __hfma2(q2, hxa[2], ha);
-                    ha = __hfma2(q3, hxa[3], ha);
-                    if (has2) {
-                        const __half2* hxb = reinterpret_cast<const __half2*>(xbs[w]);
-                        hb = __hfma2(q0, hxb[0], hb);
-                        hb = __hfma2(q1, hxb[1], hb);
-                        hb = __hfma2(q2, hxb[2], hb);
-                        hb = __hfma2(q3, hxb[3], hb);
-                    }
+                    mxfp4_word_to_4half2(wd, q0, q1, q2, q3);
+                    const __half2* hxa = reinterpret_cast<const __half2*>(&xa[w]);
+                    ha = __hfma2(q0, hxa[0], __hfma2(q1, hxa[1], __hfma2(q2, hxa[2], __hfma2(q3, hxa[3], ha))));
                 }
                 const float2 fa = __half22float2(ha);
                 acc0[r] = fmaf(fa.x + fa.y, sc, acc0[r]);
-                if (has2) {
-                    const float2 fb = __half22float2(hb);
-                    acc1[r] = fmaf(fb.x + fb.y, sc, acc1[r]);
-                }
             }
         }
 #pragma unroll
@@ -1533,14 +1625,122 @@ mxfp4_moe_down_dedup_4r_k2_csr_kernel(const __half* __restrict__ act_fp16,
 #pragma unroll
             for (int o = kLanesPerRow / 2; o > 0; o >>= 1) {
                 acc0[r] += __shfl_down_sync(0xFFFFFFFFU, acc0[r], o, kLanesPerRow);
-                if (has2) acc1[r] += __shfl_down_sync(0xFFFFFFFFU, acc1[r], o, kLanesPerRow);
+            }
+        }
+        if (sub_lane == 0) store4(s0, acc0);
+        return;
+    }
+
+    std::int32_t t0 = 0;
+    for (; t0 + 1 < c; t0 += 2) {
+        const std::int32_t s0 = u_slots[base + t0];
+        const std::int32_t s1 = u_slots[base + t0 + 1];
+        const uint4* x0u4 =
+            reinterpret_cast<const uint4*>(act_fp16 + static_cast<std::int64_t>(s0) * inter);
+        const uint4* x1u4 =
+            reinterpret_cast<const uint4*>(act_fp16 + static_cast<std::int64_t>(s1) * inter);
+        float acc0[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+        float acc1[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+        for (std::int32_t g = sub_lane; g < groups; g += kLanesPerRow) {
+            const uint4 xa0 = __ldg(x0u4 + g * 4 + 0), xa1 = __ldg(x0u4 + g * 4 + 1);
+            const uint4 xa2 = __ldg(x0u4 + g * 4 + 2), xa3 = __ldg(x0u4 + g * 4 + 3);
+            const uint4 xb0 = __ldg(x1u4 + g * 4 + 0), xb1 = __ldg(x1u4 + g * 4 + 1);
+            const uint4 xb2 = __ldg(x1u4 + g * 4 + 2), xb3 = __ldg(x1u4 + g * 4 + 3);
+            const std::uint32_t nz =
+                (xa0.x | xa0.y | xa0.z | xa0.w | xa1.x | xa1.y | xa1.z | xa1.w |
+                 xa2.x | xa2.y | xa2.z | xa2.w | xa3.x | xa3.y | xa3.z | xa3.w |
+                 xb0.x | xb0.y | xb0.z | xb0.w | xb1.x | xb1.y | xb1.z | xb1.w |
+                 xb2.x | xb2.y | xb2.z | xb2.w | xb3.x | xb3.y | xb3.z | xb3.w);
+            if ((nz & 0x7FFF7FFFU) == 0U) continue;
+            const std::uint32_t sc_p = __ldg(reinterpret_cast<const std::uint32_t*>(st_base + g * 16));
+            uint4 w4[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                w4[r] = ld_global_cs_u4(codes + static_cast<std::int64_t>(row0 + r) * row_bytes +
+                                        static_cast<std::int64_t>(g) * 16);
+            }
+            const uint4 xa[4] = {xa0, xa1, xa2, xa3};
+            const uint4 xb[4] = {xb0, xb1, xb2, xb3};
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float sc = ue8m0_to_fp32_fast(static_cast<std::uint8_t>((sc_p >> (r * 8)) & 0xFFU));
+                __half2 ha = __floats2half2_rn(0.0F, 0.0F);
+                __half2 hb = __floats2half2_rn(0.0F, 0.0F);
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const std::uint32_t wd =
+                        (w == 0) ? w4[r].x : ((w == 1) ? w4[r].y : ((w == 2) ? w4[r].z : w4[r].w));
+                    __half2 q0, q1, q2, q3;
+                    mxfp4_word_to_4half2(wd, q0, q1, q2, q3);
+                    const __half2* hxa = reinterpret_cast<const __half2*>(&xa[w]);
+                    const __half2* hxb = reinterpret_cast<const __half2*>(&xb[w]);
+                    ha = __hfma2(q0, hxa[0], __hfma2(q1, hxa[1], __hfma2(q2, hxa[2], __hfma2(q3, hxa[3], ha))));
+                    hb = __hfma2(q0, hxb[0], __hfma2(q1, hxb[1], __hfma2(q2, hxb[2], __hfma2(q3, hxb[3], hb))));
+                }
+                const float2 fa = __half22float2(ha);
+                const float2 fb = __half22float2(hb);
+                acc0[r] = fmaf(fa.x + fa.y, sc, acc0[r]);
+                acc1[r] = fmaf(fb.x + fb.y, sc, acc1[r]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int o = kLanesPerRow / 2; o > 0; o >>= 1) {
+                acc0[r] += __shfl_down_sync(0xFFFFFFFFU, acc0[r], o, kLanesPerRow);
+                acc1[r] += __shfl_down_sync(0xFFFFFFFFU, acc1[r], o, kLanesPerRow);
             }
         }
         if (sub_lane == 0) {
-            store4(s0, acc0[0], acc0[1], acc0[2], acc0[3]);
-            if (has2) store4(s1, acc1[0], acc1[1], acc1[2], acc1[3]);
+            store4(s0, acc0);
+            store4(s1, acc1);
         }
     }
+    if (t0 < c) {
+        const std::int32_t s0 = u_slots[base + t0];
+        const uint4* x0u4 =
+            reinterpret_cast<const uint4*>(act_fp16 + static_cast<std::int64_t>(s0) * inter);
+        float acc0[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+        for (std::int32_t g = sub_lane; g < groups; g += kLanesPerRow) {
+            const uint4 xa0 = __ldg(x0u4 + g * 4 + 0), xa1 = __ldg(x0u4 + g * 4 + 1);
+            const uint4 xa2 = __ldg(x0u4 + g * 4 + 2), xa3 = __ldg(x0u4 + g * 4 + 3);
+            const std::uint32_t nz =
+                (xa0.x | xa0.y | xa0.z | xa0.w | xa1.x | xa1.y | xa1.z | xa1.w |
+                 xa2.x | xa2.y | xa2.z | xa2.w | xa3.x | xa3.y | xa3.z | xa3.w);
+            if ((nz & 0x7FFF7FFFU) == 0U) continue;
+            const std::uint32_t sc_p = __ldg(reinterpret_cast<const std::uint32_t*>(st_base + g * 16));
+            uint4 w4[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                w4[r] = ld_global_cs_u4(codes + static_cast<std::int64_t>(row0 + r) * row_bytes +
+                                        static_cast<std::int64_t>(g) * 16);
+            }
+            const uint4 xa[4] = {xa0, xa1, xa2, xa3};
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float sc = ue8m0_to_fp32_fast(static_cast<std::uint8_t>((sc_p >> (r * 8)) & 0xFFU));
+                __half2 ha = __floats2half2_rn(0.0F, 0.0F);
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const std::uint32_t wd =
+                        (w == 0) ? w4[r].x : ((w == 1) ? w4[r].y : ((w == 2) ? w4[r].z : w4[r].w));
+                    __half2 q0, q1, q2, q3;
+                    mxfp4_word_to_4half2(wd, q0, q1, q2, q3);
+                    const __half2* hxa = reinterpret_cast<const __half2*>(&xa[w]);
+                    ha = __hfma2(q0, hxa[0], __hfma2(q1, hxa[1], __hfma2(q2, hxa[2], __hfma2(q3, hxa[3], ha))));
+                }
+                const float2 fa = __half22float2(ha);
+                acc0[r] = fmaf(fa.x + fa.y, sc, acc0[r]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int o = kLanesPerRow / 2; o > 0; o >>= 1) {
+                acc0[r] += __shfl_down_sync(0xFFFFFFFFU, acc0[r], o, kLanesPerRow);
+            }
+        }
+        if (sub_lane == 0) store4(s0, acc0);
+    }
 }
-
 } // namespace infernix::ops

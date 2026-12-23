@@ -11,6 +11,22 @@
 namespace infernix::ops::detail {
 namespace {
 
+inline std::int32_t pick_wy48_sub_tokens(const WorkspaceArena& ws, std::int32_t heads,
+                                         std::int32_t tokens) {
+    if (current_device_sm_count() <= 64) return 256;
+    const std::size_t avail = (ws.capacity() > ws.used()) ? (ws.capacity() - ws.used()) : 0;
+    for (const std::int32_t cand : {2048, 1024, 512}) {
+        if (cand > tokens + 47 && cand != 512) continue;
+        const std::int32_t nch =
+            (cand + gdp_wy48_detail::kChunkTokens - 1) / gdp_wy48_detail::kChunkTokens;
+        const std::size_t need = static_cast<std::size_t>(heads) * static_cast<std::size_t>(nch) *
+                                 sizeof(gdp_wy48_detail::Wy48ChunkEntry) + (16ULL << 20);
+        if (avail >= need) return cand;
+    }
+    return 256;
+}
+
+
 int gdp_wy48_mode() {
     // -1: disabled (INFERNIX_GDP_WY48=0), 0: default (enabled for T >= 128), 1: forced (T >= 16)
     static const int mode = [] {
@@ -219,7 +235,7 @@ void gdp_scan_native_launch(const GdpScanConfig& cfg, const Tensor& q_norm, cons
         (void)configured;
 
         // Sub-chunk at 256 tokens (~13.8 MiB for 24 heads < GB10 24 MiB L2; 384 CTAs = 8 waves).
-        constexpr std::int32_t kSubTokens = 256;
+        const std::int32_t kSubTokens = pick_wy48_sub_tokens(*workspace, cfg.heads, tokens);
         const auto* q_base     = static_cast<const float*>(q_norm.data);
         const auto* k_base     = static_cast<const float*>(k_norm.data);
         const auto* v_base     = static_cast<const __nv_bfloat16*>(v.data);
@@ -335,7 +351,7 @@ void gdp_prefill_fused_native_launch(const GdpScanConfig& cfg, const Tensor& qc,
     (void)configured;
 
     // 256 tokens -> ~13.8 MiB workspace for 24 heads (< GB10 24 MiB L2) & 384 CTAs = 8 waves.
-    constexpr std::int32_t kSubTokens = 256;
+    const std::int32_t kSubTokens = pick_wy48_sub_tokens(workspace, cfg.heads, tokens);
     const auto* qc_base  = static_cast<const __nv_bfloat16*>(qc.data);
     const auto* kc_base  = static_cast<const __nv_bfloat16*>(kc.data);
     const auto* v_base   = static_cast<const __nv_bfloat16*>(v.data);
@@ -444,7 +460,7 @@ void gdp_prefill_fused_conv_native_launch(const GdpScanConfig& cfg, const Tensor
     }();
     (void)configured;
 
-    constexpr std::int32_t kSubTokens = 256;
+    const std::int32_t kSubTokens = pick_wy48_sub_tokens(workspace, cfg.heads, tokens);
     const auto* q_base   = static_cast<const __nv_bfloat16*>(q_raw.data);
     const auto* k_base   = static_cast<const __nv_bfloat16*>(k_raw.data);
     const auto* v_base   = static_cast<const __nv_bfloat16*>(v_raw.data);

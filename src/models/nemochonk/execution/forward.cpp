@@ -517,11 +517,12 @@ void dsa_attention_params(const Config& c, const DsaParameters& dsa, const Index
     for (std::int32_t begin = 0; begin < tokens; ) {
         const std::int32_t n_est = position + begin + 1;
         const std::int64_t pool_mult = fast.qsa_blk8_pool ? 8LL : 1LL;
+        const std::int32_t max_chunk = (current_device_sm_count() > 64) ? 2048 : 256;
         const std::int32_t max_len_for_scores =
             need_indexer
                 ? static_cast<std::int32_t>(std::max<std::int64_t>(1, (kScoreCapFloats / n_est) * pool_mult))
-                : 256;
-        const std::int32_t chunk = std::clamp<std::int32_t>(max_len_for_scores, 1, 256);
+                : max_chunk;
+        const std::int32_t chunk = std::clamp<std::int32_t>(max_len_for_scores, 1, max_chunk);
         const std::int32_t len = std::min(chunk, tokens - begin);
         const std::int32_t n = position + begin + len;
         auto cscope = arena.scope();

@@ -113,6 +113,11 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
     const std::int32_t tokens          = x.ne[1];
     const std::int32_t total           = topk * tokens;
 
+    const std::uint64_t* live_mask_all =
+        (current_device_sm_count() > 64 && (inter % 64 == 0) && (latent % 32 == 0))
+            ? get_or_build_live_mask(table.data, experts, latent, inter, stream)
+            : nullptr;
+
     static const float s_draft_prune_top = parse_draft_prune_env();
     const float draft_prune_cutoff_top =
         (allow_draft_prune && s_draft_prune_top > 0.0F) ? (s_draft_prune_top * route_scale) : 0.0F;
@@ -151,17 +156,20 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
             static_cast<const __nv_bfloat16*>(x.data),
             static_cast<__half*>(x_fp16.data), xu4));
 
-        const std::uint64_t* live_mask =
-            get_or_build_live_mask(table.data, experts, latent, inter, stream);
-        constexpr std::int32_t kWUp = 4, kLUp = 16, kRUp = kWUp * (32 / kLUp) * 4;
+        constexpr std::int32_t kWUp = 4, kLUp = 8, kRUp = kWUp * (32 / kLUp) * 4;
         const pdl::LaunchConfig up_cfg{
             dim3(static_cast<std::uint32_t>((inter + kRUp - 1) / kRUp),
                  static_cast<std::uint32_t>(max_u)),
             dim3(kWUp * 32), 0, stream};
+        constexpr std::int32_t kWDn = 4, kLDn = 16, kRDn = kWDn * (32 / kLDn) * 4;
+        const pdl::LaunchConfig down_cfg{
+            dim3(static_cast<std::uint32_t>((latent + kRDn - 1) / kRDn),
+                 static_cast<std::uint32_t>(max_u)),
+            dim3(kWDn * 32), 0, stream};
         CUDA_CHECK(pdl::launch_with(
             pdl::Dependency::Serialized, up_cfg, mxfp4_moe_up_dedup_4r_k2_csr_kernel<kWUp, kLUp>,
             static_cast<const __half*>(x_fp16.data),
-            static_cast<const std::uint64_t*>(table.data), live_mask,
+            static_cast<const std::uint64_t*>(table.data), live_mask_all,
             static_cast<const std::int32_t*>(u_expert.data),
             static_cast<const std::int32_t*>(u_count.data),
             static_cast<const std::int32_t*>(u_off.data),
@@ -169,12 +177,6 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
             static_cast<const std::int32_t*>(u_toks.data),
             static_cast<const std::int32_t*>(num_unique.data),
             static_cast<__half*>(act.data), latent, inter, clamp_scale));
-
-        constexpr std::int32_t kWDn = 4, kLDn = 32, kRDn = kWDn * (32 / kLDn) * 4;
-        const pdl::LaunchConfig down_cfg{
-            dim3(static_cast<std::uint32_t>((latent + kRDn - 1) / kRDn),
-                 static_cast<std::uint32_t>(max_u)),
-            dim3(kWDn * 32), 0, stream};
         CUDA_CHECK(pdl::launch_with(
             pdl::Dependency::Serialized, down_cfg, mxfp4_moe_down_dedup_4r_k2_csr_kernel<kWDn, kLDn>,
             static_cast<const __half*>(act.data),
@@ -369,7 +371,7 @@ void mxfp4_moe_batch_launch(const Tensor& x, const Tensor& idx, const Tensor& wt
             pdl::Dependency::Serialized, up_cfg, mxfp4_moe_up_4r_t1_kernel<kWUp, kLUp>,
             static_cast<const __half*>(x_fp16.data), static_cast<const std::int32_t*>(idx.data),
             static_cast<const std::uint64_t*>(table.data), static_cast<__half*>(act.data),
-            experts, latent, inter, topk, clamp_scale));
+            experts, latent, inter, topk, clamp_scale, live_mask_all));
         constexpr std::int32_t kWDn = 4, kLDn = 32, kRDn = kWDn * (32 / kLDn) * 4;
         const pdl::LaunchConfig down_cfg{
             dim3(static_cast<std::uint32_t>((latent + kRDn - 1) / kRDn),
@@ -625,6 +627,10 @@ void mxfp4_moe_prefill_launch(const Tensor& x, const Tensor& idx, const Tensor& 
                 dim3(static_cast<std::uint32_t>(inter / mxfp4_tcg5_detail::kTileN),
                      static_cast<std::uint32_t>(max_tiles)),
                 dim3(mxfp4_tcg5_detail::kThreads), mxfp4_tcg5_detail::kSmemBytes, stream};
+            const std::uint64_t* prefill_live_mask =
+                ((inter % 64 == 0) && (latent % 32 == 0))
+                    ? get_or_build_live_mask(table.data, experts, latent, inter, stream)
+                    : nullptr;
             CUDA_CHECK(pdl::launch_with(
                 pdl::Dependency::Serialized, up_cfg, mxfp4_grouped_tcg5_kernel<true>,
                 tmapA_up, tmaps_w1, tmaps_s1, static_cast<const std::uint8_t*>(x_scales.data),
@@ -634,7 +640,8 @@ void mxfp4_moe_prefill_launch(const Tensor& x, const Tensor& idx, const Tensor& 
                 static_cast<const std::int32_t*>(total_tiles.data),
                 static_cast<std::uint8_t*>(act_codes.data),
                 static_cast<std::uint8_t*>(act_scales.data),
-                static_cast<__nv_bfloat16*>(nullptr), inter, latent, clamp_scale));
+                static_cast<__nv_bfloat16*>(nullptr), inter, latent, clamp_scale,
+                prefill_live_mask));
 
             const pdl::LaunchConfig down_cfg{
                 dim3(static_cast<std::uint32_t>(latent / mxfp4_tcg5_detail::kTileN),
@@ -649,7 +656,8 @@ void mxfp4_moe_prefill_launch(const Tensor& x, const Tensor& idx, const Tensor& 
                 static_cast<const std::int32_t*>(total_tiles.data),
                 static_cast<std::uint8_t*>(nullptr),
                 static_cast<std::uint8_t*>(nullptr),
-                static_cast<__nv_bfloat16*>(part.data), latent, inter, clamp_scale));
+                static_cast<__nv_bfloat16*>(part.data), latent, inter, clamp_scale,
+                prefill_live_mask));
         } else {
             Tensor act = arena.alloc(DType::BF16, {inter, total});
             const pdl::LaunchConfig up_cfg{

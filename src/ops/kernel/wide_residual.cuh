@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/pdl.cuh"
+
 // infernix::ops - NemoChonk wide-residual read+norm and write kernels.
 
 #include <cuda_bf16.h>
@@ -1689,6 +1691,7 @@ __global__ void __launch_bounds__(704, 2)
         }
         *reinterpret_cast<uint4*>(read_out2 + static_cast<std::int64_t>(t) * kH + i8) = out2;
     }
+    pdl::trigger_dependents();
 }
 
 } // namespace infernix::ops

@@ -215,7 +215,8 @@ mxfp4_grouped_tcg5_kernel(const __grid_constant__ CUtensorMap tmapA,
                           std::uint8_t* __restrict__ out_codes,
                           std::uint8_t* __restrict__ out_scales,
                           __nv_bfloat16* __restrict__ out_bf16,
-                          std::int32_t n_dim, std::int32_t k_dim, float clamp_scale) {
+                          std::int32_t n_dim, std::int32_t k_dim, float clamp_scale,
+                          const std::uint64_t* __restrict__ live_mask = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
     using namespace mxfp4_tcg5_detail;
 
@@ -229,6 +230,66 @@ mxfp4_grouped_tcg5_kernel(const __grid_constant__ CUtensorMap tmapA,
     const int n0   = static_cast<int>(blockIdx.x) * kTileN;
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
+
+    if constexpr (kIsUp) {
+        if (live_mask != nullptr && (n_dim & 255) == 0) {
+            const std::uint64_t* lm =
+                live_mask + static_cast<std::int64_t>(e) * (n_dim >> 6) + (n0 >> 6);
+            if ((lm[0] | lm[1] | lm[2] | lm[3]) == 0ULL) {
+                std::uint8_t* c_out = out_codes + static_cast<std::int64_t>(row0) * n_dim + n0;
+                std::uint8_t* s_out =
+                    out_scales + static_cast<std::int64_t>(row0) * (n_dim >> 5) + (n0 >> 5);
+                const int c16  = tid & 15;
+                const int r0   = tid >> 4;
+                const uint4 z4 = make_uint4(0U, 0U, 0U, 0U);
+                for (int r = r0; r < m_valid; r += 16) {
+                    *reinterpret_cast<uint4*>(c_out + static_cast<std::int64_t>(r) * n_dim +
+                                              c16 * 16) = z4;
+                }
+                if (tid < m_valid) {
+                    *reinterpret_cast<std::uint64_t*>(
+                        s_out + static_cast<std::int64_t>(tid) * (n_dim >> 5)) = 0ULL;
+                }
+                return;
+            }
+        }
+    }
+
+    const int num_k_full = k_dim >> 7;
+    __shared__ std::uint8_t s_active_k[64];
+    __shared__ int s_n_active;
+    if constexpr (!kIsUp) {
+        if (tid == 0) {
+            int na = 0;
+            if (live_mask != nullptr && num_k_full <= 64 && (k_dim & 127) == 0) {
+                const std::uint64_t* lm_e =
+                    live_mask + static_cast<std::int64_t>(e) * (k_dim >> 6);
+                for (int ks = 0; ks < num_k_full; ++ks) {
+                    if ((lm_e[ks * 2] | lm_e[ks * 2 + 1]) != 0ULL) {
+                        s_active_k[na++] = static_cast<std::uint8_t>(ks);
+                    }
+                }
+            } else {
+                for (int ks = 0; ks < num_k_full; ++ks) {
+                    s_active_k[na++] = static_cast<std::uint8_t>(ks);
+                }
+            }
+            s_n_active = na;
+        }
+        __syncthreads();
+        if (s_n_active == 0) {
+            __nv_bfloat16* b_out = out_bf16 + static_cast<std::int64_t>(row0) * n_dim + n0;
+            const int c8   = tid & 31;
+            const int r0   = tid >> 5;
+            const uint4 z4 = make_uint4(0U, 0U, 0U, 0U);
+            for (int r = r0; r < m_valid; r += 8) {
+                *reinterpret_cast<uint4*>(b_out + static_cast<std::int64_t>(r) * n_dim + c8 * 8) =
+                    z4;
+            }
+            return;
+        }
+    }
+    const int num_k = kIsUp ? num_k_full : s_n_active;
 
     extern __shared__ __align__(128) std::uint8_t sm[];
     std::uint8_t* smA     = sm;
@@ -255,7 +316,6 @@ mxfp4_grouped_tcg5_kernel(const __grid_constant__ CUtensorMap tmapA,
     const CUtensorMap* tmapB_e   = &tmapsB[e];
     const CUtensorMap* tmapSFB_e = &tmapsSFB[e];
     const int k32                = k_dim >> 5;
-    const int num_k              = k_dim >> 7;
     const std::uint8_t* sfa_e    = sfa_all + static_cast<std::int64_t>(row0) * k32;
 
     auto issue_tma = [&](int k_step, int ts) {
@@ -351,10 +411,13 @@ mxfp4_grouped_tcg5_kernel(const __grid_constant__ CUtensorMap tmapA,
     std::uint32_t tma_ph[kTmaStages] = {};
     std::uint32_t mma_ph[kMmaStages] = {};
 
-    for (int k = 0; k < 2 && k < num_k; ++k) issue_tma(k, k % kTmaStages);
+    auto k_phys = [&](int k_idx) -> int {
+        return kIsUp ? k_idx : static_cast<int>(s_active_k[k_idx]);
+    };
+    for (int k = 0; k < 2 && k < num_k; ++k) issue_tma(k_phys(k), k % kTmaStages);
     mbar_wait(&tma_mb[0], tma_ph[0]);
     tma_ph[0] ^= 1U;
-    unpack_smem(0, 0, 0);
+    unpack_smem(k_phys(0), 0, 0);
     asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     __syncthreads();
 
@@ -369,7 +432,7 @@ mxfp4_grouped_tcg5_kernel(const __grid_constant__ CUtensorMap tmapA,
                 mma_ph[(k - 1) & 1] ^= 1U;
                 __syncthreads();
             }
-            issue_tma(tma_k, tma_k % kTmaStages);
+            issue_tma(k_phys(tma_k), tma_k % kTmaStages);
         } else if (k >= 1 && k + 1 < num_k) {
             mbar_wait(&mma_mb[(k - 1) & 1], mma_ph[(k - 1) & 1]);
             mma_ph[(k - 1) & 1] ^= 1U;
@@ -381,7 +444,7 @@ mxfp4_grouped_tcg5_kernel(const __grid_constant__ CUtensorMap tmapA,
             const int nms = nxt_k & 1;
             mbar_wait(&tma_mb[nts], tma_ph[nts]);
             tma_ph[nts] ^= 1U;
-            unpack_smem(nxt_k, nts, nms);
+            unpack_smem(k_phys(nxt_k), nts, nms);
             asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
             __syncthreads();
         }

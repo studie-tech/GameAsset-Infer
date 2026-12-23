@@ -61,6 +61,57 @@ std::size_t generic_partial_bytes(std::int32_t max_tokens) noexcept {
 }
 
 // Dynamic-K per-token E4M3 activation quantization (any K % 128 == 0).
+
+// Exact single-pass 704-thread (22 warps) uint4 FP8 dynamic quantization for K=5632 (704 * 8 = 5632).
+__global__ __launch_bounds__(704, 2) void fp8_a8_quantize_d5632_kernel(
+    const __nv_bfloat16* __restrict__ input, std::uint8_t* __restrict__ codes,
+    float* __restrict__ scales) {
+    constexpr int kK     = 5632;
+    constexpr int kWarps = 22;
+    __shared__ float warp_maxima[kWarps];
+    __shared__ float token_scale;
+
+    pdl::enter();
+    const int token = static_cast<int>(blockIdx.x);
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int lane  = tid & 31;
+    const int warp  = tid >> 5;
+
+    const auto* in_v  = reinterpret_cast<const uint4*>(input + static_cast<std::int64_t>(token) * kK);
+    auto* out_v       = reinterpret_cast<uint2*>(codes + static_cast<std::int64_t>(token) * kK);
+    const uint4 words = __ldg(in_v + tid);
+    const std::uint32_t pairs[4]{words.x, words.y, words.z, words.w};
+    float2 fv[4];
+    float maximum = 0.0F;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        fv[i]   = bf16x2_bits_to_float2(pairs[i]);
+        maximum = fmaxf(maximum, fmaxf(fabsf(fv[i].x), fabsf(fv[i].y)));
+    }
+    maximum = warp_max(maximum);
+    if (lane == 0) warp_maxima[warp] = maximum;
+    __syncthreads();
+    if (warp == 0) {
+        maximum = lane < kWarps ? warp_maxima[lane] : 0.0F;
+        maximum = warp_max(maximum);
+        if (lane == 0) token_scale = maximum > 0.0F ? maximum / 448.0F : 0.0F;
+    }
+    __syncthreads();
+
+    const float scale   = token_scale;
+    const float inverse = scale > 0.0F ? 1.0F / scale : 0.0F;
+    std::uint16_t out[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        out[i] = __nv_cvt_float2_to_fp8x2(make_float2(fv[i].x * inverse, fv[i].y * inverse),
+                                          __NV_SATFINITE, __NV_E4M3);
+    }
+    out_v[tid] = make_uint2(
+        static_cast<std::uint32_t>(out[0]) | (static_cast<std::uint32_t>(out[1]) << 16),
+        static_cast<std::uint32_t>(out[2]) | (static_cast<std::uint32_t>(out[3]) << 16));
+    if (tid == 0) scales[token] = scale;
+}
+
 __global__ __launch_bounds__(256, 2) void fp8_a8_quantize_dynamic_kernel(
     const __nv_bfloat16* __restrict__ input, std::uint8_t* __restrict__ codes,
     float* __restrict__ scales, int k) {
@@ -784,10 +835,17 @@ void fp8_generic_launch(const Tensor& x, const Weight& weight, Tensor& out, Line
                 pad_buf  = workspace->alloc(DType::BF16, {N, t_pad});
                 out_gemm = static_cast<__nv_bfloat16*>(pad_buf.data);
             }
-            CUDA_CHECK(pdl::launch_consumer(
-                {dim3(static_cast<unsigned>(T)), dim3(256), 0, stream},
-                fp8_a8_quantize_dynamic_kernel, static_cast<const __nv_bfloat16*>(x.data),
-                scratch.codes, scratch.scales, K));
+            if (K == 5632) {
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(static_cast<unsigned>(T)), dim3(704), 0, stream},
+                    fp8_a8_quantize_d5632_kernel, static_cast<const __nv_bfloat16*>(x.data),
+                    scratch.codes, scratch.scales));
+            } else {
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(static_cast<unsigned>(T)), dim3(256), 0, stream},
+                    fp8_a8_quantize_dynamic_kernel, static_cast<const __nv_bfloat16*>(x.data),
+                    scratch.codes, scratch.scales, K));
+            }
             if (try_cublaslt_fp8_a8_bf16(scratch.codes, scratch.scales, weight, out_gemm, out_dst,
                                          N, K, t_pad, T, stream)) {
                 return;
@@ -797,10 +855,17 @@ void fp8_generic_launch(const Tensor& x, const Weight& weight, Tensor& out, Line
             const std::int32_t t_rem  = T - t_main;
             auto scope = workspace->scope();
             const auto scratch = allocate_fp8_a8_workspace(*workspace, t_main, K, 0);
-            CUDA_CHECK(pdl::launch_consumer(
-                {dim3(static_cast<unsigned>(t_main)), dim3(256), 0, stream},
-                fp8_a8_quantize_dynamic_kernel, static_cast<const __nv_bfloat16*>(x.data),
-                scratch.codes, scratch.scales, K));
+            if (K == 5632) {
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(static_cast<unsigned>(t_main)), dim3(704), 0, stream},
+                    fp8_a8_quantize_d5632_kernel, static_cast<const __nv_bfloat16*>(x.data),
+                    scratch.codes, scratch.scales));
+            } else {
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(static_cast<unsigned>(t_main)), dim3(256), 0, stream},
+                    fp8_a8_quantize_dynamic_kernel, static_cast<const __nv_bfloat16*>(x.data),
+                    scratch.codes, scratch.scales, K));
+            }
             if (try_cublaslt_fp8_a8_bf16(scratch.codes, scratch.scales, weight,
                                          static_cast<__nv_bfloat16*>(out.data),
                                          static_cast<__nv_bfloat16*>(out.data),
@@ -833,10 +898,17 @@ void fp8_generic_launch(const Tensor& x, const Weight& weight, Tensor& out, Line
         if (allows_a8(policy) && workspace != nullptr) {
             auto scope         = workspace->scope();
             const auto scratch = allocate_fp8_a8_workspace(*workspace, T, K, generic_partial_bytes(T));
-            CUDA_CHECK(pdl::launch_consumer(
-                {dim3(static_cast<unsigned>(T)), dim3(256), 0, stream},
-                fp8_a8_quantize_dynamic_kernel, static_cast<const __nv_bfloat16*>(x.data),
-                scratch.codes, scratch.scales, K));
+            if (K == 5632) {
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(static_cast<unsigned>(T)), dim3(704), 0, stream},
+                    fp8_a8_quantize_d5632_kernel, static_cast<const __nv_bfloat16*>(x.data),
+                    scratch.codes, scratch.scales));
+            } else {
+                CUDA_CHECK(pdl::launch_consumer(
+                    {dim3(static_cast<unsigned>(T)), dim3(256), 0, stream},
+                    fp8_a8_quantize_dynamic_kernel, static_cast<const __nv_bfloat16*>(x.data),
+                    scratch.codes, scratch.scales, K));
+            }
             const bool large_gpu = current_device_sm_count() > 64;
             if (T <= 64) {
                 launch_generic_a8_tma<GenTma32x64>(x, weight, out, scratch, stream);

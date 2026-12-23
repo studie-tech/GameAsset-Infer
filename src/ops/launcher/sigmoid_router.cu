@@ -30,19 +30,28 @@ void* router_lt_workspace(std::size_t& bytes) {
     return ws;
 }
 
+bool& router_lt_ready_flag() {
+    static bool ready = false;
+    return ready;
+}
+void ensure_router_lt_ready(cudaStream_t stream) {
+    if (router_lt_ready_flag()) return;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return;
+    std::size_t dummy = 0;
+    if (router_lt_handle() != nullptr && router_lt_workspace(dummy) != nullptr) {
+        router_lt_ready_flag() = true;
+    }
+}
 bool try_cublaslt_bf16_router(const void* x, const void* gate, float* scores,
                               std::int32_t k, std::int32_t experts, std::int32_t tokens,
                               cudaStream_t stream) {
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     const bool capturing = (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
                             cap != cudaStreamCaptureStatusNone);
-    static bool s_inited = false;
-    if (!s_inited) {
-        if (capturing) return false;
-        std::size_t dummy = 0;
-        if (router_lt_handle() == nullptr || router_lt_workspace(dummy) == nullptr) return false;
-        s_inited = true;
-    }
+    ensure_router_lt_ready(stream);
+    if (!router_lt_ready_flag()) return false;
+    (void)capturing;
     cublasLtHandle_t handle = router_lt_handle();
     std::size_t ws_bytes = 0;
     void* ws = router_lt_workspace(ws_bytes);
@@ -117,8 +126,14 @@ void sigmoid_router_launch_impl(const Tensor& x, const Tensor& gate, const Tenso
     const std::int32_t tokens = x.ne[1];
     const bool aligned16 = (reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0) &&
                            (reinterpret_cast<std::uintptr_t>(gate.data) % 16 == 0);
+    if (current_device_sm_count() > 64) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
+            ensure_router_lt_ready(stream);
+        }
+    }
     const std::int32_t mma_min_toks = current_device_sm_count() > 64 ? 64 : 16;
-    if (kLogitBiasSpace && current_device_sm_count() > 64 && aligned16 && tokens >= 8 &&
+    if (kLogitBiasSpace && current_device_sm_count() > 64 && aligned16 && tokens >= 2 &&
         (k & 15) == 0 && (experts & 15) == 0 &&
         try_cublaslt_bf16_router(x.data, gate.data, static_cast<float*>(scores.data), k, experts,
                                  tokens, stream)) {
