@@ -1,3 +1,4 @@
+#include "infernix/types.h"
 #include "infernix/ops/gated_delta_net.h"
 
 #include "core/device.h"
@@ -113,7 +114,7 @@ Geometry validate_recurrent(const Tensor& q, const Tensor& k, const Tensor& v, c
 Geometry validate_batch_update_core(const Tensor& q, const Tensor& k, const Tensor& v, float scale,
                                     const Tensor& ssm_states, const Tensor& source_state_slots,
                                     const Tensor& destination_state_slots, const Tensor& out) {
-    constexpr std::int32_t kMaximumBatch = 16;
+    constexpr std::int32_t kMaximumBatch = static_cast<std::int32_t>(kMaximumConcurrency);
     require_dtype(q, DType::BF16, "q must be BF16");
     require_dtype(k, DType::BF16, "k must be BF16");
     require_dtype(v, DType::BF16, "v must be BF16");

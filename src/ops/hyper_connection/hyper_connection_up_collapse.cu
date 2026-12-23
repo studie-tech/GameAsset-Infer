@@ -1,3 +1,4 @@
+#include "ops/linear/bf16/bf16_cublaslt.h"
 #include "ops/hyper_connection/hyper_connection_up_collapse.h"
 
 #include "ops/common/memory.cuh"
@@ -1089,6 +1090,12 @@ void hc_up_collapse_hn_fp8(const Tensor& m_fp8, const Weight& up, const Tensor& 
     const auto* m_ptr  = static_cast<const std::uint8_t*>(m_fp8.data);
     const auto* hn_ptr = static_cast<const std::uint8_t*>(hn_fp8.data);
     auto* x_ptr        = static_cast<bf16*>(x.data);
+    if (bf16_cublaslt_enabled() && T >= 64) {
+        fp8_cublaslt_hc_up_collapse(m_ptr, up.prepacked_fp8, hn_ptr,
+                                    reinterpret_cast<__nv_bfloat16*>(x_ptr),
+                                    up.k, T, hidden, stream);
+        return;
+    }
     if ((T % 128) == 0) {
         hc_up_collapse_hn_fp8_kernel<true><<<grid, 256, 0, stream>>>(
             m_ptr, up.prepacked_fp8, hn_ptr, x_ptr, up.k, T, hidden);

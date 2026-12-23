@@ -1,5 +1,7 @@
 #include "core/weight.h"
 #include "infernix/ops/linear_topk.h"
+#include "infernix/ops/top_logprobs.h"
+#include "ops/linear/bf16/bf16_cublaslt.h"
 
 #include "infernix/ops/linear.h"
 #include "infernix/ops/rg16_linear.h"
@@ -282,10 +284,20 @@ void execute(const Tensor& hidden, const Weight& head, const Tensor* id_map, Ten
                 linear(x, head, logits, LinearPolicy::A16Only, workspace, stream);
                 detail::linear_topk_logits_launch(logits, detail::kLinearTopKFullValidRows, scratch, stream);
             }
-        } else if (profile == HeadProfile::Q8Full)
-            detail::linear_topk_q8_launch(x, head, detail::kLinearTopKFullValidRows, scratch,
-                                          stream);
-        else if (profile == HeadProfile::Fp8Full)
+        } else if (profile == HeadProfile::Q8Full) {
+            const __nv_bfloat16* bw = detail::bf16_cublaslt_find(head.qdata);
+            const std::size_t need_bytes = static_cast<std::size_t>(head.n) * static_cast<std::size_t>(columns) * sizeof(float);
+            if (bw != nullptr && detail::bf16_cublaslt_scratch_ptr() != nullptr &&
+                need_bytes <= detail::bf16_cublaslt_scratch_bytes()) {
+                Tensor logits(detail::bf16_cublaslt_scratch_ptr(), DType::FP32, {head.n, columns});
+                detail::bf16_cublaslt_gemm(static_cast<const __nv_bfloat16*>(x.data), bw, logits.data,
+                                           head.n, head.k, columns, true, stream);
+                top_logprobs(logits, detail::kLinearTopKFullValidRows, out_ids, out_scores, stream);
+                first += columns;
+                continue;
+            }
+            detail::linear_topk_q8_launch(x, head, detail::kLinearTopKFullValidRows, scratch, stream);
+        } else if (profile == HeadProfile::Fp8Full)
             detail::linear_topk_fp8_launch(x, head, detail::kLinearTopKFullValidRows, scratch,
                                            stream);
         else

@@ -1,10 +1,11 @@
+#include "infernix/types.h"
 #include "ops/candidate_selector/bf16/candidate_selector_path_plan.h"
 #include "ops/candidate_selector/bf16/candidate_selector_path_kernels.h"
 #include <stdexcept>
 
 namespace infernix::ops::detail {
 SelectorRoute candidate_selector_path_route(int steps, int batch) {
-    if (steps < 1 || steps > 15 || batch < 1 || batch > 16)
+    if (steps < 1 || steps > 15 || batch < 1 || batch > static_cast<std::int32_t>(kMaximumConcurrency))
         throw std::invalid_argument("invalid selector K/B");
     // GB10 Direct/Lattice crossover (48 SMs, measured cold-graph, greedy+stochastic, K1..15 B1..8):
     // Direct launches `batch` CTAs, so it saturates the device once batch >= 4 and wins at every K

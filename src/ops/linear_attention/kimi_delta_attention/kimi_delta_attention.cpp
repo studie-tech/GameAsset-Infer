@@ -1,3 +1,4 @@
+#include "infernix/types.h"
 #include "infernix/ops/kimi_delta_attention.h"
 
 #include "core/device.h"
@@ -128,7 +129,7 @@ BatchGeometry validate_batch_update(const Tensor& q, const Tensor& k, const Tens
                                     const Tensor& dt_bias, float lower_bound, float scale,
                                     const Tensor& ssm_states, const Tensor& state_slots,
                                     const Tensor& out) {
-    constexpr std::int32_t kMaximumBatch = 16;
+    constexpr std::int32_t kMaximumBatch = static_cast<std::int32_t>(kMaximumConcurrency);
     require_dtype(q, DType::BF16, "q must be BF16");
     require_dtype(k, DType::BF16, "k must be BF16");
     require_dtype(v, DType::BF16, "v must be BF16");

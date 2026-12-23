@@ -7,6 +7,7 @@
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/linear_swiglu/bf16/bf16_linear_swiglu_kernels.h"
 #include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
+#include "ops/linear/bf16/bf16_cublaslt.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q8/q8_linear_swiglu_plan.h"
@@ -214,6 +215,14 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
         return;
     }
 
+    if ((nvfp4_weight || q8_weight) && !column_invariant(policy)) {
+        if (const __nv_bfloat16* bw = detail::bf16_cublaslt_find(gate_up_weight.qdata); bw != nullptr) {
+            detail::bf16_cublaslt_gemm_swiglu(static_cast<const __nv_bfloat16*>(x.data), bw,
+                                              static_cast<__nv_bfloat16*>(out.data),
+                                              out.ne[0], x.ne[0], x.ne[1], stream);
+            return;
+        }
+    }
     if (nvfp4_weight) {
         (void)detail::validate_nvfp4_weight(gate_up_weight, "nvfp4 linear_swiglu");
         if (shared_35b) {

@@ -1,3 +1,4 @@
+#include "core/device.h"
 #include "core/weight.h"
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan.h"
 
@@ -27,6 +28,7 @@ Nvfp4GdnInputRoute resolve_route(LinearPolicy policy, std::int32_t tokens) {
         return Nvfp4GdnInputRoute::A16;
     }
     if (allows_a4(policy) || allows_a4_residual(policy)) {
+        if (!device_has_warp_block_scaled_mma()) { return Nvfp4GdnInputRoute::A16; }
         // GB10 (sm_121a, 48 SMs), 2026-10-31 (T7): the A16 dequant tiles stream this projection's
         // 42 MiB parent faster than the A4 lane until its quantizer is amortised. Cold-cache sweep
         // (infernix_gdn_input_proj_bench, warmup 3 / repeat 15): T=1 202.6 us A16 against 212.8

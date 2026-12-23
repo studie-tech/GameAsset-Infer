@@ -1,3 +1,4 @@
+#include "infernix/types.h"
 #include "infernix/ops/rmsnorm_rope.h"
 
 #include "ops/rmsnorm_rope/launch.h"
@@ -14,7 +15,7 @@ namespace {
 constexpr std::int32_t kHeadDim       = 128;
 constexpr std::int32_t kQueryHeads    = 32;
 constexpr std::int32_t kKeyHeads      = 8;
-constexpr std::int32_t kMaximumBatch  = 16;
+constexpr std::int32_t kMaximumBatch  = static_cast<std::int32_t>(kMaximumConcurrency);
 constexpr std::int32_t kMaximumSingle = 2048;
 constexpr std::int32_t kTextHeadDim   = 256;
 // The text form has no width of its own to cap: one warp owns one head, so the only ceiling is the

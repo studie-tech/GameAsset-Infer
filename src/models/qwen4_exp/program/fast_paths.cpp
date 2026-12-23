@@ -2,6 +2,7 @@
 // run for a loaded artifact, from the registry of configurations each passed the acceptance gate in
 // (docs/maintainer/model-quality.md section 6.7).
 #include "models/qwen4_exp/program/fast_paths.h"
+#include "core/device.h"
 
 #include "artifact/formats.h"
 #include "artifact/schema.h"
@@ -1219,17 +1220,19 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
             .qsa_blk8_pool        = selected(FastPath::QsaBlk8Pool),
             .qsa_hier64_16         = selected(FastPath::QsaHier64_16),
             .hc_i8_residual        = selected(FastPath::HcI8Residual),
-            .expert_a4_terms       = selected(FastPath::ExpertA4Residual3) ? 3
+            .expert_a4_terms       = !device_has_warp_block_scaled_mma() ? 0
+                                     : selected(FastPath::ExpertA4Residual3) ? 3
                                      : selected(FastPath::ExpertA4Residual) ? 2
                                                                              : 0,
-            .expert_a4_narrow      = selected(FastPath::ExpertA4ResidualDecode),
-            .expert_a4_omma_narrow = selected(FastPath::ExpertA4OmmaNarrow),
+            .expert_a4_narrow      = device_has_warp_block_scaled_mma() && selected(FastPath::ExpertA4ResidualDecode),
+            .expert_a4_omma_narrow = device_has_warp_block_scaled_mma() && selected(FastPath::ExpertA4OmmaNarrow),
             .gdn_arithmetic    = selected(FastPath::GdnF16Accumulate) ? ops::GdnChunkArithmetic::Fp16Accumulate
                                                                        : ops::GdnChunkArithmetic::Exact,
             .router_mma        = selected(FastPath::RouterMma)};
 }
 
 bool expert_a4_residual_decode_supported(const TextConfig& text, const models::LoadOptions& load) noexcept {
+    if (!device_has_warp_block_scaled_mma()) { return false; }
     // Two-term narrow W4A16 decode kernels & CPU miss engines exist only for Flash-Next (2560, 640),
     // and device-resident GPU-only OMMA kernels for Qwen4-35B (2048, 512) with device_experts=true.
     const bool flash_next_experts = text.hidden_size == 2560 && text.moe.intermediate == 640;

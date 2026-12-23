@@ -1,3 +1,4 @@
+#include "infernix/types.h"
 #include "core/weight.h"
 #include "ops/dynamic_grouped_conv/bf16/bf16_dynamic_grouped_conv_prepare_plan.h"
 #include "ops/dynamic_grouped_conv/bf16/bf16_dynamic_grouped_conv_prepare_kernels.h"
@@ -26,7 +27,7 @@ std::size_t bf16_dynamic_grouped_conv_prepare_workspace_capacity_bytes(std::int3
             "dynamic grouped conv prepare workspace: H must be 5120, 2560, 3072, 2304 or 2048");
     }
     if (min_width < 2 || max_width > 16 || min_width > max_width || min_batch < 1 ||
-        max_batch > 16 || min_batch > max_batch) {
+        max_batch > static_cast<std::int32_t>(kMaximumConcurrency) || min_batch > max_batch) {
         throw std::invalid_argument("dynamic grouped conv prepare workspace: invalid W/B interval");
     }
     return workspace_bytes(hidden, max_width * max_batch);

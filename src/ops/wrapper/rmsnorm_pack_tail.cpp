@@ -1,3 +1,4 @@
+#include "infernix/types.h"
 #include "infernix/ops/rmsnorm_pack_tail.h"
 
 #include "ops/launcher/rmsnorm_pack_tail.h"
@@ -37,7 +38,7 @@ void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, Tensor& output
     const std::int32_t batch = input.ne[2];
     const std::int32_t width = input.ne[1];
     if ((rows != 5120 && rows != 2560 && rows != 3072 && rows != 2304 && rows != 2048) || (width < 2 || width > 16) ||
-        batch < 1 || batch > 16 || input.ne[3] != 1) {
+        batch < 1 || batch > static_cast<std::int32_t>(kMaximumConcurrency) || input.ne[3] != 1) {
         throw std::invalid_argument(
             "rmsnorm_pack_tail: input must have shape [H,W,B], H=5120|2560|3072|2304|2048, W=2..16, B=1..8");
     }

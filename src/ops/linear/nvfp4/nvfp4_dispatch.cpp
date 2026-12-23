@@ -1,4 +1,5 @@
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
+#include "ops/linear/bf16/bf16_cublaslt.h"
 #include "ops/linear/nvfp4/nvfp4_cublaslt.h"
 #include "core/device.h"
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
@@ -74,7 +75,7 @@ std::size_t nvfp4_linear_workspace_capacity_bytes(std::int32_t n, std::int32_t k
     if (min_tokens <= 0 || max_tokens < min_tokens)
         throw std::invalid_argument("nvfp4 linear workspace: invalid token interval");
     if (nvfp4_cublaslt_eligible(n, k)) {
-        return nvfp4_cublaslt_workspace_bytes(n, k, max_tokens);
+        return nvfp4_cublaslt_workspace_bytes(n, k, policy, max_tokens);
     }
     const auto& shape = resolve_shape(n, k, policy);
     const std::size_t a4 = allows_a4(policy) && shape.uses_a4(min_tokens, max_tokens)
@@ -93,11 +94,19 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
                     WorkspaceArena* workspace, cudaStream_t stream, LinearRoutes routes) {
     validate_nvfp4_weight(weight, "nvfp4 linear");
     if (x.ne[1] <= 0) throw std::invalid_argument("nvfp4 linear: T must be positive");
+    if (!column_invariant(policy)) {
+        if (const __nv_bfloat16* bw = bf16_cublaslt_find(weight.qdata); bw != nullptr) {
+            bf16_cublaslt_gemm(static_cast<const __nv_bfloat16*>(x.data), bw, out.data,
+                               weight.n, weight.k, x.ne[1], out.dtype == DType::FP32, stream);
+            return;
+        }
+    }
     if (nvfp4_cublaslt_eligible(weight.n, weight.k) &&
-        weight.layout == QuantLayout::BlockScaleK16M128x4) {
+        (weight.layout == QuantLayout::BlockScaleK16M128x4 ||
+         weight.layout == QuantLayout::BlockScaleK16M128x4Rht16)) {
         if (workspace == nullptr)
             throw std::invalid_argument("nvfp4 cublasLt linear requires caller workspace");
-        nvfp4_cublaslt_linear(x, weight, out, *workspace, stream);
+        nvfp4_cublaslt_linear(x, weight, out, policy, *workspace, stream);
         return;
     }
     const auto& shape = resolve_shape(weight.n, weight.k, policy);

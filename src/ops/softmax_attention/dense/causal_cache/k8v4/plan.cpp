@@ -1,3 +1,4 @@
+#include "infernix/types.h"
 #include "ops/softmax_attention/dense/causal_cache/k8v4/plan.h"
 #include "ops/softmax_attention/dense/causal_cache/k8v4/operands.h"
 #include "ops/softmax_attention/common/mxfp8_tiled_plan.h"
@@ -13,7 +14,7 @@ K8V4KvCausalPlan make_k8v4_kv_causal_plan(int heads, int width, int batch,
                                           CausalAttentionExecutionEnvelope envelope,
                                           int multiprocessor_count) {
     if (multiprocessor_count <= 0 || !causal_registered_heads(heads) || width < 1 || batch < 1 ||
-        batch > 16 || envelope.min_visible_keys == 0 ||
+        batch > static_cast<std::int32_t>(kMaximumConcurrency) || envelope.min_visible_keys == 0 ||
         envelope.min_visible_keys > envelope.max_visible_keys ||
         envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys)
         throw std::invalid_argument("K8V4 attention: invalid plan inputs");

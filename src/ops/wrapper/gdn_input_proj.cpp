@@ -1,3 +1,4 @@
+#include "infernix/types.h"
 #include "core/weight.h"
 #include "infernix/ops/gdn_input_proj.h"
 
@@ -21,6 +22,8 @@
 #include "ops/linear/mxfp8/mxfp8_dispatch.h"
 #include "ops/linear/mxfp8/mxfp8_format.h"
 #include "ops/linear/nvfp4/nvfp4_layout.h"
+#include "ops/linear/bf16/bf16_cublaslt.h"
+#include "ops/linear/nvfp4/nvfp4_cublaslt.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 
 #include <algorithm>
@@ -94,7 +97,7 @@ struct ConvGeometry {
 };
 
 ConvGeometry require_snapshot_input(const Tensor& x, std::int32_t hidden) {
-    constexpr std::int32_t kMaximumBatch = 16;
+    constexpr std::int32_t kMaximumBatch = static_cast<std::int32_t>(kMaximumConcurrency);
     // A multi-request call admits the verification widths; one request also admits prefill.
     constexpr std::int32_t kMaximumWidth = 64;
     const std::int32_t width             = x.ne[1];
@@ -107,7 +110,7 @@ ConvGeometry require_snapshot_input(const Tensor& x, std::int32_t hidden) {
 }
 
 ConvGeometry require_record_input(const Tensor& x, std::int32_t hidden) {
-    constexpr std::int32_t kMaximumBatch = 16;
+    constexpr std::int32_t kMaximumBatch = static_cast<std::int32_t>(kMaximumConcurrency);
     constexpr std::int32_t kMinimumWidth = 2;
     constexpr std::int32_t kMaximumWidth = 64;
     const std::int32_t width             = x.ne[1];
@@ -261,7 +264,7 @@ void require_parent_nonoverlap(const Weight& weight,
 
 void require_snapshot_capacity_domain(std::int32_t batch_size, std::int32_t min_width,
                                       std::int32_t max_width) {
-    constexpr std::int32_t kMaximumBatch = 16;
+    constexpr std::int32_t kMaximumBatch = static_cast<std::int32_t>(kMaximumConcurrency);
     constexpr std::int32_t kMaximumWidth = 64;
     if (batch_size <= 0 || batch_size > kMaximumBatch || min_width <= 0 || max_width < min_width ||
         (batch_size > 1 && max_width > kMaximumWidth)) {
@@ -271,7 +274,7 @@ void require_snapshot_capacity_domain(std::int32_t batch_size, std::int32_t min_
 
 void require_record_capacity_domain(std::int32_t batch_size, std::int32_t min_width,
                                     std::int32_t max_width) {
-    constexpr std::int32_t kMaximumBatch = 16;
+    constexpr std::int32_t kMaximumBatch = static_cast<std::int32_t>(kMaximumConcurrency);
     constexpr std::int32_t kMinimumWidth = 2;
     constexpr std::int32_t kMaximumWidth = 64;
     if (batch_size <= 0 || batch_size > kMaximumBatch || min_width < kMinimumWidth ||
@@ -353,6 +356,15 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
         detail::validate_nvfp4_weight(weight, "nvfp4 gdn_input_proj");
         if (weight.n != kRows || weight.k != kHidden) {
             throw std::invalid_argument("nvfp4 gdn_input_proj: unsupported weight shape");
+        }
+        if (!column_invariant(policy)) {
+            if (const __nv_bfloat16* bw = detail::bf16_cublaslt_find(weight.qdata); bw != nullptr) {
+                detail::bf16_cublaslt_gemm_split2(static_cast<const __nv_bfloat16*>(x.data), bw,
+                                                  static_cast<__nv_bfloat16*>(qkv.data),
+                                                  static_cast<__nv_bfloat16*>(z.data),
+                                                  kQkvRows, kZRows, kHidden, cols, stream);
+                return;
+            }
         }
         detail::launch_nvfp4_n12288_k2048_split(x, weight, qkv, z, stream, policy, routes,
                                                 workspace);
@@ -943,7 +955,11 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
                     : 0;
             const std::size_t rht16_a16 =
                 static_cast<std::size_t>(max_tokens) * 2048U * sizeof(std::uint16_t);
-            return std::max(pair, rht16_a16);
+            const std::size_t cublaslt =
+                detail::nvfp4_cublaslt_eligible(12288, 2048)
+                    ? detail::nvfp4_cublaslt_workspace_bytes(12288, 2048, policy, max_tokens)
+                    : 0;
+            return std::max({pair, rht16_a16, cublaslt});
         }
         if (parent_rows == 16384 && input_rows == 2560 && !column_invariant(policy)) {
             const std::size_t pair =
@@ -1329,7 +1345,7 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
     static constexpr char kOperation[] = "gdn_input_proj_conv_snapshot";
     constexpr std::int32_t kQueryRows  = 2048;
     constexpr std::int32_t kKeyRows    = 2048;
-    constexpr std::int32_t kMaxBatch   = 16;
+    constexpr std::int32_t kMaxBatch   = static_cast<std::int32_t>(kMaximumConcurrency);
     if (!valid_linear_routes(routes)) {
         throw std::invalid_argument("gdn_input_proj_conv_snapshot: unsupported route set");
     }
@@ -1392,6 +1408,33 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value
                            static_cast<std::size_t>(parent.payload_bytes))) {
             throw std::invalid_argument(
                 "gdn_input_proj_conv_snapshot: tensor operand overlaps parent weight");
+        }
+    }
+
+    if (workspace != nullptr) {
+        if (const __nv_bfloat16* bw = detail::bf16_cublaslt_find(parent.qdata);
+            bw != nullptr && batch > 1) {
+            compose_batched_snapshot(
+                x, conv_weight, conv_states, Tensor{}, initial_state_slots, snapshot_base_slots,
+                query, key, value, z, kQueryRows, kKeyRows, kValueRows, geometry, *workspace,
+                stream, [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
+                    detail::bf16_cublaslt_gemm_split2(
+                        static_cast<const __nv_bfloat16*>(x_flat.data), bw,
+                        static_cast<__nv_bfloat16*>(projected.data),
+                        static_cast<__nv_bfloat16*>(z_flat.data),
+                        kChannels, kZRows, kHidden, batch, stream);
+                });
+            return;
+        }
+        if (batch > 16) {
+            compose_batched_snapshot(
+                x, conv_weight, conv_states, Tensor{}, initial_state_slots, snapshot_base_slots,
+                query, key, value, z, kQueryRows, kKeyRows, kValueRows, geometry, *workspace,
+                stream, [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
+                    gdn_input_proj(x_flat, parent, projected, z_flat, LinearPolicy::A16Only,
+                                   *workspace, stream);
+                });
+            return;
         }
     }
 

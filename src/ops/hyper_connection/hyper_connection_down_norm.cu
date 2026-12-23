@@ -1,3 +1,4 @@
+#include "ops/linear/bf16/bf16_cublaslt.h"
 #include "ops/hyper_connection/hyper_connection_down_norm.h"
 
 #include "ops/common/math.h"
@@ -940,6 +941,16 @@ void hc_down_norm_gates(const Tensor& residual, const Tensor& norm_weight, const
     auto* inj_ptr                   = inject != nullptr ? static_cast<float*>(inject->data) : nullptr;
     const auto* inv_ptr             = static_cast<const float*>(inv_rms.data);
     const bool fp8_res = residual.dtype == DType::U8;
+    if (!fp8_res && norm_weight.dtype == DType::BF16 && residual.ne[1] >= 64) {
+        if (const __nv_bfloat16* bw = bf16_cublaslt_find(down.qdata); bw != nullptr) {
+            bf16_cublaslt_hc_down_norm_gates(
+                static_cast<const __nv_bfloat16*>(residual.data),
+                static_cast<const __nv_bfloat16*>(norm_weight.data),
+                inv_ptr, bw, down.n, down.k, residual.ne[1], hidden,
+                reinterpret_cast<__nv_bfloat16*>(mix_ptr), inj_ptr, stream);
+            return;
+        }
+    }
     if (norm_weight.dtype == DType::FP32) {
         if (fp8_res) {
             launch_typed<float, true>(operands, down.prepacked_fp8,
@@ -1121,6 +1132,10 @@ void hc_down_hn_fp8_gates(const Tensor& hn_fp8, const Weight& down, std::int32_t
     const dim3 grid(static_cast<unsigned>(rank / kHnBM), static_cast<unsigned>(div_up(tokens, kHnBN)));
     const auto* hn_ptr   = static_cast<const std::uint8_t*>(hn_fp8.data);
     auto* mix_ptr        = static_cast<std::uint8_t*>(mix_fp8.data);
+    if (bf16_cublaslt_enabled() && tokens >= 64) {
+        fp8_cublaslt_hc_down_gates(hn_ptr, down.prepacked_fp8, down.k, tokens, mix_ptr, stream);
+        return;
+    }
     if ((tokens % kHnBN) == 0) {
         hc_down_hn_fp8_gates_kernel<true><<<grid, kHnThreads, 0, stream>>>(
             hn_ptr, down.prepacked_fp8, down.k, tokens, mix_ptr);

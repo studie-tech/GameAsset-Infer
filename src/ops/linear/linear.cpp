@@ -3,6 +3,7 @@
 #include "infernix/ops/linear.h"
 #include "infernix/ops/rg16_linear.h"
 
+#include "ops/linear/bf16/bf16_cublaslt.h"
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/bf16_p12/bf16_p12_dispatch.h"
 #include "ops/linear/f16acc/f16acc_plan.h"
@@ -297,6 +298,15 @@ void linear_qsa_group(const Tensor& x, const Weight& w, Tensor* const* parts, Li
     detail::QsaGroupParts out{};
     for (std::int32_t i = 0; i < kQsaGroupSegments; ++i) { out.data[i] = static_cast<__nv_bfloat16*>(parts[i]->data); }
     if (w.qtype == QType::Q8_G32_FP16) {
+        if (!column_invariant(policy)) {
+            if (const __nv_bfloat16* bw = detail::bf16_cublaslt_find(w.qdata); bw != nullptr) {
+                const std::int32_t* expected_rows =
+                    (w.n == 9856 && w.k == 2048) ? detail::kQsaGroupRows35B : detail::kQsaGroupRows;
+                detail::bf16_cublaslt_gemm_group6(static_cast<const __nv_bfloat16*>(x.data), bw,
+                                                  out.data, expected_rows, w.n, w.k, x.ne[1], stream);
+                return;
+            }
+        }
         const LinearRoutes effective_routes =
             allows_a8(policy) ? (routes | LinearRoutes::Q8A8) : routes;
         if (w.n == 9856 && w.k == 2048) {

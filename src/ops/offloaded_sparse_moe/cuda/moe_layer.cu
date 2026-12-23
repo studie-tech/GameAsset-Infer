@@ -30,6 +30,7 @@
 #include "ops/fp8_block/fp8_exact.h"
 #include "ops/offloaded_sparse_moe/cuda/a16_limbs.cuh"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert.h"
+#include "ops/offloaded_sparse_moe/cuda/qwen4_b300_moe.h"
 #include "ops/offloaded_sparse_moe/nvfp4_a8.h"
 #include "infernix/ops/lossless_linear.h"
 #include "infernix/ops/lossless_quantize.h"
@@ -5270,6 +5271,12 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     if (source.wide_a16 == moe::WideA16::kLossless) {
         require(!cpu && source.landing_slots == 0, "the lossless route computes every expert on the GPU, in serial passes");
         lossless_experts(x, dispatch, source, top_k, max_jobs, layout, fetch, outputs, stream);
+        return;
+    }
+    if (!ggml && !cpu && source.staging_slots == 0 && source.fetch.request == nullptr &&
+        source.shape == moe::kQwen4_35BShape && source.activation == moe::ExpertActivation::kA16 &&
+        qwen4_b300_moe_try(x, dispatch, source, top_k, max_jobs,
+            reinterpret_cast<std::uint16_t*>(layout.h_rows), static_cast<bf16*>(outputs.data), stream)) {
         return;
     }
     // An NVFP4 W4A16 bank's call on the 8-bit route (NarrowA16::kA8): every job on the 8-bit kernels, so neither

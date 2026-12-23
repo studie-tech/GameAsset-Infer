@@ -1,3 +1,4 @@
+#include "infernix/types.h"
 // infernix::ops - causal_conv1d wrapper: public api validation and launcher dispatch.
 #include "infernix/ops/causal_conv1d_silu.h"
 
@@ -43,7 +44,7 @@ void require_x_shape(const Tensor& x) {
 }
 
 void require_snapshot_x_shape(const Tensor& x) {
-    constexpr std::int32_t kMaximumBatch = 16;
+    constexpr std::int32_t kMaximumBatch = static_cast<std::int32_t>(kMaximumConcurrency);
     constexpr std::int32_t kMaximumWidth = 16;
     const std::int32_t width             = x.ne[1];
     const std::int32_t batch             = x.ne[2];
@@ -416,7 +417,7 @@ void validate_from_states_inputs(const Tensor& x, const Tensor& weight, const Te
         throw std::invalid_argument("causal_conv1d: from-states operands must be BF16 with I32 slots");
     }
     const std::int32_t width = x.ne[1], batch = x.ne[2];
-    if (x.ne[0] <= 0 || width <= 0 || width > 64 || batch <= 0 || batch > 16 || x.ne[3] != 1 ||
+    if (x.ne[0] <= 0 || width <= 0 || width > 64 || batch <= 0 || batch > static_cast<std::int32_t>(kMaximumConcurrency) || x.ne[3] != 1 ||
         !x.is_contiguous() || !conv_states.is_contiguous() || !initial_state_slots.is_contiguous()) {
         throw std::invalid_argument("causal_conv1d: unsupported from-states [C,W,B] shape");
     }

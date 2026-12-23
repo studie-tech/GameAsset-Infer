@@ -1,4 +1,5 @@
 #include "core/gdn_replay_records.h"
+#include "infernix/types.h"
 
 #include <array>
 #include <limits>
@@ -9,7 +10,7 @@ namespace infernix {
 namespace {
 
 constexpr std::size_t kRecordAlignment        = 256;
-constexpr std::int32_t kMaximumRecordCapacity = 16;
+constexpr std::int32_t kMaximumRecordCapacity = static_cast<std::int32_t>(kMaximumConcurrency);
 
 void require_positive(std::int32_t value, const char* label) {
     if (value <= 0) {

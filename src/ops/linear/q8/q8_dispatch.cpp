@@ -1,4 +1,5 @@
 #include "ops/linear/q8/q8_a8.h"
+#include "ops/linear/bf16/bf16_cublaslt.h"
 #include "ops/linear/q8/q8_dispatch.h"
 #include "ops/linear/q8/q8_f16acc.h"
 #include "ops/linear/q8/q8_launch.h"
@@ -144,6 +145,13 @@ Q8Launch select_q8_fp32_launch(std::int32_t n, std::int32_t k, std::int32_t t, L
 
 void q8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                  LinearRoutes routes, WorkspaceArena* workspace, cudaStream_t stream) {
+    if (!column_invariant(policy)) {
+        if (const __nv_bfloat16* bw = bf16_cublaslt_find(w.qdata); bw != nullptr) {
+            bf16_cublaslt_gemm(static_cast<const __nv_bfloat16*>(x.data), bw, out.data,
+                               w.n, w.k, x.ne[1], out.dtype == DType::FP32, stream);
+            return;
+        }
+    }
     if (out.dtype == DType::FP32) {
         select_q8_fp32_launch(w.n, w.k, x.ne[1], policy)(x, w, out, stream);
         return;

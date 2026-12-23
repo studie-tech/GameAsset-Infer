@@ -1,3 +1,4 @@
+#include "infernix/types.h"
 #include "infernix/ops/prepare_masked_block.h"
 
 #include "ops/launcher/prepare_masked_block.h"
@@ -44,7 +45,7 @@ void prepare_masked_block(const Tensor& anchors, const Tensor& lengths, const Te
     if (block_size < 1 || block_size > 16) {
         throw std::invalid_argument("prepare_masked_block: W must be 1..16");
     }
-    if (batch_size < 1 || batch_size > 16) {
+    if (batch_size < 1 || batch_size > static_cast<std::int32_t>(kMaximumConcurrency)) {
         throw std::invalid_argument("prepare_masked_block: B must be 1..8");
     }
     if (mask_id < 0) {

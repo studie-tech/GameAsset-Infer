@@ -1,3 +1,4 @@
+#include "infernix/types.h"
 #include "ops/softmax_attention/sliding_window/launch.h"
 
 #include "core/device.h"
@@ -62,7 +63,7 @@ sliding_window_attention_resolve_plan(std::uint32_t window, SlidingWindowMask ma
           (geometry.query_heads == 16 && geometry.kv_heads == 2))) {
         throw std::invalid_argument("sliding_window_attention plan: unsupported head geometry");
     }
-    if (tokens < 1 || tokens > 16 || batch < 1 || batch > 16) {
+    if (tokens < 1 || tokens > 16 || batch < 1 || batch > static_cast<std::int32_t>(kMaximumConcurrency)) {
         throw std::invalid_argument(
             "sliding_window_attention plan: T must be 1..16 and B must be 1..8");
     }

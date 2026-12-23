@@ -1,3 +1,4 @@
+#include "ops/linear/bf16/bf16_cublaslt.h"
 #include "core/weight.h"
 #include "infernix/ops/attn_input_proj.h"
 
@@ -355,6 +356,19 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_value_weight, Tens
     require_matrix(k, kv_rows, cols, "k");
     require_matrix(v, kv_rows, cols, "v");
     require_q8_rowsplit(query_key_value_weight, rows, hidden, "query/key/value weight");
+
+    if (const __nv_bfloat16* bw = detail::bf16_cublaslt_find(query_key_value_weight.qdata); bw != nullptr) {
+        __nv_bfloat16* parts[6] = {
+            static_cast<__nv_bfloat16*>(q.data),
+            static_cast<__nv_bfloat16*>(k.data),
+            static_cast<__nv_bfloat16*>(v.data),
+            nullptr, nullptr, nullptr
+        };
+        const std::int32_t part_rows[6] = {q_rows, kv_rows, kv_rows, 0, 0, 0};
+        detail::bf16_cublaslt_gemm_group6(static_cast<const __nv_bfloat16*>(x.data), bw,
+                                          parts, part_rows, rows, hidden, cols, stream);
+        return;
+    }
 
     detail::q8_attn_input_dispatch(x, query_key_value_weight, q, k, v, stream);
 }

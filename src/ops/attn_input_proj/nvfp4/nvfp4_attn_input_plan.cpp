@@ -1,3 +1,4 @@
+#include "core/device.h"
 #include "core/weight.h"
 #include "ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.h"
 
@@ -37,7 +38,7 @@ Nvfp4AttnInputRoute resolve_route(LinearPolicy policy, std::int32_t tokens) {
     // T=16 180.0 vs 186.2 us; the hand-over is 17, where A16's tile table collapses
     // (T=17 194.4, T=24 196.3 against A4's 186.2/186.2). Staying on A16 through T=16 also keeps
     // the draft (T=1) and verify (T=5..16) widths on the same 16-bit activation semantics.
-    return tokens >= 17 ? Nvfp4AttnInputRoute::A4 : Nvfp4AttnInputRoute::A16;
+    return (device_has_warp_block_scaled_mma() && tokens >= 17) ? Nvfp4AttnInputRoute::A4 : Nvfp4AttnInputRoute::A16;
 }
 
 

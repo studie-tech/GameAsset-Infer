@@ -694,7 +694,7 @@ public:
     static DeviceLayout plan_device(const ProgramOptions& o, const Config& config, std::int32_t public_tokens) {
         const TextConfig& c = config.text;
         if (o.max_concurrency == 0 || o.max_concurrency > kMaximumConcurrency) {
-            throw std::invalid_argument("Qwen4Exp: max_concurrency must be in [1,8]");
+            throw std::invalid_argument("Qwen4Exp: max_concurrency must be in [1,64]");
         }
         if (o.max_context == 0 || o.prefill_chunk == 0) {
             throw std::invalid_argument("Qwen4Exp: max_context and prefill_chunk must be nonzero");
@@ -1226,7 +1226,7 @@ public:
         r_             = dim(c_.qsa.compress_ratio);
         draft_min_logprob_ = options_.draft_min_p > 0.0 ? std::log(options_.draft_min_p)
                                                         : -std::numeric_limits<double>::infinity();
-        dflash2_rows_ = static_cast<std::int32_t>(temporary_switches::integer("INFERNIX_TMP_DFLASH2_ROWS", 16, 2, 16));
+        dflash2_rows_ = static_cast<std::int32_t>(temporary_switches::integer("INFERNIX_TMP_DFLASH2_ROWS", static_cast<std::int64_t>(kMaximumConcurrency), 2, static_cast<std::int64_t>(kMaximumConcurrency)));
         // TEMPORARY (INFERNIX_TMP_SCREENED_TURN_BOUNDARY=0): the A/B arm that keeps the approximate screened head
         // on the reasoning -> content boundary (the behaviour before 2026-12-04).
         screened_turn_boundary_ =
@@ -9708,7 +9708,7 @@ private:
     // TEMPORARY (INFERNIX_TMP_DFLASH2_ROWS=<n>, 4 by default), until its A/B: dflash2-pairs' rounds for up to n
     // rows (DFlash2 at C = 2: +28 % decode; with shared calibrated width up to kMultiRowMaxDrafts at C = 3..4,
     // multi-row rounds verify one DFlash2 proposal across all active rows instead of falling back to W = 1).
-    std::int32_t dflash2_rows_ = 16;
+    std::int32_t dflash2_rows_ = static_cast<std::int32_t>(kMaximumConcurrency);
     // The screened head stays off the first token after the reasoning close (and a request's first):
     // INFERNIX_TMP_SCREENED_TURN_BOUNDARY=0 turns the rule off (A/B).
     bool screened_turn_boundary_ = true;

@@ -1,3 +1,5 @@
+#include "core/device.h"
+#include "ops/linear/nvfp4/nvfp4_cublaslt.h"
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_a4_tma.cuh"
 
@@ -117,7 +119,15 @@ void launch_nvfp4_n12288_k2048_split(const Tensor& x, const Weight& weight, Tens
                                      WorkspaceArena* workspace) {
     const LinearBf16SegmentedOutput<8192, 4096> output{
         {static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)}};
-    if ((allows_a4_residual(policy) || has_route(routes, LinearRoutes::Nvfp4A4Pair)) &&
+    if (nvfp4_cublaslt_eligible(weight.n, weight.k) && workspace != nullptr &&
+        x.ne[1] >= 16 &&
+        (weight.layout == QuantLayout::BlockScaleK16M128x4 ||
+         weight.layout == QuantLayout::BlockScaleK16M128x4Rht16)) {
+        nvfp4_cublaslt_linear_split2(x, weight, qkv, z, policy, *workspace, stream);
+        return;
+    }
+    if (device_has_warp_block_scaled_mma() &&
+        (allows_a4_residual(policy) || has_route(routes, LinearRoutes::Nvfp4A4Pair)) &&
         x.ne[1] >= 52 && workspace != nullptr) {
         auto scope = workspace->scope();
         static const bool single_term_prefill = [] {

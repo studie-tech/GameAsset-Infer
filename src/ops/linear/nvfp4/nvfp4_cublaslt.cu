@@ -39,6 +39,12 @@ static __device__ __forceinline__ std::uint8_t float_to_e2m1(float v) {
     return sign | mag;
 }
 
+static __device__ __forceinline__ float e2m1_to_float(std::uint8_t c) {
+    const float mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float v = mag[c & 7U];
+    return (c & 8U) ? -v : v;
+}
+
 static __device__ __forceinline__ std::uint8_t float_to_ue4m3(float v) {
     if (v <= 0.0f) return 0U;
     if (v > 448.0f) v = 448.0f;
@@ -56,6 +62,30 @@ static __device__ __forceinline__ float fp8_e4m3_to_float(std::uint8_t b) {
     __nv_fp8_e4m3 f;
     f.__x = b;
     return float(f);
+}
+
+// Canonical Infernix signed block-16 Walsh-Hadamard transform: Q = diag(s) * H_16 / 4, mask 0xB4D2U.
+static __device__ __forceinline__ void rht16_inplace_f32(float (&v)[16]) {
+    constexpr std::uint32_t kMask = 0xB4D2U;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        if ((kMask >> i) & 1U) v[i] = -v[i];
+    }
+    #pragma unroll
+    for (int stride = 1; stride < 16; stride <<= 1) {
+        #pragma unroll
+        for (int base = 0; base < 16; base += 2 * stride) {
+            #pragma unroll
+            for (int off = 0; off < stride; ++off) {
+                const float a = v[base + off];
+                const float b = v[base + off + stride];
+                v[base + off]          = a + b;
+                v[base + off + stride] = a - b;
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] *= 0.25f;
 }
 
 __global__ void fp8_row_bf16_amax_kernel(const std::uint8_t* __restrict__ qdata,
@@ -76,7 +106,6 @@ __global__ void fp8_row_bf16_amax_kernel(const std::uint8_t* __restrict__ qdata,
                            fabsf(fp8_e4m3_to_float((packed >> 24) & 0xFFU))));
         local_max = fmaxf(local_max, m * rs);
     }
-    // Warp reduce
     for (int offset = 16; offset > 0; offset >>= 1) {
         local_max = fmaxf(local_max, __shfl_down_sync(0xFFFFFFFFU, local_max, offset));
     }
@@ -126,10 +155,11 @@ __global__ void convert_fp8_row_to_nvfp4_kernel(const std::uint8_t* __restrict__
     dst_s[nvfp4_sf_off(row, g, groups >> 2)] = sb;
 }
 
-__global__ void quantize_bf16_to_nvfp4_swizzled_kernel(
-    const __nv_bfloat16* __restrict__ src, // [K, T_valid]
-    std::uint8_t* __restrict__ q_out,      // [K/2, T_pad]
-    std::uint8_t* __restrict__ s_out,      // swizzled 128x4, [T_sf_pad, K/16]
+template <bool Rht16>
+__global__ void quantize_bf16_to_nvfp4_1term_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    std::uint8_t* __restrict__ q_out,
+    std::uint8_t* __restrict__ s_out,
     int T_valid, int T_pad, int T_sf_pad, int K, float global_scale) {
     const int row    = blockIdx.x;
     const int g      = blockIdx.y * blockDim.x + threadIdx.x;
@@ -158,14 +188,17 @@ __global__ void quantize_bf16_to_nvfp4_swizzled_kernel(
     pairs[7] = *reinterpret_cast<const __nv_bfloat162*>(&v1.w);
 
     float vals[16];
-    float amax = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const float2 f = __bfloat1622float2(pairs[i]);
         vals[2 * i]     = f.x;
         vals[2 * i + 1] = f.y;
-        amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
     }
+    if constexpr (Rht16) { rht16_inplace_f32(vals); }
+
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(vals[i]));
     const float raw_s = (global_scale > 0.0f) ? (amax / (6.0f * global_scale)) : 0.0f;
     const std::uint8_t sb = float_to_ue4m3(raw_s);
     const float eff_s = ue4m3_to_float(sb) * global_scale;
@@ -187,6 +220,184 @@ __global__ void quantize_bf16_to_nvfp4_swizzled_kernel(
     }
     reinterpret_cast<uint2*>(qp)[0] = make_uint2(w0, w1);
     s_out[nvfp4_sf_off(row, g, k_tiles)] = sb;
+}
+
+template <bool Rht16>
+__global__ void quantize_bf16_to_nvfp4_2term_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    std::uint8_t* __restrict__ q_out,
+    std::uint8_t* __restrict__ s_out,
+    int T_valid, int T2_pad, int T2_sf_pad, int K, float global_scale) {
+    const int col    = blockIdx.x;
+    const int g      = blockIdx.y * blockDim.x + threadIdx.x;
+    const int groups = K >> 4;
+    if (col >= T2_sf_pad || g >= groups) return;
+    const int k_tiles = groups >> 2;
+    if (col >= 2 * T_valid) {
+        if (col < T2_pad) {
+            std::uint8_t* qp = q_out + static_cast<std::int64_t>(col) * (K >> 1) + (g << 3);
+            reinterpret_cast<uint2*>(qp)[0] = make_uint2(0U, 0U);
+        }
+        s_out[nvfp4_sf_off(col, g, k_tiles)] = 0U;
+        return;
+    }
+    if (col >= T_valid) return; // col in [0, T_valid) writes both term 1 (col) and term 2 (col + T_valid)
+
+    const __nv_bfloat16* rp = src + static_cast<std::int64_t>(col) * K + (g << 4);
+    const uint4 v0 = reinterpret_cast<const uint4*>(rp)[0];
+    const uint4 v1 = reinterpret_cast<const uint4*>(rp)[1];
+    __nv_bfloat162 pairs[8];
+    pairs[0] = *reinterpret_cast<const __nv_bfloat162*>(&v0.x);
+    pairs[1] = *reinterpret_cast<const __nv_bfloat162*>(&v0.y);
+    pairs[2] = *reinterpret_cast<const __nv_bfloat162*>(&v0.z);
+    pairs[3] = *reinterpret_cast<const __nv_bfloat162*>(&v0.w);
+    pairs[4] = *reinterpret_cast<const __nv_bfloat162*>(&v1.x);
+    pairs[5] = *reinterpret_cast<const __nv_bfloat162*>(&v1.y);
+    pairs[6] = *reinterpret_cast<const __nv_bfloat162*>(&v1.z);
+    pairs[7] = *reinterpret_cast<const __nv_bfloat162*>(&v1.w);
+
+    float vals[16];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float2 f = __bfloat1622float2(pairs[i]);
+        vals[2 * i]     = f.x;
+        vals[2 * i + 1] = f.y;
+    }
+    if constexpr (Rht16) { rht16_inplace_f32(vals); }
+
+    float amax1 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) amax1 = fmaxf(amax1, fabsf(vals[i]));
+    const float raw_s1 = (global_scale > 0.0f) ? (amax1 / (6.0f * global_scale)) : 0.0f;
+    const std::uint8_t sb1 = float_to_ue4m3(raw_s1);
+    const float eff1 = ue4m3_to_float(sb1) * global_scale;
+    const float inv1 = (eff1 > 0.0f) ? (1.0f / eff1) : 0.0f;
+
+    float rem[16];
+    float amax2 = 0.0f;
+    std::uint32_t w0 = 0U, w1 = 0U;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const std::uint8_t lo = float_to_e2m1(vals[2 * i] * inv1);
+        const std::uint8_t hi = float_to_e2m1(vals[2 * i + 1] * inv1);
+        w0 |= static_cast<std::uint32_t>(lo | (hi << 4)) << (8 * i);
+        rem[2 * i]     = vals[2 * i]     - e2m1_to_float(lo) * eff1;
+        rem[2 * i + 1] = vals[2 * i + 1] - e2m1_to_float(hi) * eff1;
+        amax2 = fmaxf(amax2, fmaxf(fabsf(rem[2 * i]), fabsf(rem[2 * i + 1])));
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const std::uint8_t lo = float_to_e2m1(vals[8 + 2 * i] * inv1);
+        const std::uint8_t hi = float_to_e2m1(vals[8 + 2 * i + 1] * inv1);
+        w1 |= static_cast<std::uint32_t>(lo | (hi << 4)) << (8 * i);
+        rem[8 + 2 * i]     = vals[8 + 2 * i]     - e2m1_to_float(lo) * eff1;
+        rem[8 + 2 * i + 1] = vals[8 + 2 * i + 1] - e2m1_to_float(hi) * eff1;
+        amax2 = fmaxf(amax2, fmaxf(fabsf(rem[8 + 2 * i]), fabsf(rem[8 + 2 * i + 1])));
+    }
+    std::uint8_t* qp1 = q_out + static_cast<std::int64_t>(col) * (K >> 1) + (g << 3);
+    reinterpret_cast<uint2*>(qp1)[0] = make_uint2(w0, w1);
+    s_out[nvfp4_sf_off(col, g, k_tiles)] = sb1;
+
+    const float raw_s2 = (global_scale > 0.0f) ? (amax2 / (6.0f * global_scale)) : 0.0f;
+    const std::uint8_t sb2 = float_to_ue4m3(raw_s2);
+    const float eff2 = ue4m3_to_float(sb2) * global_scale;
+    const float inv2 = (eff2 > 0.0f) ? (1.0f / eff2) : 0.0f;
+    std::uint32_t r0 = 0U, r1 = 0U;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const std::uint8_t lo = float_to_e2m1(rem[2 * i] * inv2);
+        const std::uint8_t hi = float_to_e2m1(rem[2 * i + 1] * inv2);
+        r0 |= static_cast<std::uint32_t>(lo | (hi << 4)) << (8 * i);
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const std::uint8_t lo = float_to_e2m1(rem[8 + 2 * i] * inv2);
+        const std::uint8_t hi = float_to_e2m1(rem[8 + 2 * i + 1] * inv2);
+        r1 |= static_cast<std::uint32_t>(lo | (hi << 4)) << (8 * i);
+    }
+    std::uint8_t* qp2 = q_out + static_cast<std::int64_t>(col + T_valid) * (K >> 1) + (g << 3);
+    reinterpret_cast<uint2*>(qp2)[0] = make_uint2(r0, r1);
+    s_out[nvfp4_sf_off(col + T_valid, g, k_tiles)] = sb2;
+}
+
+__global__ void add_2term_bf16_kernel(const __nv_bfloat16* __restrict__ src_2t,
+                                      __nv_bfloat16* __restrict__ dst,
+                                      int N, int T) {
+    const int vec_n = N >> 3; // N % 128 == 0 -> N % 8 == 0
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (i >= vec_n || t >= T) return;
+    const uint4 a = reinterpret_cast<const uint4*>(src_2t + static_cast<std::int64_t>(t) * N)[i];
+    const uint4 b = reinterpret_cast<const uint4*>(src_2t + static_cast<std::int64_t>(t + T) * N)[i];
+    uint4 o;
+    const __nv_bfloat162 ax = *reinterpret_cast<const __nv_bfloat162*>(&a.x);
+    const __nv_bfloat162 bx = *reinterpret_cast<const __nv_bfloat162*>(&b.x);
+    const __nv_bfloat162 ay = *reinterpret_cast<const __nv_bfloat162*>(&a.y);
+    const __nv_bfloat162 by = *reinterpret_cast<const __nv_bfloat162*>(&b.y);
+    const __nv_bfloat162 az = *reinterpret_cast<const __nv_bfloat162*>(&a.z);
+    const __nv_bfloat162 bz = *reinterpret_cast<const __nv_bfloat162*>(&b.z);
+    const __nv_bfloat162 aw = *reinterpret_cast<const __nv_bfloat162*>(&a.w);
+    const __nv_bfloat162 bw = *reinterpret_cast<const __nv_bfloat162*>(&b.w);
+    const __nv_bfloat162 ox = __hadd2(ax, bx);
+    const __nv_bfloat162 oy = __hadd2(ay, by);
+    const __nv_bfloat162 oz = __hadd2(az, bz);
+    const __nv_bfloat162 ow = __hadd2(aw, bw);
+    o.x = *reinterpret_cast<const unsigned int*>(&ox);
+    o.y = *reinterpret_cast<const unsigned int*>(&oy);
+    o.z = *reinterpret_cast<const unsigned int*>(&oz);
+    o.w = *reinterpret_cast<const unsigned int*>(&ow);
+    reinterpret_cast<uint4*>(dst + static_cast<std::int64_t>(t) * N)[i] = o;
+}
+
+__global__ void add_2term_split2_bf16_kernel(
+    const __nv_bfloat16* __restrict__ in_2t,
+    __nv_bfloat16* __restrict__ out0,
+    __nv_bfloat16* __restrict__ out1,
+    int N, int N0, int N1, int T) {
+    const int vec_n = N >> 3;
+    const int vn = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int col = static_cast<int>(blockIdx.y);
+    if (vn >= vec_n || col >= T) return;
+    const int row0 = vn << 3;
+    const std::size_t off0 = (static_cast<std::size_t>(col) * static_cast<std::size_t>(N) + row0) >> 3;
+    const std::size_t off1 = (static_cast<std::size_t>(col + T) * static_cast<std::size_t>(N) + row0) >> 3;
+    const uint4 a = reinterpret_cast<const uint4*>(in_2t)[off0];
+    const uint4 b = reinterpret_cast<const uint4*>(in_2t)[off1];
+    uint4 r;
+    const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&a);
+    const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&b);
+    __nv_bfloat162* pr = reinterpret_cast<__nv_bfloat162*>(&r);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 fa = __bfloat1622float2(pa[i]);
+        const float2 fb = __bfloat1622float2(pb[i]);
+        pr[i] = __float22bfloat162_rn(make_float2(fa.x + fb.x, fa.y + fb.y));
+    }
+    if (row0 < N0) {
+        const std::size_t dst_off = (static_cast<std::size_t>(col) * static_cast<std::size_t>(N0) + row0) >> 3;
+        reinterpret_cast<uint4*>(out0)[dst_off] = r;
+    } else {
+        const std::size_t dst_off = (static_cast<std::size_t>(col) * static_cast<std::size_t>(N1) + (row0 - N0)) >> 3;
+        reinterpret_cast<uint4*>(out1)[dst_off] = r;
+    }
+}
+
+__global__ void split2_bf16_kernel(
+    const __nv_bfloat16* __restrict__ in_t,
+    __nv_bfloat16* __restrict__ out0,
+    __nv_bfloat16* __restrict__ out1,
+    int N, int N0, int N1, int T) {
+    const int vec_n = N >> 3;
+    const int vn = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int col = static_cast<int>(blockIdx.y);
+    if (vn >= vec_n || col >= T) return;
+    const int row0 = vn << 3;
+    const uint4 v = reinterpret_cast<const uint4*>(in_t)[(static_cast<std::size_t>(col) * static_cast<std::size_t>(N) + row0) >> 3];
+    if (row0 < N0) {
+        reinterpret_cast<uint4*>(out0)[(static_cast<std::size_t>(col) * static_cast<std::size_t>(N0) + row0) >> 3] = v;
+    } else {
+        reinterpret_cast<uint4*>(out1)[(static_cast<std::size_t>(col) * static_cast<std::size_t>(N1) + (row0 - N0)) >> 3] = v;
+    }
 }
 
 #if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
@@ -228,16 +439,30 @@ float default_nvfp4_act_divisor() noexcept {
             float v = std::strtof(s, nullptr);
             if (std::isfinite(v) && v > 0.0f) return v;
         }
-        return 8.0f; // gs_x = 1/8 -> handles block amax up to 6*448/8 = 336.0 with normal min 0.0117
+        return 8.0f;
     }();
     return val;
+}
+
+bool nvfp4_cublaslt_enabled() noexcept {
+    static const bool en = [] {
+        const char* s = std::getenv("INFERNIX_NVFP4_CUBLASLT");
+        return !(s != nullptr && std::strcmp(s, "0") == 0);
+    }();
+    return en;
+}
+
+bool use_2term_for_policy(LinearPolicy policy) noexcept {
+    // AllowA4 (e.g. opt-in NemoChonk NVFP4) uses 1-term; AllowA4Residual / A16Only (e.g. Qwen4) uses exact 2-term!
+    return policy != LinearPolicy::AllowA4;
 }
 
 } // namespace
 
 bool nvfp4_cublaslt_eligible(std::int32_t n, std::int32_t k) noexcept {
 #if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
-    return current_device_sm_count() > 64 && !device_has_warp_block_scaled_mma() &&
+    return nvfp4_cublaslt_enabled() &&
+           current_device_sm_count() > 64 && !device_has_warp_block_scaled_mma() &&
            n >= 128 && (n % 128 == 0) && k >= 64 && (k % 64 == 0);
 #else
     (void)n; (void)k;
@@ -245,8 +470,29 @@ bool nvfp4_cublaslt_eligible(std::int32_t n, std::int32_t k) noexcept {
 #endif
 }
 
+void nvfp4_cublaslt_ensure_ready() noexcept {
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
+    auto& st = CublasLtNvfp4State::get();
+    if (st.handle != nullptr) return;
+    std::lock_guard<std::mutex> lock(st.mu);
+    (void)st.ensure_init();
+#endif
+}
+
 std::size_t nvfp4_cublaslt_workspace_bytes(std::int32_t n, std::int32_t k,
+                                           LinearPolicy policy,
                                            std::int32_t max_tokens) noexcept {
+    nvfp4_cublaslt_ensure_ready();
+    const bool two_term = use_2term_for_policy(policy);
+    if (two_term) {
+        const std::int32_t eff_t    = std::min<std::int32_t>(max_tokens, 2048);
+        const std::int32_t t2_pad   = (2 * eff_t + 15) & ~15;
+        const std::int32_t t2_sf    = (t2_pad + 127) & ~127;
+        const std::size_t q_bytes   = static_cast<std::size_t>(t2_pad) * static_cast<std::size_t>(k / 2);
+        const std::size_t s_bytes   = static_cast<std::size_t>(t2_sf) * static_cast<std::size_t>(k / 16);
+        const std::size_t out_bytes = static_cast<std::size_t>(t2_pad) * static_cast<std::size_t>(n) * 2ULL;
+        return q_bytes + s_bytes + out_bytes + 4096ULL;
+    }
     const std::int32_t t_pad    = (max_tokens + 15) & ~15;
     const std::int32_t t_sf_pad = (t_pad + 127) & ~127;
     const std::size_t q_bytes   = static_cast<std::size_t>(t_pad) * static_cast<std::size_t>(k / 2);
@@ -258,45 +504,81 @@ std::size_t nvfp4_cublaslt_workspace_bytes(std::int32_t n, std::int32_t k,
     return q_bytes + s_bytes + pad_out + 2048ULL;
 }
 
-void nvfp4_cublaslt_linear(const Tensor& x, const Weight& weight, Tensor& out,
-                           WorkspaceArena& workspace, cudaStream_t stream) {
+namespace {
+void nvfp4_cublaslt_linear_impl(const Tensor& x, const Weight& weight,
+                                __nv_bfloat16* out0_ptr, __nv_bfloat16* out1_ptr,
+                                std::int32_t n0, std::int32_t n1,
+                                LinearPolicy policy, WorkspaceArena& workspace, cudaStream_t stream) {
 #if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
-    const std::int32_t N        = weight.n;
-    const std::int32_t K        = weight.k;
-    const std::int32_t T        = x.ne[1];
-    if (T > 64 && (T % 16) != 0) {
+    const std::int32_t N = weight.n;
+    const std::int32_t K = weight.k;
+    const std::int32_t T = x.ne[1];
+    const bool two_term  = use_2term_for_policy(policy);
+    const bool rht16     = (weight.layout == QuantLayout::BlockScaleK16M128x4Rht16);
+
+    // Chunk large 2-term prefills to <= 2048 tokens (4096 columns) to cap workspace memory
+    if (two_term && T > 2048) {
+        for (std::int32_t pos = 0; pos < T; pos += 2048) {
+            const std::int32_t chunk = std::min<std::int32_t>(2048, T - pos);
+            Tensor x_c = x.slice(1, pos, chunk);
+            __nv_bfloat16* o0_c = out0_ptr + static_cast<std::size_t>(pos) * static_cast<std::size_t>(n0);
+            __nv_bfloat16* o1_c = out1_ptr ? (out1_ptr + static_cast<std::size_t>(pos) * static_cast<std::size_t>(n1)) : nullptr;
+            nvfp4_cublaslt_linear_impl(x_c, weight, o0_c, o1_c, n0, n1, policy, workspace, stream);
+        }
+        return;
+    }
+    if (!two_term && T > 64 && (T % 16) != 0) {
         const std::int32_t T_main = T & ~15;
         const std::int32_t T_rem  = T - T_main;
         Tensor x_main = x.slice(1, 0, T_main);
-        Tensor o_main = out.slice(1, 0, T_main);
-        nvfp4_cublaslt_linear(x_main, weight, o_main, workspace, stream);
+        nvfp4_cublaslt_linear_impl(x_main, weight, out0_ptr, out1_ptr, n0, n1, policy, workspace, stream);
         Tensor x_rem = x.slice(1, T_main, T_rem);
-        Tensor o_rem = out.slice(1, T_main, T_rem);
-        nvfp4_cublaslt_linear(x_rem, weight, o_rem, workspace, stream);
+        __nv_bfloat16* o0_r = out0_ptr + static_cast<std::size_t>(T_main) * static_cast<std::size_t>(n0);
+        __nv_bfloat16* o1_r = out1_ptr ? (out1_ptr + static_cast<std::size_t>(T_main) * static_cast<std::size_t>(n1)) : nullptr;
+        nvfp4_cublaslt_linear_impl(x_rem, weight, o0_r, o1_r, n0, n1, policy, workspace, stream);
         return;
     }
-    const std::int32_t T_pad    = (T + 15) & ~15;
+
+    const std::int32_t M_eff    = two_term ? (2 * T) : T;
+    const std::int32_t T_pad    = (M_eff + 15) & ~15;
     const std::int32_t T_sf_pad = (T_pad + 127) & ~127;
     const float gs_w            = 1.0f / weight.weight_scale_divisor;
-    const float gs_x            = 1.0f / weight.input_scale_divisor;
+    // For 2-term residual, use gs_x = 1/16 (covers block amax 0.0058..168 normal, 0.00073 subnormal)
+    const float gs_x            = two_term ? (1.0f / 16.0f) : (1.0f / std::max(weight.input_scale_divisor, 8.0f));
 
-    auto scope  = workspace.scope();
-    Tensor x_q  = workspace.alloc(DType::U8, {K / 2, T_pad});
-    Tensor x_s  = workspace.alloc(DType::U8, {K / 16, T_sf_pad});
-    Tensor out_pad;
-    __nv_bfloat16* d_dst = static_cast<__nv_bfloat16*>(out.data);
-    if (T != T_pad) {
-        out_pad = workspace.alloc(DType::BF16, {N, T_pad});
-        d_dst   = static_cast<__nv_bfloat16*>(out_pad.data);
+    auto scope = workspace.scope();
+    Tensor x_q = workspace.alloc(DType::U8, {K / 2, T_pad});
+    Tensor x_s = workspace.alloc(DType::U8, {K / 16, T_sf_pad});
+    Tensor out_tmp;
+    __nv_bfloat16* d_dst = out0_ptr;
+    if (two_term || out1_ptr != nullptr || T != T_pad) {
+        out_tmp = workspace.alloc(DType::BF16, {N, T_pad});
+        d_dst   = static_cast<__nv_bfloat16*>(out_tmp.data);
     }
 
     const int groups = K >> 4;
     const dim3 qgrid(static_cast<unsigned>(T_sf_pad), static_cast<unsigned>((groups + 127) / 128));
-    quantize_bf16_to_nvfp4_swizzled_kernel<<<qgrid, 128, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data),
-        static_cast<std::uint8_t*>(x_q.data),
-        static_cast<std::uint8_t*>(x_s.data),
-        T, T_pad, T_sf_pad, K, gs_x);
+    if (two_term) {
+        if (rht16) {
+            quantize_bf16_to_nvfp4_2term_kernel<true><<<qgrid, 128, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data), static_cast<std::uint8_t*>(x_q.data),
+                static_cast<std::uint8_t*>(x_s.data), T, T_pad, T_sf_pad, K, gs_x);
+        } else {
+            quantize_bf16_to_nvfp4_2term_kernel<false><<<qgrid, 128, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data), static_cast<std::uint8_t*>(x_q.data),
+                static_cast<std::uint8_t*>(x_s.data), T, T_pad, T_sf_pad, K, gs_x);
+        }
+    } else {
+        if (rht16) {
+            quantize_bf16_to_nvfp4_1term_kernel<true><<<qgrid, 128, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data), static_cast<std::uint8_t*>(x_q.data),
+                static_cast<std::uint8_t*>(x_s.data), T, T_pad, T_sf_pad, K, gs_x);
+        } else {
+            quantize_bf16_to_nvfp4_1term_kernel<false><<<qgrid, 128, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data), static_cast<std::uint8_t*>(x_q.data),
+                static_cast<std::uint8_t*>(x_s.data), T, T_pad, T_sf_pad, K, gs_x);
+        }
+    }
     CUDA_CHECK(cudaGetLastError());
 
     auto& st = CublasLtNvfp4State::get();
@@ -327,7 +609,8 @@ void nvfp4_cublaslt_linear(const Tensor& x, const Weight& weight, Tensor& out,
     bool ok = false;
     {
         std::lock_guard<std::mutex> lock(st.mu);
-        if (st.ensure_init()) {
+        if (!capturing) (void)st.ensure_init();
+        if (st.handle != nullptr) {
             auto tune_for = [&](std::int32_t m_pad, cublasLtMatrixLayout_t lb_t,
                                 cublasLtMatrixLayout_t ld_t, const void* bx_ptr,
                                 const void* bs_ptr, void* out_ptr,
@@ -437,17 +720,49 @@ void nvfp4_cublaslt_linear(const Tensor& x, const Weight& weight, Tensor& out,
     cublasLtMatrixLayoutDestroy(lD);
     cublasLtMatmulDescDestroy(desc);
     if (!ok) {
-        throw std::runtime_error("nvfp4_cublaslt: cublasLtMatmul failed");
+        throw std::runtime_error("nvfp4_cublaslt: cublasLtMatmul failed (N=" + std::to_string(N) + " K=" + std::to_string(K) + " T=" + std::to_string(T) + " T_pad=" + std::to_string(T_pad) + " handle=" + std::to_string(st.handle != nullptr) + " cap=" + std::to_string(capturing) + ")");
     }
-    if (T != T_pad) {
-        CUDA_CHECK(cudaMemcpyAsync(out.data, d_dst,
+    if (two_term) {
+        const int vec_n = N >> 3;
+        if (out1_ptr != nullptr) {
+            add_2term_split2_bf16_kernel<<<dim3((vec_n + 255) / 256, static_cast<unsigned>(T)), 256, 0, stream>>>(
+                d_dst, out0_ptr, out1_ptr, N, n0, n1, T);
+        } else {
+            add_2term_bf16_kernel<<<dim3((vec_n + 255) / 256, static_cast<unsigned>(T)), 256, 0, stream>>>(
+                d_dst, out0_ptr, N, T);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    } else if (out1_ptr != nullptr) {
+        const int vec_n = N >> 3;
+        split2_bf16_kernel<<<dim3((vec_n + 255) / 256, static_cast<unsigned>(T)), 256, 0, stream>>>(
+            d_dst, out0_ptr, out1_ptr, N, n0, n1, T);
+        CUDA_CHECK(cudaGetLastError());
+    } else if (T != T_pad) {
+        CUDA_CHECK(cudaMemcpyAsync(out0_ptr, d_dst,
                                    static_cast<std::size_t>(N) * static_cast<std::size_t>(T) * 2ULL,
                                    cudaMemcpyDeviceToDevice, stream));
     }
 #else
-    (void)x; (void)weight; (void)out; (void)workspace; (void)stream;
+    (void)x; (void)weight; (void)out0_ptr; (void)out1_ptr; (void)n0; (void)n1; (void)policy; (void)workspace; (void)stream;
     throw std::runtime_error("nvfp4_cublaslt: requires CUDA 12.8+");
 #endif
+}
+} // namespace
+
+void nvfp4_cublaslt_linear(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
+                           WorkspaceArena& workspace, cudaStream_t stream) {
+    nvfp4_cublaslt_linear_impl(x, weight, static_cast<__nv_bfloat16*>(out.data), nullptr,
+                               weight.n, 0, policy, workspace, stream);
+}
+
+void nvfp4_cublaslt_linear_split2(const Tensor& x, const Weight& weight,
+                                  Tensor& out0, Tensor& out1, LinearPolicy policy,
+                                  WorkspaceArena& workspace, cudaStream_t stream) {
+    nvfp4_cublaslt_linear_impl(x, weight, static_cast<__nv_bfloat16*>(out0.data),
+                               static_cast<__nv_bfloat16*>(out1.data),
+                               static_cast<std::int32_t>(out0.ne[0]),
+                               static_cast<std::int32_t>(out1.ne[0]),
+                               policy, workspace, stream);
 }
 
 Weight convert_fp8_row_bf16_to_nvfp4(const Weight& fp8_w, std::vector<void*>& owned_buffers,

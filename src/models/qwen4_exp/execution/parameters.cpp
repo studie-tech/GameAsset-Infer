@@ -1,4 +1,7 @@
 #include "models/qwen4_exp/execution/parameters.h"
+#include "ops/linear/bf16/bf16_cublaslt.h"
+#include "ops/offloaded_sparse_moe/cuda/qwen4_b300_moe.h"
+#include "ops/linear/nvfp4/nvfp4_cublaslt.h"
 
 #include "core/device.h"
 #include "core/weight_view.h"
@@ -391,6 +394,7 @@ private:
 } // namespace
 
 Parameters::Parameters(const Model& source) : model(source) {
+    if (ops::detail::nvfp4_cublaslt_eligible(128, 64)) { ops::detail::nvfp4_cublaslt_ensure_ready(); }
     const Prepare prepare(source);
     const auto& w = source.weights();
     const auto& c = source.config().text;
@@ -561,6 +565,71 @@ Parameters::Parameters(const Model& source) : model(source) {
         vision = with_context("vision", [&] { return prepare.vision(*w.vision); });
         if (vision->merger_fc2.weight.n != static_cast<std::int32_t>(model.config().text.hidden_size)) {
             throw std::invalid_argument("Qwen4Exp vision: the merger's output width differs from the text hidden size");
+        }
+    }
+    if (ops::detail::bf16_cublaslt_enabled() && !c.lossless) {
+        std::size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (16ULL << 30)) {
+            ops::detail::bf16_cublaslt_ensure_ready();
+            auto pre = [](const LinearParameters& lp) {
+                if (!lp.is_ggml()) ops::detail::bf16_cublaslt_prewarm_weight(lp.weight);
+            };
+            if (output_head_q8) pre(*output_head_q8);
+            auto pre_hc = [&](const HyperConnectionParameters& hc) {
+                pre(hc.down);
+                pre(hc.up);
+                if (hc.inject) pre(*hc.inject);
+            };
+            pre_hc(final_mixer);
+            for (const auto& l : layers) {
+                pre_hc(l.attn_hc);
+                pre_hc(l.mlp_hc);
+                if (const auto* g = std::get_if<GdnParameters>(&l.mixer)) {
+                    pre(g->projection);
+                    pre(g->control);
+                    pre(g->output);
+                } else if (const auto* a = std::get_if<AttentionParameters>(&l.mixer)) {
+                    pre(a->projection);
+                    pre(a->output);
+                    if (a->index_projection) pre(*a->index_projection);
+                    if (a->kv_projection) pre(*a->kv_projection);
+                    if (a->index_key_projection) pre(*a->index_key_projection);
+                }
+                pre(l.moe.shared_gate_up);
+                pre(l.moe.shared_down);
+                if (l.ple) pre(l.ple->projection);
+            }
+            if (dflash2) {
+                pre(dflash2->feature_projection);
+                pre(dflash2->selector_hidden);
+                for (const auto& dl : dflash2->layers) {
+                    ops::detail::bf16_cublaslt_prewarm_weight(dl.query_key_value);
+                    pre(dl.context_key);
+                    pre(dl.context_value);
+                    pre(dl.output);
+                    pre(dl.gate_up);
+                    pre(dl.down);
+                    pre(dl.attention_projection);
+                    pre(dl.mlp_projection);
+                }
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+    }
+    if (ops::qwen4_b300_moe_enabled() && !c.lossless &&
+        c.hidden_size == 2048 && c.moe.intermediate == 512) {
+        std::size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (64ULL << 30)) {
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                if (banks[i].planes.device_records != nullptr &&
+                    banks[i].planes.gate_up_format == QType::NVFP4_MUL) {
+                    ops::qwen4_b300_moe_prewarm_layer(banks[i].planes.device_records,
+                                                      banks[i].planes.record_stride,
+                                                      layers[i].moe.device_scales,
+                                                      c.moe.experts);
+                }
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
         }
     }
 }

@@ -3,6 +3,7 @@
 
 #include "ops/linear_attention/gated_delta_net/common.h"
 #include "ops/linear_attention/gated_delta_net/launch.h"
+#include "infernix/types.h"
 
 #include <algorithm>
 #include <array>
@@ -19,7 +20,7 @@ namespace infernix::ops {
 namespace {
 
 constexpr std::int32_t kStateDim    = detail::gated_delta_net::kStateDim;
-constexpr std::int32_t kMaximumRows = 16;
+constexpr std::int32_t kMaximumRows = static_cast<std::int32_t>(kMaximumConcurrency);
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;

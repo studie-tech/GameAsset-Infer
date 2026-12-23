@@ -1,3 +1,4 @@
+#include "infernix/types.h"
 #include "core/weight.h"
 #include "ops/gdn_input_proj/fp8/fp8_gdn_conv_plan.h"
 
@@ -138,7 +139,7 @@ Fp8GdnConvPlan fp8_gdn_conv_resolve_plan(const Fp8GdnConvShape& shape, LinearPol
 Fp8GdnConvPlan fp8_gdn_snapshot_resolve_plan(const Fp8GdnConvShape& shape, LinearPolicy policy,
                                              std::int32_t width, std::int32_t batch_size) {
     require_policy(policy, "fp8 GDN snapshot");
-    if (width <= 0 || batch_size <= 0 || batch_size > 16 || (batch_size > 1 && width > 64)) {
+    if (width <= 0 || batch_size <= 0 || batch_size > static_cast<std::int32_t>(kMaximumConcurrency) || (batch_size > 1 && width > 64)) {
         throw std::invalid_argument("fp8 GDN snapshot: invalid B/W domain");
     }
     return fp8_gdn_conv_resolve_plan(shape, policy, width, batch_size);
@@ -147,7 +148,7 @@ Fp8GdnConvPlan fp8_gdn_snapshot_resolve_plan(const Fp8GdnConvShape& shape, Linea
 Fp8GdnConvPlan fp8_gdn_record_resolve_plan(const Fp8GdnConvShape& shape, LinearPolicy policy,
                                            std::int32_t width, std::int32_t batch_size) {
     require_policy(policy, "fp8 GDN record");
-    if (width < 2 || width > 64 || batch_size <= 0 || batch_size > 16) {
+    if (width < 2 || width > 64 || batch_size <= 0 || batch_size > static_cast<std::int32_t>(kMaximumConcurrency)) {
         throw std::invalid_argument("fp8 GDN record: invalid B/W domain");
     }
     return fp8_gdn_conv_resolve_plan(shape, policy, width, batch_size);

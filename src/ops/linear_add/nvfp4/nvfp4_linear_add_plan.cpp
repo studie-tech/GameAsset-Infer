@@ -1,3 +1,4 @@
+#include "core/device.h"
 #include "core/weight.h"
 #include "ops/linear_add/nvfp4/nvfp4_linear_add_plan.h"
 
@@ -28,6 +29,7 @@ Nvfp4LinearAddRoute resolve_route(std::int32_t output_rows, std::int32_t input_r
         return Nvfp4LinearAddRoute::A16;
     }
     if (allows_a4_residual(policy)) {
+        if (!device_has_warp_block_scaled_mma()) { return Nvfp4LinearAddRoute::A16; }
         // From 5 tokens: in warm single-request DFlash2 verification rounds of 5-8 columns (RTX
         // 5090, 2026-10-28) the two-term routes of the MLP saved 0.7-1.2 ms per round against A16,
         // and greedy agreement with the lossless reference stayed at A16's (98.7 % against 98.4 %).
@@ -38,6 +40,7 @@ Nvfp4LinearAddRoute resolve_route(std::int32_t output_rows, std::int32_t input_r
     // N=5120, warmup 12 / repeat 60). A4 wins from 8 tokens up at both K=6144 (81.7 us vs 86.9 us A16 at T=8,
     // 330.8 vs 1008.6 at T=1024) and K=17408. The threshold (8) carried over from the RTX 5090 sweep still
     // matches GB10, so the value is unchanged; the crossover was re-confirmed on 48 SMs rather than assumed.
+    if (!device_has_warp_block_scaled_mma()) { return Nvfp4LinearAddRoute::A16; }
     const std::int32_t first_a4 = 8;
     return tokens >= first_a4 ? Nvfp4LinearAddRoute::A4 : Nvfp4LinearAddRoute::A16;
 }

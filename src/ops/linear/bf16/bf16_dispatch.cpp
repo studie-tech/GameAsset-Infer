@@ -1,3 +1,4 @@
+#include "ops/linear/bf16/bf16_cublaslt.h"
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/bf16/bf16_shapes.h"
 #include <array>
@@ -59,6 +60,13 @@ Bf16Launch select_bf16_launch(std::int32_t n, std::int32_t k, std::int32_t t, Li
 
 void bf16_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                    cudaStream_t stream) {
+    if (bf16_cublaslt_enabled() && !column_invariant(policy) && weight.qdata != nullptr &&
+        weight.n >= 32 && (weight.n % 8) == 0 && (weight.k % 8) == 0) {
+        bf16_cublaslt_gemm(static_cast<const __nv_bfloat16*>(x.data),
+                           static_cast<const __nv_bfloat16*>(weight.qdata),
+                           out.data, weight.n, weight.k, x.ne[1], out.dtype == DType::FP32, stream);
+        return;
+    }
     // FP32 output (a vocabulary head's logits): the runtime-shape fallback, the one route writing FP32.
     if (out.dtype == DType::FP32) {
         if (!valid_linear_policy(policy) || column_invariant(policy))

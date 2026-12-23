@@ -3,6 +3,7 @@
 #include "ops/projection_fp32/projection_fp32_mma.h"
 #include "ops/common/memory.cuh"
 #include "core/device.h"
+#include "ops/linear/bf16/bf16_cublaslt.h"
 #include "core/pdl.cuh"
 
 #include <cuda_bf16.h>
@@ -942,6 +943,13 @@ void detail::projection_fp32_route(const Tensor& x, const Weight& weight, Tensor
             "weight must be an aligned row-split q8_g32_fp16 or q4_g64_fp16 [N, K]");
     require(out.ne[0] == rows && out.ne[1] == columns && out.ne[2] == 1 && out.ne[3] == 1,
             "out must be FP32 [N, T]");
+    if (!q4) {
+        if (const __nv_bfloat16* bw = detail::bf16_cublaslt_find(weight.qdata); bw != nullptr) {
+            detail::bf16_cublaslt_gemm(static_cast<const __nv_bfloat16*>(x.data), bw, out.data,
+                                       rows, k, columns, true, stream);
+            return;
+        }
+    }
     const dim3 grid((rows + kRowsPerCta - 1) / kRowsPerCta, (columns + kColumns - 1) / kColumns);
     const std::size_t staged = static_cast<std::size_t>(std::min(kColumns, columns)) * k * sizeof(bf16);
     const int min_auto_tall = q4 ? kTallMinColumnsQ4 : kTallMinColumnsQ8;

@@ -16,7 +16,7 @@ constexpr std::int32_t kSparseMaxDrafts        = 63;
 constexpr std::int32_t kSparseCandidates       = 16;
 constexpr std::int32_t kSparsePhysicalRows     = 248320;
 constexpr std::int32_t kSparseTokenDomain      = 248077;
-constexpr std::int32_t kSparseMaxBatch         = 16;
+constexpr std::int32_t kSparseMaxBatch         = static_cast<std::int32_t>(kMaximumConcurrency);
 
 std::size_t speculative_workspace_row_bytes(std::int32_t token_domain, std::int32_t min_drafts,
                                             std::int32_t max_drafts) {

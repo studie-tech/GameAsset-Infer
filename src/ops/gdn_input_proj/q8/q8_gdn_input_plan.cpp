@@ -1,3 +1,4 @@
+#include "infernix/types.h"
 #include "core/weight.h"
 #include "ops/gdn_input_proj/q8/q8_gdn_input_plan.h"
 
@@ -105,7 +106,7 @@ Q8GdnInputPlan q8_gdn_input_resolve_plan(const Q8GdnInputProblem& problem,
 
 Q8GdnInputConvPlan q8_gdn_input_conv_resolve_plan(const Q8GdnInputProblem& problem,
                                                   std::int32_t batch_size, bool column_invariant) {
-    if (!q8_gdn_input_admits(problem) || batch_size <= 0 || batch_size > 16) {
+    if (!q8_gdn_input_admits(problem) || batch_size <= 0 || batch_size > static_cast<std::int32_t>(kMaximumConcurrency)) {
         throw std::invalid_argument(
             "Q8 GDN input conv: exact problem or column count is not admitted");
     }

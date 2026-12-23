@@ -1,3 +1,4 @@
+#include "core/device.h"
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_a4_plan.h"
 #include "ops/linear/nvfp4/nvfp4_launch.cuh"
@@ -107,7 +108,8 @@ void launch_nvfp4_n9856_k2048_split(const Tensor& x, const Weight& weight, Tenso
         {static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(gate.data),
          static_cast<__nv_bfloat16*>(k.data), static_cast<__nv_bfloat16*>(v.data),
          static_cast<__nv_bfloat16*>(iq.data), static_cast<__nv_bfloat16*>(ik.data)}};
-    if ((allows_a4_residual(policy) || has_route(routes, LinearRoutes::Nvfp4A4Pair)) &&
+    if (device_has_warp_block_scaled_mma() &&
+        (allows_a4_residual(policy) || has_route(routes, LinearRoutes::Nvfp4A4Pair)) &&
         x.ne[1] >= 33 && workspace != nullptr) {
         auto scope = workspace->scope();
         static const bool single_term_prefill = [] {
