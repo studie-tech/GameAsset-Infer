@@ -1,35 +1,72 @@
-# Infernix
+# GameAsset-Infer
 
-A from-scratch C++20/CUDA single-GPU inference engine retuned for the **NVIDIA DGX Spark** (`NVIDIA GB10`, `sm_121a`, 128 GB unified LPDDR5X, 64-bit Linux `aarch64`), based on [Infernix](https://github.com/Wallawalla47) and [NInfer](https://github.com/Neroued/ninfer).
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-16a34a?style=for-the-badge)](LICENSE)
+[![Spark Arena](https://img.shields.io/badge/Spark%20Arena-Leaderboard%20Profile-76b900?style=for-the-badge)](https://spark-arena.com/mathias2)
+[![GameAsset.dev](https://img.shields.io/badge/Powered%20By-GameAsset.dev-4f46e5?style=for-the-badge)](https://www.gameasset.dev)
+[![TheNinja-RPG](https://img.shields.io/badge/Production%20Game-TheNinja--RPG-dc2626?style=for-the-badge)](https://www.theninja-rpg.com)
+[![ReviewDuck.ai](https://img.shields.io/badge/AI%20Code%20Review-ReviewDuck.ai-f59e0b?style=for-the-badge)](https://www.reviewduck.ai)
 
-## Features
+**GameAsset-Infer** is an open-source, high-throughput **C++20 / CUDA** LLM inference engine tuned from first principles for **NVIDIA Blackwell** GPUs — spanning **DGX Spark (`NVIDIA GB10`, `sm_121a`)** and **B300 / GB300 (`sm_103a`)** — forked from [Infernix](https://github.com/Wallawalla47) and [NInfer](https://github.com/Neroued/ninfer) under the Apache 2.0 license.
 
-- **Native `sm_121a` Execution**: Retuned CUDA kernels (`NVFP4 A4` TMA, `1:1` FP32 Tensor Core accumulation, 24 MiB L2 CTA rasterization) with unified-memory MoE residency and streaming Per-Layer Embedding (PLE) n-gram tables.
-- **OpenAI & Anthropic HTTP Server**: `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, and `/v1/decide` with streaming, reasoning controls, tolerant tool-call recovery, and constrained decoding (JSON Schema, regex, GBNF, choice grammars).
-- **Multimodal Vision**: Built-in vision encoder support via `--vision`.
-- **Speculative Decoding**: Multi-Token Prediction (`--spec mtp`), DFlash2 companion drafting (`--spec dflash2 --draft-model`), and n-gram copy drafting.
-- **LoRA Adapters**: Runtime Hugging Face PEFT LoRA loading via `--lora <dir|adapter_model.safetensors>` with adjustable strength via `--lora-scale <float>` (supports `Qwen4ExpForCausalLM` `lm_head` adapters and Inkling 2).
-- **Hybrid Prefix Cache & Quantized KV**: Content-addressed 64-token KV + GDN/conv state snapshots across GPU, host RAM, and disk, with 7 KV cache formats (`bf16`, `fp8`, `int8`, `k8v4`, `nvfp4`, `k4v2`, `vq2`).
+Developed and maintained internally by **[GameAsset.dev](https://www.gameasset.dev)** (**Studie-Tech ApS**) to power our production Blackwell inference fleet alongside our open-source 3D texturing model **[GameAsset-Tex-4B](https://github.com/studie-tech/GameAsset-Tex-4B)**, our online RPG **[TheNinja-RPG](https://www.theninja-rpg.com)** ([GitHub](https://github.com/studie-tech/TheNinjaRPG)), and our AI code-review platform **[ReviewDuck.ai](https://www.reviewduck.ai)** ([Open-Review-Duck](https://github.com/studie-tech/open-review-duck)).
+
+---
+
+## Verified Blackwell Performance Highlights
+
+All numbers below are measured on **unmodified public Hugging Face weights** with full quality / perplexity verification (`0-TV` lossless speculative verification and `llama-benchy` coherence checks).
+
+### 1. NVIDIA DGX Spark (`GB10`, `sm_121a`, Single Node — 128 GB Unified LPDDR5X)
+Model: [`eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix`](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) + stock [`DFlash2`](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix), FP8 KV (`262K` context, `1.57M` KV capacity), clean 2-term W4A4 routed experts (`--expert-a4-activations`):
+
+| Metric (`llama-benchy`) | `c=1` | `c=2` | `c=5` | `c=10` |
+|---|---:|---:|---:|---:|
+| **`tg128 @ d0`** | **212.4 tok/s** | **283.7 tok/s** | **434.7 tok/s** | **645.9 tok/s** (`697` peak) |
+| **`tg128 @ d16384`** *(Spark Arena headline)* | **193.4 tok/s** | **251.9 tok/s** | **373.4 tok/s** | **557.1 tok/s** (`621` peak) |
+| **`pp2048 @ d0`** | **7,624 tok/s** | **7,575 tok/s** | **7,597 tok/s** | **7,645 tok/s** |
+| **`ctx_pp @ d16384..d100000`** | **8,702–8,996 tok/s** | **8,728–9,013 tok/s** | **8,749–9,028 tok/s** | **8,732–8,993 tok/s** |
+
+### 2. NVIDIA B300 SXM6 / GB300 (`sm_103a`, Single GPU — 268 GB HBM3e)
+Native `tcgen05` UMMA NVFP4/MXFP4 MoE kernels, pre-autotuned BF16/FP8/NVFP4 cuBLASLt paths with `N=264` 16-byte HC alignment, cached `(n, k, t, mode)` plan lookup, and variable-width packed prefill:
+
+| Workload | `pp2048` (`c1` → `c128`) | `ctx_pp @ d16384` | `tg128 @ d0` (`c1` / `c10` / `c128`) | Quality (`infernix-perplexity`) |
+|---|---:|---:|---:|---|
+| **`Qwen4-35B-A3B` (NVFP4 + DFlash2)** | **37.7k → 50.1k tok/s** (`50.8 ms` TTFT) | **51.0k tok/s** | **573 / 2,275 / 5,536 tok/s** (`7,020` peak) | **PPL `1.27799`**, `96.69%` top-1 (`fp8` KV) |
+| **`NemoChonk-Flash-422B-A24B` (MXFP4/FP8 + MTP)** | **10.0k–13.1k tok/s** (packed prefill) | **11.5k+ tok/s** | **300+ (`c1`) / 1,000+ (`c10`) tok/s** | Verified lossless (`0-TV` MTP & DSA) |
+
+---
+
+## Key Engine Optimizations (On Top of Upstream Infernix)
+
+- **GB10 (`sm_121a`) Kernel & Scheduler Stack**:
+  - `FP16` GDN recurrent state with **Fused Lazy GDN Fold** and per-row `valid_columns` early-stop.
+  - Weight-reusing dual-chunk `OMMA14` NVFP4 MoE (`7 blocks/SM`, zero register spills) + `INT8×INT8` Tensor Cores (`Q8A8` above threshold).
+  - Exact `0-TV` tiered LM head (`m48–m80`, `64K` hot rows, live-column compaction) and heterogeneous per-row DFlash2 draft trimming + `0-TV` proposal temperature cap.
+- **B300 / GB300 (`sm_103a`) Native Blackwell Ultra Backend**:
+  - Native `tcgen05.mma` NVFP4 & MXFP4 MoE prefill and decode kernels with TMA multicast / `live_mask` compaction.
+  - Autotuned BF16 / FP8 / NVFP4 cuBLASLt dispatch with `(n, k, t, mode)` plan caching and 16-byte alignment padding (`N=260 → 264`).
+  - Lossless **multi-request variable-width packed prefill** with hoisted dense GEMMs and batched admission (`c=1..128`).
+  - Batched sparse DSA decode and fused `uint4` FP8 quantization / wide-residual / norm kernels for `NemoChonkForCausalLM`.
+
+---
 
 ## Supported Models
 
-| Model | Architecture | Artifact / Download | Notes |
+| Model | Architecture | Quantization / Artifact | Targets |
 |---|---|---|---|
-| **Qwen3.8-Flash-Next** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ](https://huggingface.co/eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ) | `FastQ-RHT16` (`69.999 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP. |
-| **Qwen4-35B-A3B** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) | `FastQ-RHT16` (`21.2 GiB`), `--vision`, `--expert-a4-activations`, PLE n-gram volume, MTP, DFlash2. |
-| **Qwen4-35B-A3B (Dense8)** | `Qwen4ExpForCausalLM` | [eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-Dense8-Infernix) | `Dense8` (`21.8 GiB`), `--vision`, W4A16 two-term A4R experts, PLE n-gram volume, MTP, DFlash2. |
-| **Qwen4-35B-A3B DFlash2** | `Qwen4ExpForCausalLM` (draft) | [eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix) | Companion DFlash2 draft artifact (`525 MiB`) for `Qwen4-35B-A3B` via `--spec dflash2 --draft-model`. |
-| **Inkling 2 Mini** | — | [wallawalla47/Inkling-2-Mini-Infernix](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) | Pre-converted `.infernix` artifact. |
-| **NemoChonk-Nano-95B-A7B-Preview** | `NemoChonkForCausalLM` | [agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix](https://huggingface.co/agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix) | NVFP4 / MXFP4 MoE (`53.5 GiB`, 2 parts), `--vision` (Pixtral + Mistral3 `patch_merge`), FP8 KV & indexer (`PromptPv8`), FP16 GDP, MTP + SuffixAutomaton n-gram, `262K` context (`./tools/download_models.sh --nemochonk-nano`). |
-| **Qwen3.5 / Qwen3.6 / Qwen3.8** | `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM` | [huggingface.co/wallawalla47](https://huggingface.co/wallawalla47) | Dense and MoE checkpoints. |
+| **Qwen4-35B-A3B** | `Qwen4ExpForCausalLM` | [`eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix`](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) + [`DFlash2`](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix) | GB10, RTX 5090, B300/GB300 |
+| **Qwen3.8-Flash-Next (180B)** | `Qwen4ExpForCausalLM` | [`eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ`](https://huggingface.co/eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ) | GB10 (1-Spark), B300/GB300 |
+| **NemoChonk-Flash-422B-A24B** | `NemoChonkForCausalLM` | MXFP4/NVFP4/FP8 (`.infernix` + MTP + DSA) | B300 / GB300 (`268 GB+`) |
+| **NemoChonk-Nano-95B-A7B-Preview** | `NemoChonkForCausalLM` | [`agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix`](https://huggingface.co/agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix) | GB10 (1-Spark), B300/GB300 |
+| **Qwen3.5 / Qwen3.6 / Qwen3.8** | `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM` | Dense & MoE checkpoints ([`wallawalla47`](https://huggingface.co/wallawalla47)) | GB10, RTX 5090, B300/GB300 |
+| **Inkling 2 Mini** | `Inkling2` | [`wallawalla47/Inkling-2-Mini-Infernix`](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) | GB10, RTX 5090 |
 
-Other `.infernix` artifacts for **Qwen3.5**, **Qwen3.6**, and **Qwen3.8** can be found at [https://huggingface.co/wallawalla47](https://huggingface.co/wallawalla47).
+---
 
 ## Quick Start
 
 ### Prerequisites
-
-Ubuntu 24.04 LTS (`aarch64`), CUDA 13.0, GCC 13.3:
+Ubuntu 24.04 / 26.04 (`aarch64` for DGX Spark / GB300, or `x86_64` for B300 / RTX 5090), CUDA 13.0+, GCC 13.3+:
 
 ```bash
 sudo apt-get update && sudo apt-get install -y \
@@ -40,155 +77,83 @@ sudo apt-get update && sudo apt-get install -y \
 
 ### Build
 
+**DGX Spark (`GB10`, `sm_121a`):**
 ```bash
 cmake -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=121a
-ninja -C build-native -j "$(nproc)" infernix-serve infernix_bench
+ninja -C build-native -j "$(nproc)" infernix-serve infernix_bench infernix-perplexity
 ```
 
-> [`Dockerfile`](Dockerfile) is untested; native host builds are recommended.
-
-### Run
-
-Start the server with any `.infernix` artifact:
-
+**B300 / GB300 (`sm_103a`):**
 ```bash
-./build-native/apps/infernix-serve /path/to/model.infernix \
-  --chat-template tools/chat_templates/qwen3_8.jinja \
-  --host 0.0.0.0 --port 8000
+cmake -B build-b300 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=103a
+ninja -C build-b300 -j "$(nproc)" infernix-serve infernix_bench infernix-perplexity
 ```
 
-Or launch the `Qwen3.8-Flash-Next` (`FastQ-RHT16`) or `Qwen4-35B-A3B` (`FastQ-RHT16`, `Dense8`) preset via [`tools/run_qwen3.8_fn.sh`](tools/run_qwen3.8_fn.sh) or [`tools/run_qwen4_35b.sh`](tools/run_qwen4_35b.sh):
-
+**GeForce RTX 5090 (`sm_120a`, `x86_64`):**
 ```bash
-./tools/run_qwen3.8_fn.sh fastq
-./tools/run_qwen4_35b.sh --variant dense8
-SPEC_BACKEND=dflash2 ./tools/run_qwen4_35b.sh --variant dense8
-```
-
-See [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md) and [HTTP Serving](docs/serving.md) for concurrency queueing (`--pending-timeout-ms`, `--max-pending-requests`), PLE cache sizing (`--ngram-cache-mib`), and `INFERNIX_DRAFT_EXPERT_PRUNE`.
-
-### Serving Recipes & Launch Presets
-
-Ready-to-use server configurations live in [`recipes/`](recipes/README.md): TOML files read by
-`infernix-serve --config`, one per window and concurrency plan for `Qwen3.8-Flash-Next`,
-`Qwen4-35B-A3B`, and Inkling 2 Mini. Each recipe fixes the KV dtype, expert activation policy,
-context window, lane count, prefill chunk, n-gram cache, and speculation profile. The scripts in
-[`presets/`](presets/README.md) start the server with one recipe and its matching artifact:
-
-```bash
-ninja -C build-native infernix-serve
-
-# Qwen4-35B-A3B (FastQ-RHT16): one session at the full native 1M-token window
-./presets/qwen4-35b-a3b-1m-1lane.sh
-
-# Qwen3.8-Flash-Next (FastQ-RHT16): four sessions sharing a 524K-token KV pool, on port 8000
-PORT=8000 ./presets/qwen3.8-fastq-262k-4lane-524k-pool.sh
-
-# NemoChonk-Nano-95B-A7B-Preview (NVFP4/MXFP4): 8 lanes at 262K context (512K shared prefix KV pool)
-./tools/download_models.sh --nemochonk-nano
-HOST=0.0.0.0 PORT=8080 ./presets/nemochonk-nano-fast.sh
-```
-
-The presets resolve artifacts from `<repo>/models` by default. To serve from a shared model
-directory, set `MODELS_DIR`, or point `MODEL` and `NGRAM` at the artifact and n-gram volume
-directly:
-
-```bash
-MODELS_DIR=/opt/etc/models ./presets/qwen4-35b-a3b-262k-1lane.sh
-```
-
-Recipes can also be invoked without a preset. The artifact and n-gram volume always go on the
-command line; the TOML keys are the long option names without the leading `--`:
-
-```bash
-INFERNIX_EXPERTS_ON_GPU=1 \
-./build-native/apps/infernix-serve /path/to/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix \
-  --ngram-volume /path/to/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram \
-  --config recipes/qwen4-35b-a3b-1m-1lane.toml
-```
-
-Command-line options override the recipe file, but a flag set in the file cannot be turned off
-from the command line. Add `--plan` to print the resolved startup memory plan (weights, KV pool,
-workspace) before any weights load — useful for multi-lane plans near the unified-memory limit.
-
-### LoRA Adapters (`Qwen4-35B-A3B` Multilingual Fix)
-
-Infernix supports loading a single Hugging Face PEFT LoRA adapter at startup via `--lora` and scaling its strength with `--lora-scale` (default `1.0`).
-
-For `Qwen4-35B-A3B`, the [LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA](https://huggingface.co/LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA) adapter (`lm_head`, rank 29, 16 MiB VRAM) eliminates Simplified Chinese Hanzi leakage in non-Chinese languages (such as Thai, Korean, Japanese, and European languages) and works alongside DFlash2 speculative decoding without decode slowdown. Pass the `peft/` folder (containing `adapter_config.json` and `adapter_model.safetensors`, not the `.gguf` file):
-
-```bash
-./build-native/apps/infernix /path/to/Qwen4-35B-A3B-NVFP4-Infernix.infernix \
-  --spec dflash2 --draft-model /path/to/Qwen4-35B-A3B-DFlash2-Infernix.infernix \
-  --draft-tokens auto \
-  --lora /path/to/Qwen4-35B-A3B-Multilingual-LORA \
-  --lora-scale 0.8 \
-  --prompt "..."
-```
-
-> **Tip:** `--lora-scale 0.8` was measured as the lowest scale that eliminates Simplified Chinese Hanzi leakage on multilingual prompts while minimizing logit perturbation relative to the unadapted base model. Both `infernix` and `infernix-serve` accept `--lora` and `--lora-scale`.
-
-### RTX 5090 (`sm_120a`, x86-64)
-
-The same sources build and run on a single GeForce RTX 5090 (32 GB). Kernels and route tables are
-the GB10 ones: a cold-cache sweep found faster bit-exact 5090 routes for a few Qwen4 projections, but
-they lost 3.5% in end-to-end decode, so they are not used. CPU experts take the AVX2 / AVX-VNNI /
-AVX-512 VNNI routes on x86-64 hosts. Ubuntu 26.04 `x86_64`, CUDA 13.4:
-
-```bash
-sudo apt-get install -y libjpeg-turbo8-dev   # the repository pins the aarch64 libjpeg-turbo only
+sudo apt-get install -y libjpeg-turbo8-dev
 cmake -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120a
 ninja -C build-native -j "$(nproc)" infernix-serve
 ```
 
-On a discrete GPU the Qwen4 routed experts are uploaded to VRAM when they all fit with 4 GiB to
-spare (`INFERNIX_EXPERTS_ON_GPU=0` keeps them in pinned host memory instead). The defaults of
-`run_qwen4_35b.sh` size the KV cache for GB10's 128 GB; on 32 GB use one 262K request:
+### Serve (`Qwen4-35B-A3B` on DGX Spark GB10)
 
 ```bash
-KV_CAPACITY=262144 MAX_CONCURRENCY=1 ./tools/run_qwen4_35b.sh
+INFERNIX_EXPERTS_ON_GPU=1 \
+INFERNIX_TIERED_LM_HEAD=1 \
+INFERNIX_DRAFT_LM_HEAD_HOT_ONLY=1 \
+INFERNIX_TIERED_HOT_ROWS=65536 \
+INFERNIX_ADAPTIVE_GAMMA=1 \
+INFERNIX_DFLASH_TRIM_W=1 \
+INFERNIX_DEFERRED_GDN_FOLD=1 \
+INFERNIX_OMMA_MAX16=1 \
+INFERNIX_Q8_A8_MIN_TOKENS=48 \
+INFERNIX_DRAFT_EXPERT_PRUNE=0.20 \
+INFERNIX_DRAFT_TEMP_CAP=0.3 \
+./build-native/apps/infernix-serve /path/to/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix.infernix \
+  --model-id qwen4-35b-a3b \
+  --ngram-volume /path/to/Qwen4-35B-A3B-NVFP4-Infernix.infernix.ngram \
+  --ngram-residency ram \
+  --max-context 262144 --kv-capacity 1572864 --kv-dtype fp8 \
+  --max-concurrency 10 --prefill-chunk 4096 --host-context-mib 16384 \
+  --expert-a4-activations --a8-activations \
+  --fast-path screened-lm-head --fast-path hc-i8-residual \
+  --fast-path qsa-blk8-pool --fast-path fp16-gdn-state \
+  --spec dflash2 --draft-model /path/to/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix.infernix \
+  --draft-tokens auto --ngram-draft-tokens 63 --ngram-min-match 8 \
+  --host 0.0.0.0 --port 8000
 ```
 
-Measured with `Qwen4-35B-A3B` `FastQ-RHT16` (converted with `--components text,vision,mtp
---screen-heads --proposal` from `RadixArk/Qwen4-35B-A3B-NVFP4`), int8 KV, MTP + LM-head draft, `c1`:
-11.5 s startup, 20.3 GiB weights + 3.0 GiB KV in VRAM, n-gram table in RAM (19.1 GiB);
-greedy decode 425-602 tok/s on 600-700 token answers (prose / code / summary / French);
-138K-token prompt prefill 6.0 s cold, 0.1 s from the prefix cache.
+Ready-to-use presets and TOML recipes live in [`presets/`](presets/README.md) and [`recipes/`](recipes/README.md) (including [`presets/nemochonk-flash-b300.sh`](presets/nemochonk-flash-b300.sh), [`presets/nemochonk-nano-fast.sh`](presets/nemochonk-nano-fast.sh), and [`presets/qwen3.8-fastq-262k-4lane-524k-pool.sh`](presets/qwen3.8-fastq-262k-4lane-524k-pool.sh)).
 
-## Performance Snapshot (`NVIDIA GB10`)
+---
 
-Measured on `Qwen3.8-Flash-Next` (`FastQ-RHT16`, `int8` KV cache, `68.8 GiB` GPU weights, `~14–16s` startup):
+## About Studie-Tech ApS & Our Ecosystem
 
-| Benchmark | Result |
-|---|---|
-| **`llama-benchy` (`pp2048 tg128 @ d0`, `c1 / c2 / c4`)** | `107.2` / `155.1` / `220.0 tok/s` |
-| **Greedy decode (`c1`, real prompts, MTP)** | `101.6–122.5 tok/s` (`76.9–82.0%` acceptance) |
-| **`262K` NIAH Gate (`2048` needles)** | **PASS (`2048/2048`)** at `163.4–365.6 tok/s` |
-| **`tool-eval-bench` (`HC4-W4Dense`)** | **99 / 100** (`68` passed, `0` partial, `1` failed) |
+GameAsset-Infer is built for internal production workloads and shared openly with the NVIDIA DGX Spark & Blackwell developer community:
+
+- **[GameAsset.dev](https://www.gameasset.dev)** — Production AI pipeline for 3D models, rigging, animation, and looping sprites for game developers (see also **[GameAsset-Tex-4B](https://github.com/studie-tech/GameAsset-Tex-4B)**).
+- **[TheNinja-RPG](https://www.theninja-rpg.com)** — Long-running browser ninja RPG ([open-source Core 4](https://github.com/studie-tech/TheNinjaRPG)) utilizing our local AI asset and inference stack.
+- **[ReviewDuck.ai](https://www.reviewduck.ai)** — Human-centric AI code & research review platform ([open-review-duck](https://github.com/studie-tech/open-review-duck)).
+- **Spark Arena Benchmarks** — Follow our verified DGX Spark cluster benchmarks at **[spark-arena.com/mathias2](https://spark-arena.com/mathias2)** and on the **[NVIDIA Developer Forums](https://forums.developer.nvidia.com/u/nano.mathias)**.
+
+---
 
 ## Documentation
 
-> **Note:** Documentation for the DGX Spark build is in progress. Join the [Discord channel](https://discord.gg/4c5ZJ8rjtw) with any questions.
+- [CLI Guide](docs/cli.md) · [HTTP Serving & API Reference](docs/serving.md)
+- [Serving Recipes](recipes/README.md) · [Launch Presets](presets/README.md)
+- [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md) · [Weight Conversion Guide](docs/weight-conversion.md) · [Perplexity & Quality Evaluation](docs/perplexity.md)
+- [Performance Overview](docs/performance.md) · [GB10 Optimization Roadmap](docs/gb10_roadmap.md) · [Engine Architecture](docs/maintainer/engine-architecture.md)
 
-**User Guides**
-- [CLI Guide](docs/cli.md)
-- [HTTP Serving & API Reference](docs/serving.md)
-- [Serving Recipes](recipes/README.md)
-- [Launch Presets](presets/README.md)
-- [Qwen3.8-Flash-Next Guide](docs/qwen3_8-flash-next.md)
-- [Weight Conversion Guide](docs/weight-conversion.md)
-- [Perplexity & Quality Evaluation](docs/perplexity.md)
+---
 
-**Engineering & Architecture**
-- [Performance Overview](docs/performance.md)
-- [GB10 Optimization Roadmap](docs/gb10_roadmap.md)
-- [Engine Architecture](docs/maintainer/engine-architecture.md)
-- [Numerical Acceptance Policy](docs/maintainer/model-quality.md)
-- [Documentation Map](docs/README.md)
+## Upstream Credits & License
 
-## Credits
+Licensed under **Apache License 2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 
-- **[Infernix](https://github.com/Wallawalla47)** ([Wallawalla47](https://github.com/Wallawalla47)) — base engine, `.infernix` v3 container, hybrid prefix cache, and `Qwen3.8-Flash-Next`
-- **[NInfer](https://github.com/Neroued/ninfer)** ([Neroued](https://github.com/Neroued)) — original C++/CUDA engine and artifact architecture
-- **[Strata](https://github.com/Niko1221/Strata)** ([Niko1221](https://github.com/Niko1221)) — single-GPU `Qwen3.8-Flash-Next` execution
-- [IST-DASLab](https://github.com/IST-DASLab) (`llmq`), HyperQuant, Four Over Six, the Qwen team, and NVIDIA
+Built on the outstanding work of:
+- **[Infernix](https://github.com/Wallawalla47)** ([Wallawalla47](https://github.com/Wallawalla47)) — base engine, `.infernix` v3 container, hybrid prefix cache, and `Qwen3.8` / `Qwen4` / `NemoChonk` runtime
+- **[NInfer](https://github.com/Neroued/ninfer)** ([Neroued](https://github.com/Neroued/ninfer)) — original C++/CUDA engine and artifact architecture
+- **[Strata](https://github.com/Niko1221/Strata)** ([Niko1221](https://github.com/Niko1221/Strata)) — single-GPU `Qwen3.8-Flash-Next` execution
+- [eugene-kamenev](https://huggingface.co/eugene-kamenev), [agostino-code](https://huggingface.co/agostino-code), [IST-DASLab](https://github.com/IST-DASLab) (`llmq`), HyperQuant, Four Over Six, Qwen, Mistral AI, and NVIDIA

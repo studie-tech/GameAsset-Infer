@@ -1,0 +1,13 @@
+GameAsset-Infer
+Copyright 2026 Studie-Tech ApS (https://www.gameasset.dev)
+
+This project is an Apache-2.0 derivative work based on Infernix and NInfer:
+- Infernix (https://github.com/Wallawalla47) — base engine, .infernix v3 container, hybrid prefix cache, and Qwen3.8 / Qwen4 / NemoChonk execution paths
+- NInfer (https://github.com/Neroued/ninfer) — original C++20/CUDA inference engine and artifact architecture
+- Strata (https://github.com/Niko1221/Strata) — single-GPU Qwen3.8-Flash-Next execution
+- IST-DASLab (llmq), HyperQuant, Four Over Six, eugene-kamenev, agostino-code, the Qwen team, Mistral AI, and NVIDIA
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+Significant modifications by Studie-Tech ApS include:
+- Native NVIDIA Blackwell GB10 (sm_121a) Qwen4-35B-A3B V2-V7 optimizations (FP16 GDN state with fused lazy fold, weight-reusing dual-chunk OMMA14, INT8xINT8 Q8A8, 0-TV tiered LM head, heterogeneous per-row DFlash2 drafting, and 0-TV proposal temperature cap)
+- Native NVIDIA Blackwell Ultra B300 / GB300 (sm_103a) backend with tcgen05 UMMA NVFP4/MXFP4 MoE kernels, autotuned BF16/FP8/NVFP4 cuBLASLt paths, variable-width packed prefill, and batched sparse DSA attention for NemoChonk-Flash-422B and Qwen4-35B-A3B
