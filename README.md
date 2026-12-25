@@ -12,30 +12,6 @@ Developed and maintained internally by **[GameAsset.dev](https://www.gameasset.d
 
 ---
 
-## Verified Blackwell Performance Highlights
-
-All numbers below are measured on **unmodified public Hugging Face weights** with full quality / perplexity verification (`0-TV` lossless speculative verification and `llama-benchy` coherence checks).
-
-### 1. NVIDIA DGX Spark (`GB10`, `sm_121a`, Single Node — 128 GB Unified LPDDR5X)
-Model: [`eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix`](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix) + stock [`DFlash2`](https://huggingface.co/eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix), FP8 KV (`262K` context, `1.57M` KV capacity), clean 2-term W4A4 routed experts (`--expert-a4-activations`):
-
-| Metric (`llama-benchy`) | `c=1` | `c=2` | `c=5` | `c=10` |
-|---|---:|---:|---:|---:|
-| **`tg128 @ d0`** | **212.4 tok/s** | **283.7 tok/s** | **434.7 tok/s** | **645.9 tok/s** (`697` peak) |
-| **`tg128 @ d16384`** *(Spark Arena headline)* | **193.4 tok/s** | **251.9 tok/s** | **373.4 tok/s** | **557.1 tok/s** (`621` peak) |
-| **`pp2048 @ d0`** | **7,624 tok/s** | **7,575 tok/s** | **7,597 tok/s** | **7,645 tok/s** |
-| **`ctx_pp @ d16384..d100000`** | **8,702–8,996 tok/s** | **8,728–9,013 tok/s** | **8,749–9,028 tok/s** | **8,732–8,993 tok/s** |
-
-### 2. NVIDIA B300 SXM6 / GB300 (`sm_103a`, Single GPU — 268 GB HBM3e)
-Native `tcgen05` UMMA NVFP4/MXFP4 MoE kernels, pre-autotuned BF16/FP8/NVFP4 cuBLASLt paths with `N=264` 16-byte HC alignment, cached `(n, k, t, mode)` plan lookup, and variable-width packed prefill:
-
-| Workload | `pp2048` (`c1` → `c128`) | `ctx_pp @ d16384` | `tg128 @ d0` (`c1` / `c10` / `c128`) | Quality (`infernix-perplexity`) |
-|---|---:|---:|---:|---|
-| **`Qwen4-35B-A3B` (NVFP4 + DFlash2)** | **37.7k → 50.1k tok/s** (`50.8 ms` TTFT) | **51.0k tok/s** | **573 / 2,275 / 5,536 tok/s** (`7,020` peak) | **PPL `1.27799`**, `96.69%` top-1 (`fp8` KV) |
-| **`NemoChonk-Flash-422B-A24B` (MXFP4/FP8 + MTP)** | **10.0k–13.1k tok/s** (packed prefill) | **11.5k+ tok/s** | **300+ (`c1`) / 1,000+ (`c10`) tok/s** | Verified lossless (`0-TV` MTP & DSA) |
-
----
-
 ## Key Engine Optimizations (On Top of Upstream Infernix)
 
 - **GB10 (`sm_121a`) Kernel & Scheduler Stack**:
