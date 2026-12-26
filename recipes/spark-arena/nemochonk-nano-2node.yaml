@@ -13,11 +13,11 @@ description: >-
 model: mistralai/NemoChonk-Nano-95B-A7B-Preview
 container: gameasset-infer-gb10-nemochonk-cluster:local
 cluster_only: true
-solo_only: false
+min_nodes: 2
+max_nodes: 2
 defaults:
   port: 8000
   host: 0.0.0.0
-  tensor_parallel: 1
   max_model_len: 262144
   served_model_name: mistralai/NemoChonk-Nano-95B-A7B-Preview
   max_concurrency: 6

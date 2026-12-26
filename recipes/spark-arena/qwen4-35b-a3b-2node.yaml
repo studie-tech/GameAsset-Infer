@@ -16,11 +16,11 @@ description: >-
 model: eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix
 container: gameasset-infer-gb10-v8-cluster:local
 cluster_only: true
-solo_only: false
+min_nodes: 2
+max_nodes: 2
 defaults:
   port: 8000
   host: 0.0.0.0
-  tensor_parallel: 1
   max_model_len: 262144
   served_model_name: qwen4-35b-a3b
   max_concurrency: 6

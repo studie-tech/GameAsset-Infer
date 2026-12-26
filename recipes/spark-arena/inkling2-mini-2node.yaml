@@ -14,11 +14,11 @@ description: >-
 model: thinkingmachines/Inkling-2-Mini
 container: gameasset-infer-gb10-inkling2-cluster:local
 cluster_only: true
-solo_only: false
+min_nodes: 2
+max_nodes: 2
 defaults:
   port: 8000
   host: 0.0.0.0
-  tensor_parallel: 1
   max_model_len: 131072
   served_model_name: thinkingmachines/Inkling-2-Mini
   max_concurrency: 6
