@@ -54,7 +54,7 @@ inline constexpr std::int32_t kSlidingSplits          = 18;  // the units a grou
 inline constexpr std::int32_t kFullSplits             = 32;
 inline constexpr std::int32_t kMaxAttentionLaneColumns = 16; // a group's columns
 inline constexpr std::int32_t kMaxAttentionColumns     = w4a4_moe::kMaxColumns;
-inline constexpr std::int32_t kMaxAttentionLanes       = 8;
+inline constexpr std::int32_t kMaxAttentionLanes       = 16;
 // A call's groups: each lane's columns in runs of at most kMaxAttentionLaneColumns.
 inline constexpr std::int32_t kMaxAttentionGroups =
     kMaxAttentionLanes + kMaxAttentionColumns / kMaxAttentionLaneColumns;

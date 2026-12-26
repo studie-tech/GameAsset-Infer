@@ -8,6 +8,7 @@
 #include "core/weight_view.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -396,8 +397,13 @@ std::vector<artifact::ObjectHandle> packable_objects(const TextWeights& w, const
 // earlier BF16 reference, KL 1.064e-2 with it and 1.066e-2 without, top-1 96.01 % and 96.05 %; against the current
 // build's BF16 the whole set reads KL 1.05e-2, top-1 96.06 %, PPL 4.03419 vs 4.03144). The message gates' downs
 // (-0.1 %, +0.1 %, +0.1 %) stay BF16.
+bool inkling2_tiered_head_enabled() noexcept {
+    const char* env = std::getenv("INFERNIX_INKLING2_TIERED_HEAD");
+    return env != nullptr && env[0] == '1';
+}
+
 std::vector<artifact::ObjectHandle> q8_objects(const TextWeights& w, const std::vector<PendingWeight>& pending,
-                                               const artifact::Reader& reader) {
+                                               const artifact::Reader& reader, bool include_head = true) {
     std::vector<bool> selected(pending.size(), false);
     const auto select = [&](WeightId id) {
         if (id.valid()) { selected.at(id.index) = true; }
@@ -409,7 +415,7 @@ std::vector<artifact::ObjectHandle> q8_objects(const TextWeights& w, const std::
             select(id);
         }
     }
-    select(w.output_head);
+    if (include_head) { select(w.output_head); }
     return objects_of(selected, pending, reader, 32);
 }
 
@@ -560,7 +566,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         }
     }
     if (options.w4_weights) {
-        out->w4_objects = q8_objects(out->weights, out->pending, reader);
+        const bool keep_bf16_head = !options.lossless && options.lora.empty() && inkling2_tiered_head_enabled();
+        out->w4_objects = q8_objects(out->weights, out->pending, reader, !keep_bf16_head);
     } else if (options.q8_weights) {
         out->q8_objects = q8_objects(out->weights, out->pending, reader);
     }

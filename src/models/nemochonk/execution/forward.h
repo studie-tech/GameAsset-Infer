@@ -84,7 +84,8 @@ struct PackedPrefillSegment {
 void prefill_forward_packed(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                             std::span<const PackedPrefillSegment> segments, WorkspaceArena& arena,
                             DeviceExecutionView execution, MoeSideStream* moe_side = nullptr,
-                            const ForwardFastPaths& fast = {});
+                            const ForwardFastPaths& fast = {},
+                            const DFlashFeatureSink* features = nullptr);
 
 void verify_forward(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                     Tensor* logits, WorkspaceArena& arena, DeviceExecutionView execution,

@@ -9,6 +9,7 @@
 #include "infernix/ops/inkling2_attention.h"
 #include "infernix/ops/inkling2_visit.h"
 #include "infernix/ops/rope.h"
+#include "infernix/ops/tiered_lm_head.h"
 #include "infernix/ops/w4a4_sparse_moe.h"
 #include "models/ablate/parameters.h"
 #include "models/inkling2/execution/lora_parameters.h"
@@ -131,6 +132,7 @@ struct Parameters {
     const std::uint16_t* final_norm     = nullptr;
     const float* output_query           = nullptr;
     Weight head;                                   // BF16 [V][H], FP32 logits
+    std::optional<ops::TieredLmHeadWeights> tiered_head;
     std::vector<LayerOperands> layers;
     std::optional<DSparkOperands> dspark;   // --spec dspark
     std::optional<DFlash2Operands> dflash2; // --spec dflash2

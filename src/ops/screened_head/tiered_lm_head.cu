@@ -575,7 +575,7 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
         }
     };
 
-    auto mma_step = [&](int x_col, float (&acc0)[M_TILES][4], float (&acc1)[M_TILES][4]) {
+    auto mma_step = [&](int stg, int x_col, float (&acc0)[M_TILES][4], float (&acc1)[M_TILES][4]) {
         uint32_t a0_0, a0_1, a0_2, a0_3;
         uint32_t a1_0, a1_1, a1_2, a1_3;
         ldmatrix_x4(a0_0, a0_1, a0_2, a0_3, &s_W[wid][ld_r][ld_c]);
@@ -583,7 +583,7 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
 #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
             uint32_t b0, b1;
-            ldmatrix_x2(b0, b1, &s_X[mt * 8 + xb_r][x_col]);
+            ldmatrix_x2(b0, b1, &s_X[stg][mt * 8 + xb_r][x_col]);
             mma_m16n8k16_f32_f16(acc0[mt][0], acc0[mt][1], acc0[mt][2], acc0[mt][3], a0_0, a0_1, a0_2, a0_3, b0, b1);
             mma_m16n8k16_f32_f16(acc1[mt][0], acc1[mt][1], acc1[mt][2], acc1[mt][3], a1_0, a1_1, a1_2, a1_3, b0, b1);
         }
@@ -656,7 +656,7 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
                         reinterpret_cast<uint4*>(&s_W[wid][lane][(sw_lane ^ 1) * 4])[0] =
                             *reinterpret_cast<const uint4*>(&wh[4]);
                         __syncwarp();
-                        mma_step(xoff + xb_c0, acc0, acc1);
+                        mma_step(stg, xoff + xb_c0, acc0, acc1);
                     }
                     {
                         __half2 wh[8];
@@ -668,7 +668,7 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
                         reinterpret_cast<uint4*>(&s_W[wid][lane][(sw_lane ^ 1) * 4])[0] =
                             *reinterpret_cast<const uint4*>(&wh[4]);
                         __syncwarp();
-                        mma_step(xoff + 8 + xb_c0, acc0, acc1);
+                        mma_step(stg, xoff + 8 + xb_c0, acc0, acc1);
                     }
                 }
             }
@@ -730,12 +730,12 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
                     {
                         store16_u1_sW(u & 0xFFFFu, &s_W[wid][lane][0], sw_lane);
                         __syncwarp();
-                        mma_step(xoff + xb_c0, acc0, acc1);
+                        mma_step(stg, xoff + xb_c0, acc0, acc1);
                     }
                     {
                         store16_u1_sW(u >> 16, &s_W[wid][lane][0], sw_lane);
                         __syncwarp();
-                        mma_step(xoff + 8 + xb_c0, acc0, acc1);
+                        mma_step(stg, xoff + 8 + xb_c0, acc0, acc1);
                     }
                 }
             }
@@ -1128,10 +1128,12 @@ template <class Fn>
 void with_tiered_hidden(int hidden, Fn&& fn) {
     if (hidden == 2048) {
         fn(std::integral_constant<int, 2048>{});
+    } else if (hidden == 2304) {
+        fn(std::integral_constant<int, 2304>{});
     } else if (hidden == 3072) {
         fn(std::integral_constant<int, 3072>{});
     } else {
-        throw std::invalid_argument("tiered_lm_head: only hidden_size in {2048, 3072} is supported");
+        throw std::invalid_argument("tiered_lm_head: only hidden_size in {2048, 2304, 3072} is supported");
     }
 }
 
@@ -1167,7 +1169,7 @@ TieredLmHeadWeights build_tiered_lm_head(const Tensor& bf16_head, const Weight& 
         vocab_rows = static_cast<std::int32_t>(bf16_head.ne[1]);
         padded_k   = hidden;
     }
-    require(hidden == 2048 || hidden == 3072, "only hidden_size in {2048, 3072} is supported");
+    require(hidden == 2048 || hidden == 2304 || hidden == 3072, "only hidden_size in {2048, 2304, 3072} is supported");
     require(valid_rows >= kTieredLmHeadTopK && valid_rows <= vocab_rows, "invalid valid_rows");
 
     const std::size_t super_groups = static_cast<std::size_t>(hidden / 128);

@@ -1,0 +1,24 @@
+# Inkling 2 Mini (Inkling2LoopForCausalLM) fast 10-lane GB10 serving recipe:
+# 10 lanes at 131,072 max context sharing a 2,621,440-token FP8 KV pool (~40.6 GiB) +
+# 24 GiB pinned host hybrid-snapshot prefix cache (~234 snapshot slots, 98% cache hits
+# through d100000 c=10), multi-request packed prefill up to 8,064 tokens (--decode-share 0.0),
+# --w4-weights, DFlash2 NVFP4 MLP companion drafter, n-gram copy drafts (7/4), and
+# conservative draft-only expert pruning (INFERNIX_DRAFT_EXPERT_PRUNE=0.18).
+
+chat-template = "tools/chat_templates/inkling2.jinja"
+model-id = "thinkingmachines/Inkling-2-Mini"
+max-context = 131072
+max-concurrency = 10
+kv-capacity = 2621440
+host-context-mib = 24576
+kv-dtype = "fp8"
+prefill-chunk = 8064
+decode-share = 0.0
+default-max-tokens = 32000
+w4-weights = true
+spec = "dflash2"
+draft-tokens = "auto"
+ngram-draft-tokens = 7
+ngram-min-match = 4
+reasoning-loop = "off"
+preserve-thinking = true

@@ -1,6 +1,9 @@
 #include "models/inkling2/execution/parameters.h"
 
+#include "core/device.h"
+#include <cuda_runtime.h>
 #include "core/weight_view.h"
+#include <cstdlib>
 #include "infernix/ops/attn_input_proj.h"
 #include "infernix/ops/weight_input.h"
 
@@ -316,6 +319,18 @@ Parameters::Parameters(const Model& source) : model(source) {
     if (w.dflash2) { dflash2 = dflash2_operands(model, *w.dflash2, *model.config().dflash2); }
     if (w.vision) { vision = vision_operands(model, *w.vision); }
     lora   = prepare_lora(model.lora(), c, model.options().lossless);
+    {
+        const char* env = std::getenv("INFERNIX_INKLING2_TIERED_HEAD");
+        const bool want = (env != nullptr && env[0] == '1');
+        if (want && !model.options().lossless && !lora && head.qtype == QType::BF16 && head.qdata != nullptr &&
+            c.hidden_size == 2304 && c.vocab_size >= static_cast<std::uint32_t>(ops::kTieredLmHeadTopK)) {
+            Tensor bf16_head(const_cast<void*>(head.qdata), DType::BF16,
+                             {static_cast<std::int32_t>(c.hidden_size), static_cast<std::int32_t>(c.vocab_size)});
+            tiered_head = ops::build_tiered_lm_head(bf16_head, Weight{}, static_cast<std::int32_t>(c.vocab_size),
+                                                    nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+    }
     ablate = prepare_ablate(model.ablate(), c.num_hidden_layers, c.hidden_size);
 }
 

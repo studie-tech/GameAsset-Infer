@@ -6,6 +6,7 @@
 #include "infernix/ops/inkling2_projections.h"
 #include "infernix/ops/inkling2_visit.h"
 #include "infernix/ops/linear.h"
+#include "infernix/ops/tiered_lm_head.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -1003,6 +1004,33 @@ void Forward::head(std::int32_t first, std::int32_t count, cudaStream_t stream) 
     }
     ik::softcap(b_.logits, static_cast<std::int64_t>(count) * c_.vocab_size, c_.final_logit_softcap, stream);
     mark("head");
+}
+
+void Forward::head_compact(std::int32_t first, std::int32_t count, Tensor& ids, Tensor& logits, Tensor& counts,
+                           WorkspaceArena& work, cudaStream_t stream) {
+    if (!p_.tiered_head || !p_.tiered_head->valid() || p_.head.qtype != QType::BF16 || p_.head.qdata == nullptr) {
+        throw std::logic_error("inkling2 forward: head_compact requires tiered_head and BF16 output_head");
+    }
+    if (first < 0 || count <= 0 || first + count > columns_ || count > kMaxForwardColumns) {
+        throw std::invalid_argument("inkling2 forward: head_compact columns out of range");
+    }
+    const std::int32_t cap = static_cast<std::int32_t>(ids.ne[0]);
+    const Tensor bf16_head(const_cast<void*>(p_.head.qdata), DType::BF16,
+                           {kH, static_cast<std::int32_t>(c_.vocab_size)});
+    const ops::ScreenedHeadPolicy policy{.margin = 8.0F, .rescored = cap};
+    for (std::int32_t off = 0; off < count; off += ops::kScreenedHeadMaxColumns) {
+        const std::int32_t chunk = std::min<std::int32_t>(ops::kScreenedHeadMaxColumns, count - off);
+        const Tensor x(const_cast<std::uint16_t*>(b_.final_hidden + static_cast<std::size_t>(first + off) * kH),
+                       DType::BF16, {kH, chunk});
+        Tensor ids_c    = ids.slice(1, off, chunk);
+        Tensor logits_c = logits.slice(1, off, chunk);
+        Tensor counts_c = counts.slice(0, off, chunk);
+        ops::tiered_lm_head_compact(x, bf16_head, Weight{}, *p_.tiered_head, policy, ids_c, logits_c, counts_c, work,
+                                    stream);
+        ik::softcap(static_cast<float*>(logits_c.data), static_cast<std::int64_t>(chunk) * cap,
+                    c_.final_logit_softcap, stream);
+    }
+    mark("head_compact");
 }
 
 void Forward::head_rows(std::span<const std::int32_t> columns, cudaStream_t stream) {

@@ -141,14 +141,14 @@ void gdp_conv_commit_multilayer_path(std::int32_t layers, std::int32_t width, st
                                      cudaStream_t stream = nullptr);
 
 struct GdpConvCommitBatchDesc {
-    static constexpr std::int32_t kMaxLanes = 8;
+    static constexpr std::int32_t kMaxLanes = 16;
     const void* in_rec[kMaxLanes]{};
     const std::uint64_t* state_ptrs[kMaxLanes]{};
     std::int32_t kept[kMaxLanes]{};
 };
 
 struct GdpSsmCommitBatchDesc {
-    static constexpr std::int32_t kMaxLanes = 8;
+    static constexpr std::int32_t kMaxLanes = 16;
     const void* k_norm_rec[kMaxLanes]{};
     const void* v_rec[kMaxLanes]{};
     const void* decay_rec[kMaxLanes]{};

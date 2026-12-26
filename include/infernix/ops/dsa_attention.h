@@ -107,7 +107,7 @@ void dsa_batch_append_kvi(std::int32_t lanes, std::int32_t tokens_per_lane, cons
                           const Tensor* ik_norm_b = nullptr, float norm_eps = 1.0e-6F);
 
 struct DsaBatchAttendDesc {
-    static constexpr std::int32_t kMaxLanes = 8;
+    static constexpr std::int32_t kMaxLanes = 16;
     const void* k_ptr[kMaxLanes]{};
     const void* v_ptr[kMaxLanes]{};
     const float* ks_ptr[kMaxLanes]{};
@@ -119,7 +119,7 @@ struct DsaBatchAttendDesc {
 // Device-resident descriptor for CUDA-Graph-captured single-graph batched DSA append + attend
 // (dense, pooled sparse, hierarchical, and unpooled/tree sparse).
 struct DsaGraphLayerDesc {
-    static constexpr std::int32_t kMaxLanes = 8;
+    static constexpr std::int32_t kMaxLanes = 16;
     void* k_ptr[kMaxLanes]{};
     void* v_ptr[kMaxLanes]{};
     void* ik_ptr[kMaxLanes]{};

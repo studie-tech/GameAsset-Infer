@@ -9,6 +9,7 @@
 #include "infernix/ops/inkling2_attention.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/speculative_round.h"
+#include "infernix/ops/tiered_lm_head.h"
 #include "infernix/ops/token_constraint.h"
 #include "models/inkling2/execution/dflash2.h"
 #include "models/inkling2/execution/dspark.h"
@@ -532,6 +533,19 @@ public:
             sparse_in_dev_         = sp + ops::inkling2::kDSparkBlock;
             sparse_out_dev_        = sparse_in_dev_ + 3 * kMaximumConcurrency;
             sparse_licensed_count_ = sparse_out_dev_ + kOutStride * kMaximumConcurrency;
+            if (p_.tiered_head && p_.tiered_head->valid()) {
+                constexpr std::size_t kCap = 64;
+                const std::size_t cols     = static_cast<std::size_t>(kMaxForwardColumns);
+                const std::size_t id_bytes = align_256(kCap * cols * 4);
+                const std::size_t lg_bytes = align_256(kCap * cols * 4);
+                const std::size_t ct_bytes = align_256(cols * 4);
+                compact_head_buf_          = DeviceBuffer(id_bytes + lg_bytes + ct_bytes);
+                auto* cp                   = static_cast<std::uint8_t*>(compact_head_buf_.p);
+                compact_ids_dev_           = reinterpret_cast<std::int32_t*>(cp);
+                compact_logits_dev_        = reinterpret_cast<float*>(cp + id_bytes);
+                compact_counts_dev_        = reinterpret_cast<std::int32_t*>(cp + id_bytes + lg_bytes);
+                compact_head_ws_.emplace(ops::tiered_lm_head_workspace_bytes(ops::kScreenedHeadMaxColumns));
+            }
         }
         {
             const char* bv = std::getenv("INFERNIX_INKLING2_BLOCK_VERIFICATION");
@@ -1398,7 +1412,7 @@ public:
         const Lane* joining = prefilling(companion);
         if (joining == nullptr) { return false; }
         const std::uint32_t unit = prefill_unit(*joining);
-        if (joining->processed + unit != joining->prompt_tokens || unit > Program::kPrefillCompanionTokens) { return false; }
+        if (unit == 0 || unit > Program::kPrefillCompanionTokens) { return false; }
         std::uint64_t columns = unit;
         for (const SequenceHandle& s : units) {
             const Lane* lane = prefilling(s);
@@ -1432,7 +1446,7 @@ public:
         const auto start = Clock::now();
         if (pending_) { throw std::logic_error("Inkling 2: a pending batch awaits its commit"); }
         if (lossless_ || sequences.empty() || sequences.size() > lanes_.size()) {
-            throw std::invalid_argument("Inkling 2: a prefill group is 1-8 prefilling lanes, not on --lossless");
+            throw std::invalid_argument("Inkling 2: a prefill group is 1-16 prefilling lanes, not on --lossless");
         }
         struct Unit {
             std::uint32_t index = 0, chunk = 0, column = 0;
@@ -1632,7 +1646,7 @@ public:
                         runtime::TokenMaskProvider* masks) {
         const auto start = Clock::now();
         if (pending_) { throw std::logic_error("Inkling 2: a pending batch awaits its commit"); }
-        if (sequences.empty() || sequences.size() > lanes_.size()) { throw std::invalid_argument("Inkling 2: a decode of 1-8 rows"); }
+        if (sequences.empty() || sequences.size() > lanes_.size()) { throw std::invalid_argument("Inkling 2: a decode of 1-16 rows"); }
         round_captured_ = false; // instantiate_graph and rows_graph's evictions set it
         // A row's round licenses at most its remaining generated tokens: a DSpark round needs two of them.
         const std::uint32_t remaining = budgets.empty() ? 0U : budgets[0].generated_tokens_remaining;
@@ -2990,8 +3004,24 @@ private:
 
     // A decode or verify call: the Forward with the head over every column, then its columns' context rows: DSpark's
     // every column (a rejected verify column's rows are overwritten before anything reads them), DFlash2's as `context`.
+    [[nodiscard]] bool compact_head_ready() const noexcept {
+        return p_.tiered_head && p_.tiered_head->valid() && compact_ids_dev_ != nullptr;
+    }
+
     void run_decode_call(std::int32_t columns, DraftContext context) {
         run_forward(0, columns);
+        if (drafter_) { drafter_->append(0, columns, device_.stream); }
+        if (dflash2_ && context == DraftContext::Columns) { dflash2_->context_columns(columns, device_.stream); }
+    }
+
+    void run_decode_call_compact(std::int32_t columns, DraftContext context) {
+        run_forward(0, 0);
+        constexpr std::int32_t kCap = 64;
+        Tensor c_ids(compact_ids_dev_, DType::I32, {kCap, columns});
+        Tensor c_logits(compact_logits_dev_, DType::FP32, {kCap, columns});
+        Tensor c_counts(compact_counts_dev_, DType::I32, {columns});
+        compact_head_ws_->reset();
+        forward_.head_compact(0, columns, c_ids, c_logits, c_counts, *compact_head_ws_, device_.stream);
         if (drafter_) { drafter_->append(0, columns, device_.stream); }
         if (dflash2_ && context == DraftContext::Columns) { dflash2_->context_columns(columns, device_.stream); }
     }
@@ -3227,9 +3257,14 @@ private:
         const auto n = static_cast<std::size_t>(columns);
         // Every column samples under the row's reasoning ban (an open reasoning excludes its end tokens).
         const runtime::ReasoningBan ban = masks != nullptr ? masks->reasoning_ban(0) : runtime::ReasoningBan{};
-        const bool sparse_accept        = is_dspark && dflash2_ && !o_.lossless && !ban.active() &&
+        const bool greedy_no_pen = !(lane.options.sampling.temperature > 0.0F) &&
+                                   lane.options.sampling.presence_penalty == 0.0F &&
+                                   lane.options.sampling.frequency_penalty == 0.0F &&
+                                   lane.options.sampling.dry_multiplier == 0.0F;
+        const bool sparse_accept = is_dspark && dflash2_ && !o_.lossless && !ban.active() &&
                                    (masks == nullptr || !masks->constrained(0)) &&
-                                   lane.options.sampling.temperature > 0.0F && k >= 1;
+                                   (lane.options.sampling.temperature > 0.0F || (compact_head_ready() && greedy_no_pen)) &&
+                                   k >= 1;
         std::uint64_t dead              = 0;
         const bool constrained          = masks != nullptr && masks->constrained(0);
         if (sparse_accept) {
@@ -3237,6 +3272,11 @@ private:
             CUDA_CHECK(cudaEventRecord(round_events_[2], device_.stream));
             if (o_.use_cuda_graph) {
                 sparse_verify_graph(index, k, block_verification_).launch(device_.stream);
+            } else if (compact_head_ready()) {
+                run_decode_call_compact(columns, DraftContext::Commit);
+                run_sparse_accept_compact(k, block_verification_);
+                CUDA_CHECK(cudaMemcpyAsync(sparse_host_out_, sparse_out_dev_, 4 * static_cast<std::size_t>(1 + columns),
+                                           cudaMemcpyDeviceToHost, device_.stream));
             } else {
                 run_decode_call(columns, DraftContext::Commit);
                 run_sparse_accept(k, block_verification_);
@@ -3592,9 +3632,13 @@ private:
             for (std::size_t b = 0; b < n; ++b) {
                 const std::size_t r      = order[b];
                 const std::uint32_t lane = index[r];
+                const auto& sp           = lanes_[lane].options.sampling;
+                const bool greedy_ok     = compact_head_ready() && !(sp.temperature > 0.0F) &&
+                                           sp.presence_penalty == 0.0F && sp.frequency_penalty == 0.0F &&
+                                           sp.dry_multiplier == 0.0F;
                 const bool eligible      = !o_.lossless && !lanes_[lane].constraint &&
                                       (masks == nullptr || (!masks->constrained(r) && !masks->reasoning_ban(r).active())) &&
-                                      lanes_[lane].options.sampling.temperature > 0.0F;
+                                      (sp.temperature > 0.0F || greedy_ok);
                 sparse_row[b] = eligible;
                 draws[b]      = dflash2_draw(lanes_[lane], eligible);
             }
@@ -3824,7 +3868,10 @@ private:
                 stage_sparse_verify_row(b, slot, lane, F, own[b]);
             }
         }
-        DecodeGraphExecutable& verify = rows_verify_graph(static_cast<std::int32_t>(n), K + 1); // n (K + 1) columns
+        const bool use_compact_batch = (ns_count == 0 && sparse_count > 0 && compact_head_ready());
+        DecodeGraphExecutable& verify =
+            use_compact_batch ? rows_verify_graph_compact(static_cast<std::int32_t>(n), K + 1)
+                              : rows_verify_graph(static_cast<std::int32_t>(n), K + 1); // n (K + 1) columns
         CUDA_CHECK(cudaEventRecord(round_events_[2], device_.stream));
         // The forward's graph, then (a constrained row's masks filled while it runs: column i samples under the mask of
         // its position after its drafts 0 .. i - 1) the sample / sparse accept of every row.
@@ -3845,8 +3892,13 @@ private:
             for (std::size_t b = 0; b < n; ++b) {
                 if (!sparse_accept_row[b]) { continue; }
                 const std::size_t r = order[b];
-                run_sparse_accept_row(static_cast<std::int32_t>(b), sparse_cfg_slot[b], offset[r], own[b],
-                                      block_verification_);
+                if (use_compact_batch) {
+                    run_sparse_accept_compact_row(static_cast<std::int32_t>(b), sparse_cfg_slot[b], offset[r], own[b],
+                                                  block_verification_);
+                } else {
+                    run_sparse_accept_row(static_cast<std::int32_t>(b), sparse_cfg_slot[b], offset[r], own[b],
+                                          block_verification_);
+                }
             }
             CUDA_CHECK(cudaMemcpyAsync(sparse_host_out_, sparse_out_dev_, 4 * kOutStride * n,
                                        cudaMemcpyDeviceToHost, device_.stream));
@@ -3996,6 +4048,12 @@ private:
         return rows_graph(key, [&] { run_decode_call(rows * width, DraftContext::Commit); });
     }
 
+    DecodeGraphExecutable& rows_verify_graph_compact(std::int32_t rows, std::int32_t width) {
+        const std::uint64_t key = (1ULL << 63) | (1ULL << 61) | (1ULL << 58) | kForwardOnlyGraph |
+                                  static_cast<std::uint64_t>(rows) << 8 | static_cast<std::uint32_t>(width);
+        return rows_graph(key, [&] { run_decode_call_compact(rows * width, DraftContext::Commit); });
+    }
+
     // A graph of rounds of several rows by key, captured on first use; the least recently used is destroyed once
     // kRowsGraphs are held (the graphs' allowance counts kRowsGraphs).
     template <class Body>
@@ -4140,6 +4198,38 @@ private:
 
     void run_sparse_accept(std::int32_t k, bool block_ver) { run_sparse_accept_row(0, 0, 0, k, block_ver); }
 
+    void run_sparse_accept_compact_row(std::int32_t row, std::size_t cfg_slot, std::int32_t col_offset, std::int32_t k,
+                                       bool block_ver) {
+        constexpr std::size_t kOutStride = 1 + ops::inkling2::kDSparkBlock;
+        constexpr std::int32_t kCap      = 64;
+        const std::int32_t columns       = k + 1;
+        const Tensor c_ids(compact_ids_dev_ + static_cast<std::size_t>(col_offset) * kCap, DType::I32,
+                           {kCap, columns, 1});
+        const Tensor c_logits(compact_logits_dev_ + static_cast<std::size_t>(col_offset) * kCap, DType::FP32,
+                              {kCap, columns, 1});
+        const Tensor c_counts(compact_counts_dev_ + col_offset, DType::I32, {columns, 1});
+        const Tensor drafts        = dflash2_->device_drafts_row(row, k);
+        const Tensor candidate_ids = dflash2_->device_candidates_row(row, k);
+        const Tensor proposal_q    = dflash2_->device_proposal_q_row(row, k);
+        std::int32_t* in_dev       = sparse_in_dev_ + static_cast<std::size_t>(row) * 3;
+        std::int32_t* out_dev      = sparse_out_dev_ + static_cast<std::size_t>(row) * kOutStride;
+        const Tensor current_extents(in_dev, DType::I32, {1});
+        Tensor round_lengths(in_dev + 1, DType::I32, {1});
+        Tensor round_anchors(in_dev + 2, DType::I32, {1});
+        Tensor accepted_drafts(out_dev, DType::I32, {1});
+        Tensor licensed_tokens(out_dev + 1, DType::I32, {columns, 1});
+        Tensor licensed_counts(sparse_licensed_count_ + row, DType::I32, {1});
+        ops::speculative_accept_compact_drafts(
+            c_ids, c_logits, c_counts, drafts, current_extents, round_lengths, round_anchors, licensed_tokens,
+            licensed_counts, accepted_drafts, vocab_,
+            static_cast<const ops::SamplingConfig*>(configs_.p) + cfg_slot, device_.stream,
+            {.all_rows_greedy_without_penalties = false, .block_verification = block_ver}, candidate_ids, proposal_q);
+    }
+
+    void run_sparse_accept_compact(std::int32_t k, bool block_ver) {
+        run_sparse_accept_compact_row(0, 0, 0, k, block_ver);
+    }
+
     void finish_sparse_verify(std::int32_t columns) {
         const auto wait = Clock::now();
         CUDA_CHECK(cudaStreamSynchronize(device_.stream));
@@ -4162,8 +4252,13 @@ private:
         if (found == graphs_.end()) {
             DecodeGraphDefinition definition;
             definition.capture(device_.stream, [&] {
-                run_decode_call(columns, DraftContext::Commit);
-                run_sparse_accept(k, block_ver);
+                if (compact_head_ready()) {
+                    run_decode_call_compact(columns, DraftContext::Commit);
+                    run_sparse_accept_compact(k, block_ver);
+                } else {
+                    run_decode_call(columns, DraftContext::Commit);
+                    run_sparse_accept(k, block_ver);
+                }
                 CUDA_CHECK(cudaMemcpyAsync(sparse_host_out_, sparse_out_dev_,
                                            4 * static_cast<std::size_t>(1 + columns), cudaMemcpyDeviceToHost,
                                            device_.stream));
@@ -4755,6 +4850,11 @@ private:
     std::array<std::unique_ptr<qwen3_5::detail::NgramProposer>, kMaximumConcurrency> ngrams_;
     std::array<std::size_t, kMaximumConcurrency> ngram_indexed_{};
     DeviceBuffer images_, counts_, configs_, positions_, sampled_, gathered_, sparse_io_;
+    DeviceBuffer compact_head_buf_;
+    std::optional<WorkspaceArena> compact_head_ws_;
+    std::int32_t* compact_ids_dev_    = nullptr;
+    float* compact_logits_dev_        = nullptr;
+    std::int32_t* compact_counts_dev_ = nullptr;
     std::size_t gathered_rows_ = 0;
     DeviceBuffer score_hidden_; // ScoreOptions::prompt_hidden_states: BF16 [layers][H]
     StateView view_;
@@ -4962,7 +5062,7 @@ std::uint32_t pages_per_lane(std::uint32_t max_context) noexcept {
 ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Config& config) {
     if (options.max_context == 0) { throw std::invalid_argument("Inkling 2: max_context must be positive"); }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("Inkling 2: max_concurrency must be 1-8");
+        throw std::invalid_argument("Inkling 2: max_concurrency must be 1-16");
     }
     if (options.prefill_chunk == 0 || options.prefill_chunk > static_cast<std::uint32_t>(kMaxPrefillChunk)) {
         throw std::invalid_argument("Inkling 2: prefill chunks are 1-8191 columns");

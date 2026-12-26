@@ -1,0 +1,53 @@
+recipe_version: '1'
+name: NemoChonk-Nano-95B-A7B-NVFP4-DFlash2-GameAsset-Infer
+description: >-
+  GameAsset-Infer (https://github.com/studie-tech/GameAsset-Infer), an open Apache-2.0
+  fork of Infernix maintained by Studie-Tech ApS for GameAsset.dev (www.gameasset.dev),
+  TheNinja-RPG (www.theninja-rpg.com), and ReviewDuck.ai (www.reviewduck.ai).
+  NemoChonk-Nano-95B-A7B-Preview NVFP4/MXFP4 (53.5 GiB GPU weights, unmodified public
+  agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix) with DFlash2 companion
+  drafter (eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix), FP8 DSA KV + indexer,
+  FP16 GDP state, 2.1M-token dynamic shared VMM KV pool, 14 GiB hybrid prefix cache,
+  10-lane monolithic BatchDecodeGraph (DSA/GDP/DFlash2 kMaxLanes=16), tiered Hadamard-32
+  LM head, and GB10 multi-request packed prefill (20,480-token chunks) with DFlash2 readout
+  tapping.
+model: mistralai/NemoChonk-Nano-95B-A7B-Preview
+container: gameasset-infer-gb10-nemochonk:local
+cluster_only: false
+solo_only: true
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 1
+  max_model_len: 262144
+  served_model_name: mistralai/NemoChonk-Nano-95B-A7B-Preview
+  max_concurrency: 10
+  kv_capacity: 2097152
+  prefill_chunk: 20480
+command: |
+  # Built from https://github.com/studie-tech/GameAsset-Infer (Apache-2.0, -DCMAKE_CUDA_ARCHITECTURES=121a)
+  # Public artifacts:
+  #   hf download agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix
+  #   hf download eugene-kamenev/NemoChonk-Nano-95B-A7B-DFlash2-Infernix
+  export INFERNIX_PREFILL_NVFP4_A4_TERMS=1
+  export INFERNIX_PREFILL_MOE_MASS_CAP=0.20
+  export INFERNIX_DECODE_MOE_MASS_CAP=0.20
+  export INFERNIX_DRAFT_EXPERT_PRUNE=0.15
+  export INFERNIX_DRAFT_LEAD_EXPERTS=4
+  export INFERNIX_TIERED_LM_HEAD=1
+  export INFERNIX_DFLASH_DRAFT_SHORTLIST=65536
+  export INFERNIX_DFLASH_NGRAM_HINTS=1
+  export INFERNIX_NEMOCHONK_PACKED_PREFILL=1
+  export INFERNIX_NEMOCHONK_PREFIX_CACHE_MIB=14336
+  exec /src/build-native/apps/infernix-serve \
+    /models/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix.infernix \
+    --config /src/recipes/nemochonk-nano-fastest.toml \
+    --spec dflash2 \
+    --draft-model /models/NemoChonk-Nano-95B-A7B-DFlash2-Infernix/NemoChonk-Nano-95B-A7B-DFlash2-Infernix.infernix \
+    --model-id {served_model_name} \
+    --max-context {max_model_len} \
+    --max-concurrency {max_concurrency} \
+    --max-pending-requests 16 \
+    --kv-capacity {kv_capacity} \
+    --prefill-chunk {prefill_chunk} \
+    --host {host} --port {port}

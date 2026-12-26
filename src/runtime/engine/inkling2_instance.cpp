@@ -434,7 +434,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     refuse(options.max_context_auto && options.purpose != EnginePurpose::Generation,
            "--max-context auto sizes a generation server: causal scoring takes N");
     refuse(options.max_concurrency == 0 || options.max_concurrency > models::inkling2::kMaximumConcurrency,
-           "max_concurrency must be 1-8");
+           "max_concurrency must be 1-16");
     // 4,096: the fastest chunk measured on the prompt route (2026-11-21, infernix_bench C = 1, pp2048 / pp10000 tok/s:
     // 9,514 / 8,514 at 512, 13,827 / 12,851 at 1,024, 16,400 / 14,926 at 2,048, 16,387 / 16,312 at 4,096); every
     // chunk gives the same bits.

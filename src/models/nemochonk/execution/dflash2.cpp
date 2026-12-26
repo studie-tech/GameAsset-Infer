@@ -303,7 +303,7 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
     const std::int32_t G  = H / dim(config_.conv_group);
     const std::int32_t taps    = dim(config_.conv_kernel);
     const std::int32_t columns = W * B;
-    if (W < 2 || W > 16 || B < 1 || B > 8 || call.configs == nullptr) {
+    if (W < 2 || W > 16 || B < 1 || B > 16 || call.configs == nullptr) {
         throw std::invalid_argument("NemoChonk DFlash2: proposal geometry is invalid");
     }
     const nvtx::ScopedRange range(nvtx::Name::DFlashProposal, nvtx::Category::DFlash,

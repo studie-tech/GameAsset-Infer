@@ -192,6 +192,9 @@ public:
     // The head again over columns [first, first + count) (at most kMaxForwardColumns) of the last finish's final
     // hidden rows, into logits rows 0..: a wide call's logits a slice at a time.
     void head(std::int32_t first, std::int32_t count, cudaStream_t stream);
+    // 0-TV tiered Hadamard-32 LM head + exact BF16 top-64 rescore + compact softcap.
+    void head_compact(std::int32_t first, std::int32_t count, Tensor& ids, Tensor& logits, Tensor& counts,
+                      WorkspaceArena& work, cudaStream_t stream);
     // The head over the last finish's columns `columns` (ascending, at most kMaxForwardColumns), each column's logits
     // in row r of buffers().logits for columns[r]: a prompt call of several lanes, each lane's last column. It moves
     // those columns' final hidden rows to rows 0.., overwriting the rows before them.

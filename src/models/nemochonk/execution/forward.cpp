@@ -1783,13 +1783,13 @@ void prefill_forward(const Parameters& p, const Config& c, const Tensor& ids, Te
 void prefill_forward_packed(const Parameters& p, const Config& c, const Tensor& ids, Tensor& hidden,
                             std::span<const PackedPrefillSegment> segments, WorkspaceArena& arena,
                             DeviceExecutionView execution, MoeSideStream* moe_side,
-                            const ForwardFastPaths& fast) {
+                            const ForwardFastPaths& fast, const DFlashFeatureSink* features) {
     if (segments.empty()) {
         throw std::invalid_argument("nemochonk packed prefill: empty segment list");
     }
     if (segments.size() == 1) {
         prefill_forward(p, c, ids, hidden, nullptr, arena, execution, segments[0].state, moe_side,
-                        fast, nullptr);
+                        fast, nullptr, features);
         return;
     }
     const auto& t                  = c.text;
@@ -2110,11 +2110,13 @@ void prefill_forward_packed(const Parameters& p, const Config& c, const Tensor& 
                 streams_a, final_upd, final_conn.write, final_conn.retention, t.residual.max_forget,
                 next_lp.attention_connection.read, next_lp.attention_norm, rd2, w2, t.rms_norm_eps,
                 streams_cnt, &streams_a, attn_in, out2, stream);
+            capture_dflash_tap(features, layer, attn_in, hidden_size, tokens, stream);
         } else {
             ops::wide_residual_write_read2(
                 streams_a, final_upd, final_conn.write, final_conn.retention, t.residual.max_forget,
                 p.wide_residual_readout, p.final_norm, nullptr, nullptr, t.rms_norm_eps,
                 streams_cnt, nullptr, hidden, nullptr, stream);
+            capture_dflash_tap(features, layer, hidden, hidden_size, tokens, stream);
         }
     }
     for (const auto& seg : segments) {

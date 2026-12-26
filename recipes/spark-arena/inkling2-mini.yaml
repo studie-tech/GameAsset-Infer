@@ -1,0 +1,47 @@
+recipe_version: '1'
+name: Inkling-2-Mini-NVFP4-DFlash2-GameAsset-Infer
+description: >-
+  GameAsset-Infer (https://github.com/studie-tech/GameAsset-Infer), an open Apache-2.0
+  fork of Infernix maintained by Studie-Tech ApS for GameAsset.dev (www.gameasset.dev),
+  TheNinja-RPG (www.theninja-rpg.com), and ReviewDuck.ai (www.reviewduck.ai).
+  Inkling-2-Mini (26.4B total / 3.4B active Looped MoE, unmodified public
+  wallawalla47/Inkling-2-Mini-Infernix NVFP4 + DFlash2 NVFP4 MLP drafter) on GB10 sm_121a
+  with 16-lane attention/program support (--max-concurrency 10), multi-request packed prefill
+  up to 8,064 tokens (--decode-share 0.0), --w4-weights, FP8 KV cache (2.62M-token shared
+  pool), 24 GiB pinned host hybrid-snapshot prefix cache (eliminating evictions through
+  d100000 c=10), n-gram copy drafts (7/4), and conservative draft-only expert pruning (0.18).
+model: thinkingmachines/Inkling-2-Mini
+container: gameasset-infer-gb10-inkling2:local
+cluster_only: false
+solo_only: true
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 1
+  max_model_len: 131072
+  served_model_name: thinkingmachines/Inkling-2-Mini
+  max_concurrency: 10
+  kv_capacity: 2621440
+  host_context_mib: 24576
+  prefill_chunk: 8064
+command: |
+  # Built from https://github.com/studie-tech/GameAsset-Infer (Apache-2.0, -DCMAKE_CUDA_ARCHITECTURES=121a)
+  # Public artifact (includes companion DFlash2 NVFP4 MLP drafter):
+  #   hf download wallawalla47/Inkling-2-Mini-Infernix
+  export INFERNIX_DRAFT_EXPERT_PRUNE=0.18
+  exec /src/build-native/apps/infernix-serve \
+    /models/Inkling-2-Mini-Infernix/Inkling-2-Mini-Infernix.infernix \
+    --draft-model /models/Inkling-2-Mini-Infernix/drafter/Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix \
+    --spec dflash2 --draft-tokens auto \
+    --chat-template /src/tools/chat_templates/inkling2.jinja \
+    --model-id {served_model_name} \
+    --w4-weights --kv-dtype fp8 \
+    --reasoning-loop off --preserve-thinking \
+    --ngram-draft-tokens 7 --ngram-min-match 4 \
+    --max-context {max_model_len} \
+    --kv-capacity {kv_capacity} \
+    --host-context-mib {host_context_mib} \
+    --max-concurrency {max_concurrency} \
+    --prefill-chunk {prefill_chunk} \
+    --decode-share 0.0 \
+    --host {host} --port {port}

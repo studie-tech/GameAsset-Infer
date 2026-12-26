@@ -1931,7 +1931,7 @@ public:
     }
 
     void materialize_dflash2_single(std::uint32_t lane_idx, std::int32_t first_pos,
-                                    std::int32_t count) {
+                                    std::int32_t count, std::int32_t feat_offset = 0) {
         if (dflash2_draft_tokens == 0U || dflash2_drafter == nullptr || count <= 0) { return; }
         const int slot_buf = dflash_ctx_buf;
         dflash_ctx_buf ^= 1;
@@ -1971,7 +1971,7 @@ public:
             const std::int32_t off = c * kChunk;
             const std::int32_t len = h_cnt[c];
             const execution::DFlash2ContextCall call{
-                .features  = Tensor(dflash_features + static_cast<std::size_t>(off) * dflash_feat_rows,
+                .features  = Tensor(dflash_features + static_cast<std::size_t>(feat_offset + off) * dflash_feat_rows,
                                     DType::BF16, {dflash_feat_rows, len, 1}),
                 .positions = Tensor(d_pos + off, DType::I32, {len, 1}),
                 .counts    = Tensor(d_cnt + c, DType::I32, {1}),
@@ -3245,9 +3245,14 @@ public:
         return count;
     }
 
+    [[nodiscard]] static bool packed_prefill_enabled() noexcept {
+        const char* env = std::getenv("INFERNIX_NEMOCHONK_PACKED_PREFILL");
+        return env == nullptr || env[0] == '\0' || env[0] != '0';
+    }
+
     [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units,
                                      SequenceHandle companion) const {
-        if (current_device_sm_count() <= 64 || units.empty() ||
+        if (!packed_prefill_enabled() || options.lossless || units.empty() ||
             units.size() >= kMaximumConcurrency) {
             return false;
         }
@@ -3272,7 +3277,7 @@ public:
 
     PrefillGroupProgress advance_prefill_group(std::span<const SequenceHandle> sequences,
                                                runtime::TokenMaskProvider* masks = nullptr) {
-        if (sequences.size() <= 1 || current_device_sm_count() <= 64) {
+        if (sequences.size() <= 1 || !packed_prefill_enabled() || options.lossless) {
             PrefillGroupProgress out;
             for (std::size_t i = 0; i < sequences.size(); ++i) {
                 PrefillProgress step = advance_prefill(sequences[i], masks);
@@ -3354,13 +3359,19 @@ public:
             }
 
             execution::prefill_forward_packed(params, config, ids_packed, hidden_pack, segments,
-                                              *arena, execution, &moe_side, options.fast_paths);
+                                              *arena, execution, &moe_side, options.fast_paths,
+                                              dflash_sink_ptr());
 
-            // Per-sequence MTP history update + prefix snapshot + state advancement
+            // Per-sequence DFlash2/MTP history update + prefix snapshot + state advancement
             for (std::size_t i = 0; i < items.size(); ++i) {
                 const auto& it = items[i];
                 Lane& lane     = lanes[it.idx];
                 auto& st       = state_for(it.idx);
+                if (dflash2_draft_tokens > 0U) {
+                    materialize_dflash2_single(it.idx, static_cast<std::int32_t>(it.begin),
+                                               static_cast<std::int32_t>(it.count),
+                                               static_cast<std::int32_t>(it.off));
+                }
                 Tensor ids_seg = ids_packed.slice(0, static_cast<std::int32_t>(it.off),
                                                   static_cast<std::int32_t>(it.count));
                 Tensor hid_seg = hidden_pack.slice(1, static_cast<std::int32_t>(it.off),
@@ -3426,7 +3437,7 @@ public:
 
             if (!out.completed.empty()) {
                 const std::size_t n_comp = out.completed.size();
-                bool all_greedy_screened = true;
+                bool all_greedy_screened = params.output_head_screen.has_value();
                 for (std::size_t r = 0; r < n_comp; ++r) {
                     const std::uint32_t row = out.completed[r];
                     const Lane& lane        = lanes[items[row].idx];
@@ -3551,7 +3562,7 @@ public:
         std::array<std::int32_t, kMaximumConcurrency> start_pos{};
         std::array<TokenId, kMaximumConcurrency> h_anchors{};
 
-        const std::size_t max_total_cols = draft_prune_active ? 32U : 16U;
+        const std::size_t max_total_cols = draft_prune_active ? 32U : 24U;
         const std::uint32_t max_k_budget =
             static_cast<std::uint32_t>(std::max<std::size_t>(1U, max_total_cols / rows) - 1U);
         std::uint32_t K_prop = std::min<std::uint32_t>(dflash2_draft_tokens, max_k_budget);

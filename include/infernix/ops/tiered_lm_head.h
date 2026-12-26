@@ -43,7 +43,7 @@ struct TieredLmHeadWeights {
     DeviceBuffer row_radius;
 
     [[nodiscard]] bool valid() const noexcept {
-        return (hidden == 2048 || hidden == 3072) && valid_rows >= kTieredLmHeadTopK &&
+        return (hidden == 2048 || hidden == 2304 || hidden == 3072) && valid_rows >= kTieredLmHeadTopK &&
                padded_rows > 0 && row_radius.p != nullptr;
     }
 

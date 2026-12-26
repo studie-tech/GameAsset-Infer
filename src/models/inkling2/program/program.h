@@ -50,7 +50,7 @@ struct QuoteImpl;
 struct ResumeStateImpl;
 } // namespace detail
 
-inline constexpr std::size_t kMaximumConcurrency = 8;
+inline constexpr std::size_t kMaximumConcurrency = 16;
 // The CUDA graphs' allowance, the Qwen3.5 family's for its column-invariant decode (planning/startup.cpp
 // kGraphDriverAllowance, kGraphExecutableAllowanceColumnInvariant): 16 MiB for the driver and 3 MiB an executable.
 // Measured on Inkling 2 (RTX 5090, 2026-11-25, 240,000 tokens x 4 lanes, INT8 KV, DSpark, vision offloaded): each of 40
@@ -433,7 +433,7 @@ public:
     // join the prompt call of `units` (the lanes already in it, the first the primary, each prefilling): the unit
     // completes its prompt within kPrefillCompanionTokens, and the call stays within the prefill chunk. Never on
     // --lossless (its calls are one lane's).
-    static constexpr std::uint32_t kPrefillCompanionTokens = 64;
+    static constexpr std::uint32_t kPrefillCompanionTokens = 8191;
     [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const;
     // Each sequence's next prefill unit (as advance_prefill would run it alone) in one prompt call, `sequences[0]` the
     // primary and the rest admitted by prefill_joins: every column is computed from its own inputs on the prompt
