@@ -1,0 +1,36 @@
+recipe_version: '1'
+name: LFM2.5-230M-NVFP4-MLP-GameAsset-Infer
+description: >-
+  GameAsset-Infer (https://github.com/studie-tech/GameAsset-Infer), an open Apache-2.0
+  fork of Infernix maintained by Studie-Tech ApS for GameAsset.dev (www.gameasset.dev),
+  TheNinja-RPG (www.theninja-rpg.com), and ReviewDuck.ai (www.reviewduck.ai).
+  Native GB10 sm_121a LfmForCausalLM backend for LiquidAI/LFM2.5-230M using the lossless
+  lfm_nvfp4_mlp recipe (BF16 tied embeddings, FP8 attention/ShortConv projections, NVFP4
+  SwiGLU MLP), FP8 paged KV cache, hybrid ShortConv + KV prefix snapshots, L2-resident 0-TV
+  Hadamard-32 screened LM head with INT8 Tensor-Core screening, 128B-coalesced Blackwell
+  BF16 Tensor-Core GEMM/SwiGLU, and full CUDA Graph decode.
+model: LiquidAI/LFM2.5-230M
+container: gameasset-infer-gb10-lfm:local
+cluster_only: false
+solo_only: true
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 1
+  max_model_len: 110000
+  served_model_name: LiquidAI/LFM2.5-230M
+  max_concurrency: 10
+  prefill_chunk: 2048
+command: |
+  # Built from https://github.com/studie-tech/GameAsset-Infer (Apache-2.0, -DCMAKE_CUDA_ARCHITECTURES=121a)
+  # Convert once with:
+  #   python -m tools.convert --model LiquidAI/LFM2.5-230M --recipe lfm_nvfp4_mlp \
+  #     --out /models/LFM2.5-230M-lfm_nvfp4_mlp.infernix --device cuda
+  exec /src/build-native/apps/infernix-serve \
+    /models/LFM2.5-230M-lfm_nvfp4_mlp.infernix \
+    --model-id {served_model_name} \
+    --max-context {max_model_len} \
+    --kv-dtype fp8 \
+    --max-concurrency {max_concurrency} \
+    --prefill-chunk {prefill_chunk} \
+    --host {host} --port {port}

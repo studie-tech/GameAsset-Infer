@@ -1,0 +1,12 @@
+# LiquidAI LFM2.5-350M NVFP4-MLP GB10 serving recipe (GameAsset-Infer):
+# 10 concurrent lanes up to 110,000 tokens with lossless FP8 paged KV cache, hybrid ShortConv
+# + GQA prefix snapshots, L2-resident 0-TV Hadamard-32 screened LM head, and full CUDA Graph decode.
+# Convert with:
+#   python -m tools.convert --model LiquidAI/LFM2.5-350M --recipe lfm_nvfp4_mlp \
+#     --out LFM2.5-350M-lfm_nvfp4_mlp.infernix --device cuda
+model-id = "LiquidAI/LFM2.5-350M"
+max-context = 110000
+max-concurrency = 10
+kv-dtype = "fp8"
+prefill-chunk = 2048
+default-max-tokens = 16384

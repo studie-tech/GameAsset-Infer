@@ -1,0 +1,38 @@
+recipe_version: '1'
+name: LFM3-1.7B-NVFP4-DFlash2-GameAsset-Infer
+description: >-
+  GameAsset-Infer (https://github.com/studie-tech/GameAsset-Infer), an open Apache-2.0
+  fork of Infernix maintained by Studie-Tech ApS for GameAsset.dev (www.gameasset.dev),
+  TheNinja-RPG (www.theninja-rpg.com), and ReviewDuck.ai (www.reviewduck.ai).
+  Native GB10 sm_121a LfmForCausalLM backend for LiquidAI/LFM3-1.7B + LiquidAI/LFM3-1.7B-DFlash2
+  using lfm_nvfp4_dflash_nvfp4 (BF16 tied embeddings, NVFP4 trunk & DFlash2 drafter), FP8 paged
+  KV cache, full CUDA-Graph-captured DFlash2 split two-sided dynamic grouped conv + conditional
+  autoregressive Top-16 candidate selector, 0-TV exact greedy & stochastic speculative verification,
+  zero-replay ShortConv snapshot ring, INT8 Tensor-Core screened LM head, and adaptive speculative gate.
+model: LiquidAI/LFM3-1.7B
+container: gameasset-infer-gb10-lfm:local
+cluster_only: false
+solo_only: true
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 1
+  max_model_len: 110000
+  served_model_name: LiquidAI/LFM3-1.7B
+  max_concurrency: 10
+  prefill_chunk: 2048
+command: |
+  # Built from https://github.com/studie-tech/GameAsset-Infer (Apache-2.0, -DCMAKE_CUDA_ARCHITECTURES=121a)
+  # Convert once with:
+  #   python -m tools.convert --model LiquidAI/LFM3-1.7B \
+  #     --source dflash2=LiquidAI/LFM3-1.7B-DFlash2 --components text,dflash2 \
+  #     --recipe lfm_nvfp4_dflash_nvfp4 --out /models/LFM3-1.7B-lfm_nvfp4_dflash_nvfp4.infernix --device cuda
+  exec /src/build-native/apps/infernix-serve \
+    /models/LFM3-1.7B-lfm_nvfp4_dflash_nvfp4.infernix \
+    --model-id {served_model_name} \
+    --max-context {max_model_len} \
+    --kv-dtype fp8 \
+    --max-concurrency {max_concurrency} \
+    --prefill-chunk {prefill_chunk} \
+    --spec dflash2 --draft-tokens 15 \
+    --host {host} --port {port}

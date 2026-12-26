@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from .official_recipes import RECIPES
 from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
+from . import lfm
 from . import nemochonk
 from . import qwen4_exp
 from .screen import add_screen_heads, describe_screen_heads, reconcile_screen_heads
@@ -212,6 +213,7 @@ def main(argv=None):
         sources = SourceInputs(base, paths, stack)
         qwen4 = qwen4_exp.is_qwen4_exp(base.config)
         nemochonk_src = nemochonk.is_nemochonk(base.config, base.root)
+        lfm_src = lfm.is_lfm(base.config)
         companion = "text" not in components
         if companion and (
             components != ("dflash2",)
@@ -244,6 +246,11 @@ def main(argv=None):
         ngram_out = None
         if companion:
             model = qwen4_exp.build_dflash2_companion(base, sources["dflash2"])
+        elif lfm_src:
+            if args.gguf or args.mmproj is not None or args.proposal or args.screen_heads or args.ngram_out is not None or args.ngram_reuse is not None:
+                raise ValueError("LFM sources convert directly from safetensors with optional --components text,dflash2")
+            companions = {key: sources[key] for key in ("dflash2",) if key in components}
+            model = lfm.build_model(base, components=components, companions=companions, resource_overrides=overrides)
         elif nemochonk_src:
             if (
                 args.gguf

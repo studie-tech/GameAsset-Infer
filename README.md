@@ -18,6 +18,7 @@ Developed and maintained internally by **[GameAsset.dev](https://www.gameasset.d
   - `FP16` GDN recurrent state with **Fused Lazy GDN Fold** and per-row `valid_columns` early-stop.
   - Weight-reusing dual-chunk `OMMA14` NVFP4 MoE (`7 blocks/SM`, zero register spills) + `INT8×INT8` Tensor Cores (`Q8A8` above threshold).
   - Exact `0-TV` tiered LM head (`m48–m80`, `64K` hot rows, live-column compaction) and heterogeneous per-row DFlash2 draft trimming + `0-TV` proposal temperature cap.
+  - Native **Liquid AI LFM2.5 / LFM3** CUDA backend (`LfmForCausalLM`) with fused `K=3`/`K=7` ShortConv + zero-replay snapshot ring, 128B-coalesced `uint4` SMEM-staged Blackwell BF16 Tensor-Core GEMM/SwiGLU (`M ∈ [2, 48]`), INT8 Tensor-Core screened LM head (`mma.sync.m16n8k32`), full CUDA-Graph-captured **LFM3-DFlash2** speculative drafting + `0-TV` adaptive verification, and 3-tier `0-SMEM` GPU-grouped MoE (`LFM2.5-24B-A2B`).
 - **B300 / GB300 (`sm_103a`) Native Blackwell Ultra Backend**:
   - Native `tcgen05.mma` NVFP4 & MXFP4 MoE prefill and decode kernels with TMA multicast / `live_mask` compaction.
   - Autotuned BF16 / FP8 / NVFP4 cuBLASLt dispatch with `(n, k, t, mode)` plan caching and 16-byte alignment padding (`N=260 → 264`).
@@ -35,6 +36,8 @@ Developed and maintained internally by **[GameAsset.dev](https://www.gameasset.d
 | **NemoChonk-Flash-422B-A24B** | `NemoChonkForCausalLM` | MXFP4/NVFP4/FP8 (`.infernix` + MTP + DSA) | B300 / GB300 (`268 GB+`) |
 | **NemoChonk-Nano-95B-A7B-Preview** | `NemoChonkForCausalLM` | [`agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix`](https://huggingface.co/agostino-code/NemoChonk-Nano-95B-A7B-Preview-NVFP4-Infernix) | GB10 (1-Spark), B300/GB300 |
 | **Qwen3.5 / Qwen3.6 / Qwen3.8** | `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM` | Dense & MoE checkpoints ([`wallawalla47`](https://huggingface.co/wallawalla47)) | GB10, RTX 5090, B300/GB300 |
+| **Liquid AI LFM2.5 (230M / 350M / 24B-A2B)** | `LfmForCausalLM` | `LiquidAI/LFM2.5-{230M,350M,24B-A2B}` (`lfm_nvfp4_mlp` / `lfm_nvfp4`) | GB10, RTX 5090, B300/GB300 |
+| **Liquid AI LFM3-1.7B + DFlash2** | `LfmForCausalLM` | `LiquidAI/LFM3-1.7B` + `LiquidAI/LFM3-1.7B-DFlash2` (`lfm_nvfp4_dflash_nvfp4`) | GB10, RTX 5090, B300/GB300 |
 | **Inkling 2 Mini** | `Inkling2` | [`wallawalla47/Inkling-2-Mini-Infernix`](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix) | GB10, RTX 5090 |
 
 ---

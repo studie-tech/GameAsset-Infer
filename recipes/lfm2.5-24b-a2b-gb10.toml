@@ -1,0 +1,14 @@
+# LiquidAI LFM2.5-24B-A2B NVFP4 MoE GB10 serving recipe (GameAsset-Infer):
+# 10 concurrent lanes up to 110,000 tokens with FP8 paged KV cache, 3-tier grouped-expert MoE
+# (0-SMEM compile-time templated M=1 fused decode, CUDA-Graph-safe GPU-grouped expert weight reuse
+# for M=2..16, Tensor-Core MMA/cuBLAS grouped prefill for M>16), multi-SM router GEMV + warp-parallel
+# top-k selection, and 0-TV screened LM head.
+# Convert with:
+#   python -m tools.convert --model LiquidAI/LFM2.5-24B-A2B --recipe lfm_nvfp4 \
+#     --out LFM2.5-24B-A2B-lfm_nvfp4.infernix --device cuda
+model-id = "LiquidAI/LFM2.5-24B-A2B"
+max-context = 110000
+max-concurrency = 10
+kv-dtype = "fp8"
+prefill-chunk = 4096
+default-max-tokens = 16384

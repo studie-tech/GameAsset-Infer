@@ -1,0 +1,17 @@
+# LiquidAI LFM3-1.7B + LFM3-1.7B-DFlash2 NVFP4 GB10 serving recipe (GameAsset-Infer):
+# 10 concurrent lanes up to 110,000 tokens with FP8 paged KV cache, full CUDA-Graph-captured
+# DFlash2 split two-sided dynamic grouped conv + conditional autoregressive Top-16 candidate selector,
+# 0-TV exact greedy & stochastic speculative verification, zero-replay ShortConv snapshot ring,
+# and adaptive speculative gate.
+# Convert with:
+#   python -m tools.convert --model LiquidAI/LFM3-1.7B \
+#     --source dflash2=LiquidAI/LFM3-1.7B-DFlash2 --components text,dflash2 \
+#     --recipe lfm_nvfp4_dflash_nvfp4 --out LFM3-1.7B-lfm_nvfp4_dflash_nvfp4.infernix --device cuda
+model-id = "LiquidAI/LFM3-1.7B"
+max-context = 110000
+max-concurrency = 10
+kv-dtype = "fp8"
+prefill-chunk = 2048
+default-max-tokens = 16384
+spec = "dflash2"
+draft-tokens = "15"

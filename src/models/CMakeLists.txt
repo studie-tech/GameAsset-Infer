@@ -9,7 +9,7 @@ add_library(infernix_model_runtime STATIC ablate/parameters.cpp output_text.cpp)
 infernix_internal_includes(infernix_model_runtime)
 target_link_libraries(infernix_model_runtime
   PUBLIC infernix_model_loading infernix_ops infernix_runtime_support
-  PRIVATE infernix_media_decode infernix_jinja infernix_grammar infernix_xgrammar)
+  PRIVATE infernix_media_decode infernix_jinja infernix_grammar infernix_xgrammar CUDA::cublas)
 target_include_directories(infernix_model_runtime PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp)
 target_include_directories(infernix_model_runtime SYSTEM PRIVATE
@@ -23,3 +23,4 @@ include(qwen3_5/execution_sources.cmake)
 include(qwen3_5/program_sources.cmake)
 include(qwen4_exp/program_sources.cmake)
 include(nemochonk/sources.cmake)
+include(lfm/sources.cmake)

@@ -27,6 +27,9 @@ enum class TokenizerPipeline {
     // Mistral "n4-v6" Tekken (NemoChonk): no normalizer, then Tekken's Split pattern with case
     // classes and right-grouped digit runs (kTekkenSplitPattern); byte-level BPE like Qwen.
     Tekken,
+    // Liquid AI LFM2.5 / LFM3: no normalizer, Qwen-like Split pattern with 1-3 digit runs
+    // (\p{N}{1,3}) and pure \p{L}+ letter runs (kLfmSplitPattern); byte-level BPE.
+    Lfm,
 };
 
 struct EncodeOptions {

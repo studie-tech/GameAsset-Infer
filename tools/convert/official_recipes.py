@@ -1318,6 +1318,168 @@ def deepseek_v41(model, recipe, sources):
                 recipe.assign(name, format=stored, method=import_ggml_rows)
 
 
+def _require_lfm(model):
+    if model.config.get("model_type") not in ("lfm2", "lfm3", "lfm2_moe"):
+        raise ValueError("this official recipe requires Liquid AI LFM mathematics (lfm2, lfm3, lfm2_moe)")
+
+
+def lfm_bf16(model, recipe, sources):
+    """Exact BF16 Liquid AI LFM conversion (lossless reference)."""
+    _require_lfm(model)
+
+
+def lfm_fp8(model, recipe, sources):
+    """Row-scaled FP8 (fp8_e4m3fn_row_bf16) on all LFM trunk, MoE expert and DFlash2 projections;
+    embeddings, norms, ShortConv taps, LFM3 attention gate_proj, MoE router gates and DFlash2
+    conv/selector tables stay BF16."""
+    _require_lfm(model)
+    for name, parameter in model.parameters.items():
+        if not parameter.projection:
+            continue
+        recipe.assign(name, format=FP8, method=fp8_row_maxabs, activation_policy="A16Only")
+
+
+def lfm_q8(model, recipe, sources):
+    """Group-32 Q8 (q8_g32_fp16) on all LFM trunk, MoE expert and DFlash2 projections."""
+    _require_lfm(model)
+    for name, parameter in model.parameters.items():
+        if not parameter.projection:
+            continue
+        _assign(recipe, name, Q8, method=grouped_absmax)
+
+
+def lfm_nvfp4(model, recipe, sources):
+    """MSE-calibrated NVFP4 (nvfp4, g=16 E4M3 scales) on all LFM trunk, MoE expert and DFlash2
+    projections (N%128==0, K%64==0); any smaller projection falls back to FP8."""
+    _require_lfm(model)
+    nvfp4_targets = []
+    for name, parameter in model.parameters.items():
+        if not parameter.projection or len(parameter.shape) != 2:
+            continue
+        n, k = parameter.shape
+        if n % 128 == 0 and k % 64 == 0:
+            nvfp4_targets.append(name)
+        else:
+            recipe.assign(name, format=FP8, method=fp8_row_maxabs, activation_policy="A16Only")
+    if nvfp4_targets:
+        recipe.assign(nvfp4_targets, format="nvfp4", method=nvfp4_mse, activation_policy="A16Only")
+
+
+def lfm_nvfp4_mlp(model, recipe, sources):
+    """High-accuracy hybrid NVFP4-MLP + FP8-Attn/Conv recipe for small dense LFM models
+    (LFM2.5-230M / LFM2.5-350M): NVFP4-MSE on FFN/MoE weights, FP8-row on Conv & Attention."""
+    _require_lfm(model)
+    nvfp4_targets = []
+    for name, parameter in model.parameters.items():
+        if not parameter.projection or len(parameter.shape) != 2:
+            continue
+        n, k = parameter.shape
+        is_mlp = ("/mlp/" in name or "/moe/experts/" in name)
+        if is_mlp and n % 128 == 0 and k % 64 == 0:
+            nvfp4_targets.append(name)
+        else:
+            recipe.assign(name, format=FP8, method=fp8_row_maxabs, activation_policy="A16Only")
+    if nvfp4_targets:
+        recipe.assign(nvfp4_targets, format="nvfp4", method=nvfp4_mse, activation_policy="A16Only")
+
+
+def lfm_nvfp4_rht16(model, recipe, sources):
+    """RHT-16 Hadamard MSE-calibrated NVFP4 on all LFM trunk, MoE expert and DFlash2 projections."""
+    _require_lfm(model)
+    nvfp4_targets = []
+    for name, parameter in model.parameters.items():
+        if not parameter.projection or len(parameter.shape) != 2:
+            continue
+        n, k = parameter.shape
+        if n % 128 == 0 and k % 64 == 0:
+            nvfp4_targets.append(name)
+        else:
+            recipe.assign(name, format=FP8, method=fp8_row_maxabs, activation_policy="A16Only")
+    if nvfp4_targets:
+        recipe.assign(
+            nvfp4_targets,
+            format="nvfp4",
+            layout="block_scale_k16_m128x4_rht16_v1",
+            method=nvfp4_rht16_mse,
+            activation_policy="A16Only",
+        )
+
+
+def lfm_nvfp4_mlp_dflash_nvfp4(model, recipe, sources):
+    """High-accuracy hybrid NVFP4-MLP + FP8-Attn/Conv target trunk + NVFP4 DFlash2 drafter:
+    preserves exact BF16/FP8 attention/conv hidden states for maximum DFlash2 acceptance rate
+    while cutting MLP + DFlash2 weight bandwidth by 2x-4x!"""
+    _require_lfm(model)
+    nvfp4_targets = []
+    for name, parameter in model.parameters.items():
+        if not parameter.projection or len(parameter.shape) != 2:
+            continue
+        n, k = parameter.shape
+        is_mlp_or_df = ("/mlp/" in name or "/moe/experts/" in name or name.startswith("dflash2/"))
+        if is_mlp_or_df and n % 128 == 0 and k % 64 == 0:
+            nvfp4_targets.append(name)
+        else:
+            recipe.assign(name, format=FP8, method=fp8_row_maxabs, activation_policy="A16Only")
+    if nvfp4_targets:
+        recipe.assign(nvfp4_targets, format="nvfp4", method=nvfp4_mse, activation_policy="A16Only")
+
+
+def lfm_nvfp4_dflash_nvfp4(model, recipe, sources):
+    """NVFP4 target trunk + NVFP4 DFlash2 drafter (fastest 1x GB10 speculative decode for LFM3-1.7B + DFlash2)."""
+    _require_lfm(model)
+    nvfp4_targets = []
+    for name, parameter in model.parameters.items():
+        if not parameter.projection or len(parameter.shape) != 2:
+            continue
+        n, k = parameter.shape
+        if n % 128 == 0 and k % 64 == 0:
+            nvfp4_targets.append(name)
+        else:
+            recipe.assign(name, format=FP8, method=fp8_row_maxabs, activation_policy="A16Only")
+    if nvfp4_targets:
+        recipe.assign(nvfp4_targets, format="nvfp4", method=nvfp4_mse, activation_policy="A16Only")
+
+
+def lfm_nvfp4_dflash_q8(model, recipe, sources):
+    """NVFP4 target trunk + Q8 DFlash2 drafter (for LFM3-1.7B + DFlash2)."""
+    _require_lfm(model)
+    nvfp4_targets = []
+    for name, parameter in model.parameters.items():
+        if not parameter.projection or len(parameter.shape) != 2:
+            continue
+        if name.startswith("dflash2/"):
+            _assign(recipe, name, Q8, method=grouped_absmax)
+            continue
+        n, k = parameter.shape
+        if n % 128 == 0 and k % 64 == 0:
+            nvfp4_targets.append(name)
+        else:
+            recipe.assign(name, format=FP8, method=fp8_row_maxabs, activation_policy="A16Only")
+    if nvfp4_targets:
+        recipe.assign(nvfp4_targets, format="nvfp4", method=nvfp4_mse, activation_policy="A16Only")
+
+
+def lfm_fp8_dflash_q8(model, recipe, sources):
+    """FP8 target trunk + Q8 DFlash2 drafter (lossless-grade quality for LFM3-1.7B + DFlash2)."""
+    _require_lfm(model)
+    for name, parameter in model.parameters.items():
+        if not parameter.projection:
+            continue
+        if name.startswith("dflash2/"):
+            _assign(recipe, name, Q8, method=grouped_absmax)
+        else:
+            recipe.assign(name, format=FP8, method=fp8_row_maxabs, activation_policy="A16Only")
+
+
+def lfm_mxfp4(model, recipe, sources):
+    """OCP MXFP4 (mxfp4_e2m1_g32_e8m0) on all LFM trunk and MoE expert projections."""
+    _require_lfm(model)
+    from .methods import mxfp4_absmax
+    targets = [n for n, p in model.parameters.items() if p.projection and len(p.shape) == 2 and p.shape[1] % 32 == 0]
+    if targets:
+        recipe.assign(targets, format="mxfp4_e2m1_g32_e8m0", layout="g32_scale_rows16_v1", method=mxfp4_absmax)
+
+
 RECIPES = {
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
@@ -1351,4 +1513,15 @@ RECIPES = {
     "nemochonk_flash_bf16": nemochonk_flash_bf16,
     "nemochonk_flash_fp8": nemochonk_flash_fp8,
     "nemochonk_flash_nvfp4": nemochonk_flash_nvfp4,
+    "lfm_bf16": lfm_bf16,
+    "lfm_fp8": lfm_fp8,
+    "lfm_q8": lfm_q8,
+    "lfm_nvfp4": lfm_nvfp4,
+    "lfm_nvfp4_mlp": lfm_nvfp4_mlp,
+    "lfm_nvfp4_rht16": lfm_nvfp4_rht16,
+    "lfm_nvfp4_dflash_q8": lfm_nvfp4_dflash_q8,
+    "lfm_nvfp4_dflash_nvfp4": lfm_nvfp4_dflash_nvfp4,
+    "lfm_nvfp4_mlp_dflash_nvfp4": lfm_nvfp4_mlp_dflash_nvfp4,
+    "lfm_fp8_dflash_q8": lfm_fp8_dflash_q8,
+    "lfm_mxfp4": lfm_mxfp4,
 }
