@@ -26,7 +26,8 @@ const std::array kShapes{&kNvfp4N14336K5120, &kNvfp4N16384K5120, &kNvfp4N34816K5
                          &kNvfp4N3072K1536, &kNvfp4N1536K3072, &kNvfp4N4096K3072,
                          &kNvfp4N3072K4096, &kNvfp4N256K3072, &kNvfp4N512K3072,
                          &kNvfp4N768K3072, &kNvfp4N3072K768, &kNvfp4N12288K3072,
-                         &kNvfp4N3072K12288, &kNvfp4N3072K6144,
+                         &kNvfp4N24576K3072, &kNvfp4N5120K3072, &kNvfp4N3072K12288,
+                         &kNvfp4N3072K15360, &kNvfp4N3072K6144,
                          &kNvfp4N256K5632,
                          &kNvfp4N1024K5632,
                          &kNvfp4N1536K5632,
@@ -128,7 +129,7 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
                               weight.k == 2048 || weight.k == 2560 || weight.k == 3072 ||
                               weight.k == 4096 || weight.k == 5120 || weight.k == 6144 ||
                               weight.k == 12288 || weight.k == 17408;
-        if (nvfp4_single_term_prefill_enabled() && x.ne[1] >= 256 && k_tma_ok) {
+        if (nvfp4_single_term_prefill_enabled() && x.ne[1] >= 64 && k_tma_ok) {
             const bool narrow = nvfp4_a4_prefer_narrow_token_tile(weight.n, weight.k, x.ne[1]);
             const Nvfp4ScaleLayout layout =
                 narrow ? Nvfp4ScaleLayout::Tiled128 : Nvfp4ScaleLayout::Tiled256;

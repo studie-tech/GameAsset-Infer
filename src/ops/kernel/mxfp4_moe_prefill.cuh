@@ -108,6 +108,8 @@ __device__ __forceinline__ float fast_tanhf(float x) {
 //   - tile_expert[max_tiles], tile_start[max_tiles], tile_count[max_tiles], total_tiles[1]
 __global__ void __launch_bounds__(512)
     mxfp4_moe_group_sort_kernel(const std::int32_t* __restrict__ idx,
+                                const float* __restrict__ wt,
+                                float* __restrict__ wt_eff,
                                 std::int32_t* __restrict__ expert_offsets,
                                 std::int32_t* __restrict__ sorted_tok,
                                 std::int32_t* __restrict__ tok_to_sorted,
@@ -116,31 +118,158 @@ __global__ void __launch_bounds__(512)
                                 std::int32_t* __restrict__ tile_count,
                                 std::int32_t* __restrict__ total_tiles,
                                 std::int32_t experts, std::int32_t topk, std::int32_t tokens,
-                                std::int32_t max_tiles, std::int32_t tile_m) {
+                                std::int32_t max_tiles, std::int32_t tile_m,
+                                float draft_prune_cutoff, std::int32_t draft_expert_budget,
+                                std::uint64_t base_token_mask, float route_scale,
+                                bool causal_decay, std::uint64_t lead_token_mask = 0ULL,
+                                std::int32_t lead_experts = 1) {
     constexpr int kMaxExp = 1024;
     __shared__ std::int32_t counts[kMaxExp];
     __shared__ std::int32_t cursors[kMaxExp];
     __shared__ std::int32_t tiles[kMaxExp];
-    const std::int32_t tid   = static_cast<std::int32_t>(threadIdx.x);
-    const std::int32_t total = topk * tokens;
+    __shared__ std::uint32_t wmax_u[kMaxExp];
+    __shared__ std::uint32_t wsum_u[kMaxExp];
+    __shared__ std::uint8_t has_base[kMaxExp];
+    __shared__ std::uint64_t warp_best[16];
+    __shared__ std::int32_t pruned_flag;
+    __shared__ std::int32_t picked_flag;
+    const std::int32_t tid       = static_cast<std::int32_t>(threadIdx.x);
+    const std::int32_t warp      = tid >> 5;
+    const std::int32_t lane      = tid & 31;
+    const std::int32_t total     = topk * tokens;
+    const bool do_budget         = (draft_expert_budget >= 0) && (wt != nullptr) && (wt_eff != nullptr) &&
+                                   (tokens <= 64);
+    const bool do_prune          = (do_budget || (draft_prune_cutoff > 0.0F)) && (wt != nullptr) &&
+                                   (wt_eff != nullptr) && (tokens <= 64);
+    const std::uint32_t cutoff_u = (draft_prune_cutoff > 0.0F) ? __float_as_uint(draft_prune_cutoff) : 0U;
 
     for (std::int32_t e = tid; e < experts; e += 512) {
         counts[e] = 0;
+        if (do_prune) {
+            wmax_u[e]   = 0U;
+            wsum_u[e]   = 0U;
+            has_base[e] = 0U;
+        }
     }
+    if (tid == 0) { pruned_flag = 0; }
     __syncthreads();
 
     for (std::int32_t p = tid; p < total; p += 512) {
         const std::int32_t e = idx[p];
-        if (e >= 0 && e < experts) { atomicAdd(&counts[e], 1); }
+        if (e >= 0 && e < experts) {
+            atomicAdd(&counts[e], 1);
+            if (do_prune) {
+                const std::int32_t tok = p / topk;
+                if (((base_token_mask >> tok) & 1ULL) != 0ULL) { has_base[e] = 1U; }
+                const float w = wt[p];
+                if (w > 0.0F) {
+                    if (draft_prune_cutoff > 0.0F) { atomicMax(&wmax_u[e], __float_as_uint(w)); }
+                    if (do_budget) {
+                        std::uint32_t wq =
+                            __float2uint_rn(fminf(fmaxf(w, 0.0F), 32.0F) * 1048576.0F);
+                        if (wq > 0U && causal_decay && tok >= 0 && tok < 64) {
+                            const std::uint64_t up_to_tok =
+                                (tok == 63) ? ~0ULL : ((1ULL << (tok + 1)) - 1ULL);
+                            const std::uint64_t prev_bases = base_token_mask & up_to_tok;
+                            if (prev_bases != 0ULL) {
+                                const std::int32_t dist = tok - (63 - __clzll(prev_bases));
+                                if (dist > 1) {
+                                    const std::int32_t sh = (dist - 1 > 4) ? 4 : (dist - 1);
+                                    wq                    = max(1U, wq >> sh);
+                                }
+                            }
+                        }
+                        atomicAdd(&wsum_u[e], wq);
+                    }
+                }
+            }
+        }
     }
     __syncthreads();
+
+    if (do_prune) {
+        // Protect each draft token's top-`k_floor` strongest experts (`k_floor = lead_experts` for
+        // priority draft columns in `lead_token_mask` when `topk <= 64`, else `1`) in both prune
+        // and budget modes so neither lead drafts nor tail columns suffer zero-expert collapse.
+        if (tid < tokens && (((base_token_mask >> tid) & 1ULL) == 0ULL)) {
+            const std::int32_t k_floor =
+                (topk <= 64 && (((lead_token_mask >> tid) & 1ULL) != 0ULL))
+                    ? min(lead_experts, topk)
+                    : 1;
+            const std::int32_t base = tid * topk;
+            std::uint64_t picked    = 0ULL;
+            for (std::int32_t p = 0; p < k_floor; ++p) {
+                std::int32_t best_j = -1;
+                std::int32_t best_e = -1;
+                float best_w        = 0.0F;
+                for (std::int32_t j = 0; j < topk; ++j) {
+                    if (j < 64 && ((picked >> j) & 1ULL) != 0ULL) continue;
+                    const std::int32_t ej = idx[base + j];
+                    const float wj        = wt[base + j];
+                    if (ej >= 0 && ej < experts && wj > best_w) {
+                        best_w = wj;
+                        best_e = ej;
+                        best_j = j;
+                    }
+                }
+                if (best_j < 0) break;
+                if (best_j < 64) picked |= (1ULL << best_j);
+                has_base[best_e] = 1U;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (do_budget) {
+        for (std::int32_t b = 0; b < draft_expert_budget; ++b) {
+            std::uint64_t best_key = 0ULL;
+            for (std::int32_t e = tid; e < experts; e += 512) {
+                if (counts[e] > 0 && has_base[e] == 0U && wsum_u[e] > 0U &&
+                    (draft_prune_cutoff <= 0.0F || wmax_u[e] >= cutoff_u)) {
+                    const std::uint64_t key =
+                        (static_cast<std::uint64_t>(wsum_u[e]) << 32) |
+                        static_cast<std::uint32_t>(0x7FFFFFFFU - static_cast<std::uint32_t>(e));
+                    if (key > best_key) { best_key = key; }
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const std::uint64_t o = __shfl_xor_sync(0xFFFFFFFFU, best_key, off);
+                if (o > best_key) { best_key = o; }
+            }
+            if (lane == 0) { warp_best[warp] = best_key; }
+            __syncthreads();
+            if (tid == 0) {
+                std::uint64_t top = 0ULL;
+#pragma unroll
+                for (int w = 0; w < 16; ++w) {
+                    if (warp_best[w] > top) { top = warp_best[w]; }
+                }
+                if (top != 0ULL) {
+                    const std::int32_t best_e =
+                        static_cast<std::int32_t>(0x7FFFFFFFU - static_cast<std::uint32_t>(top));
+                    has_base[best_e] = 1U;
+                    picked_flag      = 1;
+                } else {
+                    picked_flag = 0;
+                }
+            }
+            __syncthreads();
+            if (picked_flag == 0) { break; }
+        }
+    }
 
     // Exclusive prefix sums for offsets and tile counts (thread 0, experts <= 1024 is ~2 us).
     if (tid == 0) {
         std::int32_t off = 0;
         std::int32_t tl  = 0;
         for (std::int32_t e = 0; e < experts; ++e) {
-            const std::int32_t c = counts[e];
+            std::int32_t c = counts[e];
+            if (do_prune && c > 0 && has_base[e] == 0U && (do_budget || wmax_u[e] < cutoff_u)) {
+                c           = 0;
+                counts[e]   = 0;
+                pruned_flag = 1;
+            }
             expert_offsets[e]    = off;
             cursors[e]           = off;
             tiles[e]             = tl;
@@ -155,12 +284,27 @@ __global__ void __launch_bounds__(512)
 
     for (std::int32_t p = tid; p < total; p += 512) {
         const std::int32_t e = idx[p];
-        if (e >= 0 && e < experts) {
+        if (e >= 0 && e < experts && counts[e] > 0) {
             const std::int32_t dst = atomicAdd(&cursors[e], 1);
             sorted_tok[dst]        = p / topk;
             tok_to_sorted[p]       = dst;
+            if (do_prune) { wt_eff[p] = wt[p]; }
         } else {
             tok_to_sorted[p] = -1;
+            if (do_prune) { wt_eff[p] = 0.0F; }
+        }
+    }
+    if (do_prune) {
+        __syncthreads();
+        if (pruned_flag != 0 && tid < tokens && route_scale > 0.0F &&
+            (((base_token_mask >> tid) & 1ULL) == 0ULL)) {
+            float kept_sum          = 0.0F;
+            const std::int32_t base = tid * topk;
+            for (std::int32_t j = 0; j < topk; ++j) kept_sum += wt_eff[base + j];
+            if (kept_sum > 0.0F) {
+                const float renorm = route_scale / kept_sum;
+                for (std::int32_t j = 0; j < topk; ++j) wt_eff[base + j] *= renorm;
+            }
         }
     }
 
@@ -553,8 +697,8 @@ __global__ void __launch_bounds__(256)
 // kIsUp == true:  reads x_codes/x_scales [latent, tokens], applies clamped_relu2, and quantizes
 //                 output directly into out_codes [inter/2, total] + out_scales [inter/32, total].
 // kIsUp == false: reads act_codes/act_scales [inter, total], writes BF16 out_bf16 [latent, total].
-template <bool kIsUp>
-__global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
+template <bool kIsUp, int kWarpsM = 4, int kWarpsN = 2, int kMSubtiles = 2>
+__global__ void __launch_bounds__(kWarpsM * kWarpsN * 32, (kWarpsM * kWarpsN * 32 <= 128) ? 3 : 2)
     mxfp4_grouped_mma_a4_kernel(const std::uint8_t* __restrict__ a_codes,
                                 const std::uint8_t* __restrict__ a_scales,
                                 const std::uint64_t* __restrict__ table,
@@ -568,13 +712,18 @@ __global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
                                 __nv_bfloat16* __restrict__ out_bf16,
                                 std::int32_t n_dim, std::int32_t k_dim, float clamp_scale) {
     using namespace mxfp4_a4_detail;
+    constexpr int kTileM_   = kWarpsM * kMSubtiles * 16;
+    constexpr int kTileN_   = kWarpsN * 32;
+    constexpr int kThreads_ = kWarpsM * kWarpsN * 32;
+    constexpr int kWarpM_   = kMSubtiles * 16;
+
     const std::int32_t t_idx = static_cast<std::int32_t>(blockIdx.y);
     if (t_idx >= *total_tiles) return;
 
     const std::int32_t e       = tile_expert[t_idx];
     const std::int32_t row0    = tile_start[t_idx];
     const std::int32_t m_valid = tile_count[t_idx];
-    const std::int32_t n0      = static_cast<std::int32_t>(blockIdx.x) * kTileN;
+    const std::int32_t n0      = static_cast<std::int32_t>(blockIdx.x) * kTileN_;
 
     const std::uint8_t* w_codes = reinterpret_cast<const std::uint8_t*>(
         table[static_cast<std::int64_t>(e) * 4 + (kIsUp ? 0 : 2)]);
@@ -584,84 +733,82 @@ __global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
     const std::int32_t k_tiles = k_dim >> 6;
     const std::int32_t k_bytes = k_dim >> 1;
 
-    __shared__ __align__(16) std::uint8_t smem_a[kStages][kTileM][kCodeLd];
-    __shared__ __align__(16) std::uint8_t smem_b[kStages][kTileN][kCodeLd];
-    __shared__ std::uint16_t smem_sa[kStages][kTileM];
-    __shared__ std::uint16_t smem_sb[kStages][kTileN];
-    __shared__ std::int32_t s_tok[kTileM];
+    __shared__ __align__(16) std::uint8_t smem_a[kStages][kTileM_][kCodeLd];
+    __shared__ __align__(16) std::uint8_t smem_b[kStages][kTileN_][kCodeLd];
+    __shared__ std::uint16_t smem_sa[kStages][kTileM_];
+    __shared__ std::uint16_t smem_sb[kStages][kTileN_];
+    __shared__ std::int32_t s_tok[kTileM_];
 
     const std::int32_t tid  = static_cast<std::int32_t>(threadIdx.x);
     const std::int32_t warp = tid >> 5;
     const std::int32_t lane = tid & 31;
-    const std::int32_t wm   = warp / kWarpsN; // 0..3 (32 tokens each: mi=0,1 x 16)
-    const std::int32_t wn   = warp % kWarpsN; // 0..1 (32 output rows = 1 MXFP4 group)
+    const std::int32_t wm   = warp / kWarpsN;
+    const std::int32_t wn   = warp % kWarpsN;
 
-    if (tid < kTileM) {
-        s_tok[tid] = tid < m_valid ? (kIsUp ? sorted_tok[row0 + tid] : (row0 + tid)) : -1;
+    for (std::int32_t i = tid; i < kTileM_; i += kThreads_) {
+        s_tok[i] = i < m_valid ? (kIsUp ? sorted_tok[row0 + i] : (row0 + i)) : -1;
     }
     __syncthreads();
 
-    // 100% coalesced 2-threads/row cp.async:
-    //   A (128 rows x 32 B): all 256 threads load 16 B each -> one 32 B L2 sector per token.
-    //   B ( 64 rows x 32 B): tid < 128 load 16 B each -> one 32 B L2 sector per weight row.
-    const std::int32_t a_m     = tid >> 1; // 0..127
-    const std::int32_t a_half  = tid & 1;  // 0..1
-    const std::int32_t a_tok   = s_tok[a_m];
-    const bool a_valid         = (a_tok >= 0);
-    const std::uint8_t* a_rowp =
-        a_valid ? (a_codes + static_cast<std::int64_t>(a_tok) * k_bytes + a_half * 16) : a_codes;
-    const int a_src_bytes      = a_valid ? 16 : 0;
-
-    const std::int32_t b_rn    = tid >> 1; // valid when tid < 128 -> 0..63
-    const std::int32_t b_half  = tid & 1;
-    const std::int32_t b_nr    = n0 + b_rn;
-    const bool b_valid         = (tid < 128) && (b_nr < n_dim);
-    const std::uint8_t* b_rowp =
-        b_valid ? (w_codes + static_cast<std::int64_t>(b_nr) * k_bytes + b_half * 16) : w_codes;
-    const int b_src_bytes      = b_valid ? 16 : 0;
-
-    const std::uint8_t* ws_rowp =
-        (tid < kTileN && (n0 + tid) < n_dim)
-            ? (w_scales + static_cast<std::int64_t>((n0 + tid) >> 4) * groups * 16 +
-               ((n0 + tid) & 15))
-            : nullptr;
-    const std::int32_t as_tok = (tid >= 128) ? s_tok[tid - 128] : -1;
-    const std::uint8_t* as_rowp =
-        (as_tok >= 0) ? (a_scales + static_cast<std::int64_t>(as_tok) * groups) : nullptr;
-
     const auto issue_stage = [&](int st, std::int32_t k64) {
         const std::int64_t k_off = static_cast<std::int64_t>(k64) * 32;
-        cp_async_cg_16(&smem_a[st][a_m][a_half * 16], a_valid ? (a_rowp + k_off) : a_rowp,
-                       a_src_bytes);
-        if (tid < 128) {
-            cp_async_cg_16(&smem_b[st][b_rn][b_half * 16], b_valid ? (b_rowp + k_off) : b_rowp,
-                           b_src_bytes);
+#pragma unroll
+        for (int i = tid; i < kTileM_ * 2; i += kThreads_) {
+            const int a_m          = i >> 1;
+            const int a_half       = i & 1;
+            const std::int32_t tok = s_tok[a_m];
+            const bool valid       = (tok >= 0);
+            const std::uint8_t* p  = valid
+                                         ? (a_codes + static_cast<std::int64_t>(tok) * k_bytes +
+                                            a_half * 16 + k_off)
+                                         : a_codes;
+            cp_async_cg_16(&smem_a[st][a_m][a_half * 16], p, valid ? 16 : 0);
+        }
+#pragma unroll
+        for (int i = tid; i < kTileN_ * 2; i += kThreads_) {
+            const int b_rn         = i >> 1;
+            const int b_half       = i & 1;
+            const std::int32_t nr  = n0 + b_rn;
+            const bool valid       = (nr < n_dim);
+            const std::uint8_t* p  = valid
+                                         ? (w_codes + static_cast<std::int64_t>(nr) * k_bytes +
+                                            b_half * 16 + k_off)
+                                         : w_codes;
+            cp_async_cg_16(&smem_b[st][b_rn][b_half * 16], p, valid ? 16 : 0);
         }
         cp_async_commit();
     };
 
     const auto load_scales = [&](int st, std::int32_t k64) {
         const std::int32_t g0 = k64 << 1;
-        if (tid < kTileN) {
-            if (ws_rowp != nullptr) {
-                smem_sb[st][tid] =
-                    static_cast<std::uint16_t>(__ldg(ws_rowp + g0 * 16)) |
-                    (static_cast<std::uint16_t>(__ldg(ws_rowp + (g0 + 1) * 16)) << 8);
+#pragma unroll
+        for (int i = tid; i < kTileN_; i += kThreads_) {
+            const std::int32_t nr = n0 + i;
+            if (nr < n_dim) {
+                const std::uint8_t* ws_p =
+                    w_scales + static_cast<std::int64_t>(nr >> 4) * groups * 16 + (nr & 15);
+                smem_sb[st][i] =
+                    static_cast<std::uint16_t>(__ldg(ws_p + g0 * 16)) |
+                    (static_cast<std::uint16_t>(__ldg(ws_p + (g0 + 1) * 16)) << 8);
             } else {
-                smem_sb[st][tid] = 0U;
+                smem_sb[st][i] = 0U;
             }
-        } else if (tid >= 128) {
-            if (as_rowp != nullptr) {
-                smem_sa[st][tid - 128] =
-                    static_cast<std::uint16_t>(__ldg(as_rowp + g0)) |
-                    (static_cast<std::uint16_t>(__ldg(as_rowp + g0 + 1)) << 8);
+        }
+#pragma unroll
+        for (int i = tid; i < kTileM_; i += kThreads_) {
+            const std::int32_t tok = s_tok[i];
+            if (tok >= 0) {
+                const std::uint8_t* as_p = a_scales + static_cast<std::int64_t>(tok) * groups;
+                smem_sa[st][i] =
+                    static_cast<std::uint16_t>(__ldg(as_p + g0)) |
+                    (static_cast<std::uint16_t>(__ldg(as_p + g0 + 1)) << 8);
             } else {
-                smem_sa[st][tid - 128] = 0U;
+                smem_sa[st][i] = 0U;
             }
         }
     };
 
-    float acc[2][4][4] = {};
+    float acc[kMSubtiles][4][4] = {};
     const std::int32_t gid        = lane >> 2;
     const std::int32_t l4         = lane & 3;
     const std::int32_t a_matrix   = lane >> 3;
@@ -671,8 +818,8 @@ __global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
     const std::int32_t b_col_byte = ((lane >> 3) & 1) * 16;
     const std::int32_t sfa_row    = ((lane & 1) << 3) | (lane >> 2);
     const std::int32_t sfb_row    = lane >> 2;
-    const bool active_m0          = (wm * 32) < m_valid;
-    const bool active_m1          = (wm * 32 + 16) < m_valid;
+    const bool active_m0          = (wm * kWarpM_) < m_valid;
+    const bool active_m1          = (kMSubtiles > 1) && ((wm * kWarpM_ + 16) < m_valid);
 
     // 3-stage prologue: launch up to 2 async stages into SMEM before loop starts.
     if (k_tiles > 0) { issue_stage(0, 0); }
@@ -692,16 +839,19 @@ __global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
         if (nxt < k_tiles) { issue_stage(nxt % kStages, nxt); }
 
         if (active_m0) {
-            const int mb0 = wm * 32;
-            const int mb1 = wm * 32 + 16;
-            unsigned a0[4], a1[4];
+            const int mb0 = wm * kWarpM_;
+            unsigned a0[4];
             ldmatrix_x4_u8(a0[0], a0[1], a0[2], a0[3], &smem_a[st][mb0 + a_row_off][a_col_byte]);
             const unsigned sa0 = static_cast<unsigned>(smem_sa[st][mb0 + sfa_row]);
-            unsigned sa1       = 0U;
-            if (active_m1) {
-                ldmatrix_x4_u8(a1[0], a1[1], a1[2], a1[3],
-                               &smem_a[st][mb1 + a_row_off][a_col_byte]);
-                sa1 = static_cast<unsigned>(smem_sa[st][mb1 + sfa_row]);
+            unsigned a1[4];
+            unsigned sa1 = 0U;
+            if constexpr (kMSubtiles > 1) {
+                if (active_m1) {
+                    const int mb1 = mb0 + 16;
+                    ldmatrix_x4_u8(a1[0], a1[1], a1[2], a1[3],
+                                   &smem_a[st][mb1 + a_row_off][a_col_byte]);
+                    sa1 = static_cast<unsigned>(smem_sa[st][mb1 + sfa_row]);
+                }
             }
 #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
@@ -710,7 +860,9 @@ __global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
                 ldmatrix_x2_u8(b0, b1, &smem_b[st][n_base + b_row_off][b_col_byte]);
                 const unsigned b_sc = static_cast<unsigned>(smem_sb[st][n_base + sfb_row]);
                 mma_mxfp4_m16n8k64(acc[0][ni], a0, b0, b1, sa0, b_sc);
-                if (active_m1) { mma_mxfp4_m16n8k64(acc[1][ni], a1, b0, b1, sa1, b_sc); }
+                if constexpr (kMSubtiles > 1) {
+                    if (active_m1) { mma_mxfp4_m16n8k64(acc[1][ni], a1, b0, b1, sa1, b_sc); }
+                }
             }
         }
 
@@ -739,9 +891,9 @@ __global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
             return r * r;
         };
 #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
+        for (int mi = 0; mi < kMSubtiles; ++mi) {
             if (mi == 1 && !active_m1) break;
-            const int m_base = wm * 32 + mi * 16;
+            const int m_base = wm * kWarpM_ + mi * 16;
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
                 const int mr   = m_base + gid + half * 8;
@@ -790,9 +942,9 @@ __global__ void __launch_bounds__(mxfp4_a4_detail::kThreads, 2)
         }
     } else {
 #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
+        for (int mi = 0; mi < kMSubtiles; ++mi) {
             if (mi == 1 && !active_m1) break;
-            const int mr0 = wm * 32 + mi * 16 + gid;
+            const int mr0 = wm * kWarpM_ + mi * 16 + gid;
             const int mr1 = mr0 + 8;
 #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {

@@ -132,7 +132,7 @@ def main(argv=None):
         "--components",
         default="text",
         help="comma-separated text,vision,mtp,dflash,dflash2; dflash2 alone writes a Qwen4Exp "
-        "DFlash2 companion artifact (--model: the target checkpoint)",
+        "or NemoChonk DFlash2 companion artifact (--model: the target checkpoint)",
     )
     parser.add_argument(
         "--resource",
@@ -217,7 +217,7 @@ def main(argv=None):
         companion = "text" not in components
         if companion and (
             components != ("dflash2",)
-            or not qwen4
+            or not (qwen4 or nemochonk_src)
             or args.gguf
             or args.mmproj
             or args.proposal
@@ -227,9 +227,9 @@ def main(argv=None):
             or overrides
         ):
             raise ValueError(
-                "without text, --components dflash2 writes a Qwen4Exp DFlash2 drafter companion: "
-                "--model is the target checkpoint and --source dflash2=PATH the drafter directory; "
-                "no GGUF, proposal, n-gram or resource options apply"
+                "without text, --components dflash2 writes a Qwen4Exp or NemoChonk DFlash2 "
+                "drafter companion: --model is the target checkpoint and --source dflash2=PATH "
+                "the drafter directory; no GGUF, proposal, n-gram or resource options apply"
             )
         gguf_store = None
         if args.gguf:
@@ -245,7 +245,11 @@ def main(argv=None):
             mmproj = stack.enter_context(GGUFSource(args.mmproj))
         ngram_out = None
         if companion:
-            model = qwen4_exp.build_dflash2_companion(base, sources["dflash2"])
+            model = (
+                nemochonk.build_dflash2_companion(base, sources["dflash2"])
+                if nemochonk_src
+                else qwen4_exp.build_dflash2_companion(base, sources["dflash2"])
+            )
         elif lfm_src:
             if args.gguf or args.mmproj is not None or args.proposal or args.screen_heads or args.ngram_out is not None or args.ngram_reuse is not None:
                 raise ValueError("LFM sources convert directly from safetensors with optional --components text,dflash2")

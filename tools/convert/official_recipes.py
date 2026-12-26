@@ -1280,6 +1280,85 @@ def nemochonk_flash_nvfp4(model, recipe, sources):
         )
 
 
+def nemochonk_dflash2(model, recipe, sources):
+    """A NemoChonk DFlash2 drafter as a companion artifact (``tools.convert --components dflash2``):
+    every projection in ``q8_g32_fp16`` (absmax group scales; context K/V share the query block's
+    K/V words) except the dynamic-convolution kernel projections and the selector's hidden
+    projection, which stay BF16 with the norms, base kernels and codebooks."""
+    if set(model.components) != {"dflash2"} or model.config.get("architectures") != ["NemoChonkForCausalLM"]:
+        raise ValueError("this recipe converts a NemoChonk DFlash2 companion (--components dflash2)")
+    _optional(model, recipe)
+
+
+_NEMOCHONK_DFLASH2_FC_NVFP4_SHAPES = frozenset({(3072, 15360)})
+_NEMOCHONK_DFLASH2_ADD_NVFP4_SHAPES = frozenset({(3072, 3072), (3072, 4096), (3072, 12288)})
+_NEMOCHONK_DFLASH2_MLP_NVFP4_PAIRS = frozenset({((24576, 3072), (3072, 12288))})
+
+
+def nemochonk_dflash2_nvfp4_mlp(model, recipe, sources):
+    """GB10-optimal NemoChonk DFlash2 companion artifact: Q8 (``q8_g32_fp16``) on ``fc``, attention
+    QKV and attention output; NVFP4 (``nvfp4_mse``, ``A16Only``) on MLP ``gate``/``up`` and
+    ``down`` when their fused/down shapes are registered (34% less per-proposal weight traffic than
+    all-Q8 with indistinguishable draft KL and acceptance); BF16 on dynamic-convolution kernel
+    projections, selector hidden projection, norms, base kernels and codebooks."""
+    nemochonk_dflash2(model, recipe, sources)
+    cfg = model.components["dflash2"]["config"]
+    hidden = int(model.target["hidden_size"])
+    inter = int(cfg["intermediate_size"])
+    if ((2 * inter, hidden), (hidden, inter)) in _NEMOCHONK_DFLASH2_MLP_NVFP4_PAIRS:
+        _dflash2_nvfp4_gate_up(model, recipe)
+        layers = cfg["num_hidden_layers"]
+        for layer in range(layers):
+            recipe.assign(
+                f"dflash2/layers/{layer}/mlp/down",
+                format="nvfp4",
+                method=nvfp4_mse,
+                activation_policy="A16Only",
+            )
+
+
+def nemochonk_dflash2_nvfp4(model, recipe, sources):
+    """GB10-fastest NemoChonk DFlash2 companion artifact: NVFP4 (``nvfp4_mse``, ``A16Only``) on
+    ``fc``, attention output, MLP ``gate``/``up``/``down``, and dynamic-convolution
+    ``kernel_projection`` where registered (~50% less per-proposal weight traffic than all-Q8;
+    target verification remains 100% lossless); Q8 (``q8_g32_fp16``) on shared attention QKV /
+    context K/V; BF16 on selector hidden projection, norms, base kernels and codebooks."""
+    nemochonk_dflash2_nvfp4_mlp(model, recipe, sources)
+    cfg = model.components["dflash2"]["config"]
+    hidden = int(model.target["hidden_size"])
+    conv_taps = int(cfg["dflash_config"]["conv_kernel_size"])
+    fc_param = model.parameters.get("dflash2/feature_projection")
+    if fc_param is not None and tuple(fc_param.shape) in _NEMOCHONK_DFLASH2_FC_NVFP4_SHAPES:
+        recipe.assign(
+            "dflash2/feature_projection",
+            format="nvfp4",
+            method=nvfp4_mse,
+            activation_policy="A16Only",
+        )
+    layers = cfg["num_hidden_layers"]
+    for layer in range(layers):
+        p = f"dflash2/layers/{layer}/"
+        out_param = model.parameters.get(p + "attention/output")
+        if out_param is not None and tuple(out_param.shape) in _NEMOCHONK_DFLASH2_ADD_NVFP4_SHAPES:
+            recipe.assign(
+                p + "attention/output",
+                format="nvfp4",
+                method=nvfp4_mse,
+                activation_policy="A16Only",
+            )
+        if hidden == 3072 and conv_taps == 4:
+            for name in (
+                p + "attention_conv/kernel_projection",
+                p + "mlp_conv/kernel_projection",
+            ):
+                recipe.assign(
+                    name,
+                    format="nvfp4",
+                    method=nvfp4_mse,
+                    activation_policy="A16Only",
+                )
+
+
 def deepseek_v41(model, recipe, sources):
     """DeepSeek-V4.1-Flash from the 1214 GGUF (``tools.convert --gguf``).
 
@@ -1524,4 +1603,7 @@ RECIPES = {
     "lfm_nvfp4_mlp_dflash_nvfp4": lfm_nvfp4_mlp_dflash_nvfp4,
     "lfm_fp8_dflash_q8": lfm_fp8_dflash_q8,
     "lfm_mxfp4": lfm_mxfp4,
+    "nemochonk_dflash2": nemochonk_dflash2,
+    "nemochonk_dflash2_nvfp4_mlp": nemochonk_dflash2_nvfp4_mlp,
+    "nemochonk_dflash2_nvfp4": nemochonk_dflash2_nvfp4,
 }

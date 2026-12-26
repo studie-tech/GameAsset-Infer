@@ -4,6 +4,7 @@
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_launch.cuh"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
+#include "ops/linear/nvfp4/nvfp4_multi.cuh"
 
 namespace infernix::ops::detail {
 namespace {
@@ -236,7 +237,6 @@ struct ShapeN4096K3072 {
         if (t <= 2) return nvfp4_linear_a16_simt<G, 2, SimtWpr2R4T2, false>;
         if (t <= 8) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<8, 16, 2>>;
         if (t <= 16) return nvfp4_linear_a16_sliced_k_dyn<G, Nvfp4SlicedInstance<16, 4, 2, 2>>;
-        if (t <= 24) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<24, 4, 2, 2>>;
         if (t <= 32) return nvfp4_linear_a16_mma<G, Mma32x32K128>;
         if (t <= 64) return nvfp4_linear_a16_mma<G, Mma32x64K128S1>;
         if (t <= 96) return nvfp4_linear_a16_mma<G, Mma64x32K64>;
@@ -324,6 +324,53 @@ struct ShapeN12288K3072 {
 };
 
 // ---------------------------------------------------------------------------
+// 11b. [24576, 3072] — NemoChonk DFlash2 packed MLP gate/up (recipe nemochonk_dflash2_nvfp4_mlp).
+// ---------------------------------------------------------------------------
+struct ShapeN24576K3072 {
+    using G    = Nvfp4Geometry<24576, 3072>;
+    using Gemv = GemvR16Staged;
+    static Nvfp4Launch select(int t) {
+        if (t == 1) return nvfp4_linear_a16_gemv<G, Gemv>;
+        if (t <= 8) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<8, 16, 2>>;
+        if (t <= 16) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<16, 16, 1>>;
+        if (t <= 24) return nvfp4_linear_a16_sliced_k_dyn<G, Nvfp4SlicedInstance<24, 4, 2, 2>>;
+        if (t <= 32) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<32, 4, 1, 2>>;
+        if (t <= 64) return nvfp4_linear_a16_mma<G, Mma64x64K128S1>;
+        if (t <= 96) return nvfp4_linear_a16_mma<G, Mma64x96K128>;
+        if (t <= 192) return nvfp4_linear_a16_mma<G, Mma128x64K64>;
+        if (t <= 1536) return nvfp4_linear_a16_mma<G, Mma64x128K64>;
+        return nvfp4_linear_a16_mma<G, Mma128x64K64>;
+    }
+    static void launch(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t s) {
+        select(x.ne[1])(x, w, y, s);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// 11c. [5120, 3072] — NemoChonk DFlash2 fused QKV projection (recipe nemochonk_dflash2_nvfp4).
+// ---------------------------------------------------------------------------
+struct ShapeN5120K3072 {
+    using G    = Nvfp4Geometry<5120, 3072>;
+    using Gemv = GemvR16Staged;
+    static Nvfp4Launch select(int t) {
+        if (t == 1) return nvfp4_linear_a16_gemv<G, Gemv>;
+        if (t <= 8) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<8, 16, 2>>;
+        if (t <= 16) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<16, 16, 1>>;
+        if (t <= 24) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<24, 4, 2, 2>>;
+        if (t <= 32) return nvfp4_linear_a16_sliced_k_dyn<G, Nvfp4SlicedInstance<32, 4, 1, 2>>;
+        if (t <= 64) return nvfp4_linear_a16_mma<G, Mma32x64K128S1>;
+        if (t <= 96) return nvfp4_linear_a16_mma<G, Mma64x96K128>;
+        if (t <= 128) return nvfp4_linear_a16_mma<G, Mma64x128K128>;
+        if (t <= 192) return nvfp4_linear_a16_mma<G, Mma64x96K64>;
+        if (t <= 1536) return nvfp4_linear_a16_mma<G, Mma64x128K64>;
+        return nvfp4_linear_a16_mma<G, Mma128x64K64>;
+    }
+    static void launch(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t s) {
+        select(x.ne[1])(x, w, y, s);
+    }
+};
+
+// ---------------------------------------------------------------------------
 // 12. [3072, 4096] — DSA wo (9x: 8 trunk + 1 MTP).
 // ---------------------------------------------------------------------------
 struct ShapeN3072K4096 {
@@ -332,8 +379,7 @@ struct ShapeN3072K4096 {
     static Nvfp4Launch select(int t) {
         if (t == 1) return nvfp4_linear_a16_gemv<G, Gemv>;
         if (t <= 8) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<8, 16, 2>>;
-        if (t <= 12) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<16, 16, 1>>;
-        if (t <= 16) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<16, 8, 2, 2>>;
+        if (t <= 16) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<16, 16, 1>>;
         if (t <= 24) return nvfp4_linear_a16_sliced_k_dyn<G, Nvfp4SlicedInstance<24, 4, 1>>;
         if (t <= 32) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<32, 4, 1>>;
         if (t <= 64) return nvfp4_linear_a16_mma<G, Mma64x64K128S2>;
@@ -395,6 +441,28 @@ struct ShapeN3072K12288 {
     }
 };
 
+// ---------------------------------------------------------------------------
+// 15. [3072, 15360] — NemoChonk DFlash2 context feature projection fc (recipe nemochonk_dflash2_nvfp4).
+// ---------------------------------------------------------------------------
+struct ShapeN3072K15360 {
+    using G    = Nvfp4Geometry<3072, 15360>;
+    using Gemv = GemvR16Staged;
+    static Nvfp4Launch select(int t) {
+        if (t == 1) return nvfp4_linear_a16_gemv<G, Gemv>;
+        if (t <= 8) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<8, 16, 2>>;
+        if (t <= 16) return nvfp4_linear_a16_sliced_k<G, Nvfp4SlicedInstance<16, 16, 1>>;
+        if (t <= 64) return nvfp4_linear_a16_mma<G, Mma32x64K128S2>;
+        if (t <= 128) return nvfp4_linear_a16_mma<G, Mma64x128K128>;
+        if (t <= 192) return nvfp4_linear_a16_mma<G, Mma64x96K128W64>;
+        if (t <= 256) return nvfp4_linear_a16_mma<G, Mma128x128K64>;
+        if (t <= 1536) return nvfp4_linear_a16_mma<G, Mma64x128K64>;
+        return nvfp4_linear_a16_mma<G, Mma128x128K64>;
+    }
+    static void launch(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t s) {
+        select(x.ne[1])(x, w, y, s);
+    }
+};
+
 #define INFERNIX_NEMOCHONK_NVFP4_REG(SYM, SHAPE)                                                    \
     const Nvfp4LinearShape SYM{                                                                     \
         SHAPE::G::kOutputRows, SHAPE::G::kInputRows, SHAPE::launch, nullptr, no_a4,                 \
@@ -413,14 +481,106 @@ INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N4096K3072, ShapeN4096K3072)
 INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N4608K3072, ShapeN4608K3072)
 INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N9216K3072, ShapeN9216K3072)
 INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N12288K3072, ShapeN12288K3072)
+INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N24576K3072, ShapeN24576K3072)
+INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N5120K3072, ShapeN5120K3072)
 INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N3072K4096, ShapeN3072K4096)
 INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N3072K6144, ShapeN3072K6144)
 INFERNIX_NEMOCHONK_NVFP4_REG(kNvfp4N3072K12288, ShapeN3072K12288)
+const Nvfp4LinearShape kNvfp4N3072K15360{
+    ShapeN3072K15360::G::kOutputRows, ShapeN3072K15360::G::kInputRows, ShapeN3072K15360::launch,
+    nullptr, no_a4, nullptr, 0,
+    nvfp4_linear_a16_gemv_rht16<ShapeN3072K15360::G, ShapeN3072K15360::Gemv>};
 
 const Nvfp4LinearShape kNvfp4N3072K768{
     ShapeN3072K768::G::kOutputRows, ShapeN3072K768::G::kInputRows, ShapeN3072K768::launch, nullptr,
     no_a4, launch_nvfp4_a4_pair, 65};
 
 #undef INFERNIX_NEMOCHONK_NVFP4_REG
+
+bool nvfp4_multi_k3072_launch(const Tensor& x, std::span<const Weight* const> weights,
+                              std::span<Tensor* const> outs, cudaStream_t stream) {
+    const std::int32_t parts = static_cast<std::int32_t>(weights.size());
+    const std::int32_t T     = x.ne[1];
+    if (parts < 2 || parts > Nvfp4MultiDesc::kMaxParts || static_cast<std::int32_t>(outs.size()) != parts ||
+        T < 1 || T > 16 || x.dtype != DType::BF16 || x.ne[0] != 3072) {
+        return false;
+    }
+    for (std::int32_t m = 0; m < parts; ++m) {
+        const Weight* w = weights[m];
+        const Tensor* o = outs[m];
+        if (w == nullptr || o == nullptr || w->qtype != QType::NVFP4 ||
+            w->layout != QuantLayout::BlockScaleK16M128x4 || w->k != 3072 || (w->n % 256) != 0 ||
+            o->dtype != DType::BF16 || o->ne[0] != w->n || o->ne[1] != T) {
+            return false;
+        }
+    }
+
+    auto build_desc = [&](int block_rows) -> std::pair<Nvfp4MultiDesc, int> {
+        Nvfp4MultiDesc d{};
+        d.parts       = parts;
+        int total_cta = 0;
+        for (int m = 0; m < parts; ++m) {
+            const Weight& w = *weights[m];
+            d.codes[m]      = static_cast<const std::uint8_t*>(w.qdata);
+            d.scales[m]     = static_cast<const std::uint8_t*>(w.scales);
+            d.out[m]        = static_cast<__nv_bfloat16*>(outs[m]->data);
+            d.alpha[m]      = 1.0F / w.weight_scale_divisor;
+            d.rows[m]       = w.n;
+            total_cta += w.n / block_rows;
+            d.cta_end[m]    = total_cta;
+        }
+        return {d, total_cta};
+    };
+
+    if (T == 1) {
+        // Use GemvR4Staged (4 rows/CTA) for smaller total N (DSA 4608 -> 1152 CTAs = 24 waves)
+        // and GemvR16Staged (16 rows/CTA) for wide GDP (18432 -> 1152 CTAs = 24 waves).
+        int total_n = 0;
+        for (int m = 0; m < parts; ++m) total_n += weights[m]->n;
+        if (total_n <= 8192) {
+            using S = Nvfp4ScheduleInstance<GemvR4Staged, 3072>;
+            auto [d, ctas] = build_desc(S::kBlockRows);
+            CUDA_CHECK(pdl::launch_consumer(
+                {dim3(static_cast<unsigned>(ctas)), dim3(S::kThreads), 0, stream},
+                nvfp4_a16_gemv_multi_kernel<S>, static_cast<const __nv_bfloat16*>(x.data), d));
+        } else {
+            using S = Nvfp4ScheduleInstance<GemvR16Staged, 3072>;
+            auto [d, ctas] = build_desc(S::kBlockRows);
+            CUDA_CHECK(pdl::launch_consumer(
+                {dim3(static_cast<unsigned>(ctas)), dim3(S::kThreads), 0, stream},
+                nvfp4_a16_gemv_multi_kernel<S>, static_cast<const __nv_bfloat16*>(x.data), d));
+        }
+        return true;
+    }
+    if (T == 2) {
+        using S = Nvfp4ScheduleInstance<SimtWpr2R4T2, 3072, 2, false>;
+        auto [d, ctas] = build_desc(S::kBlockRows);
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(static_cast<unsigned>(ctas)), dim3(S::kThreads), 0, stream},
+            nvfp4_a16_simt_multi_kernel<S>, static_cast<const __nv_bfloat16*>(x.data), d, T));
+        return true;
+    }
+    if (T <= 8) {
+        using S = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<8, 16, 2>, 3072>;
+        auto [d, ctas] = build_desc(S::kBlockRows);
+        static constexpr auto kernel = nvfp4_a16_sliced_k_multi_kernel<S>;
+        const int bytes              = nvfp4_prepare_shared<S::kSharedBytes, kernel>();
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(static_cast<unsigned>(ctas)), dim3(S::kThreads), static_cast<std::size_t>(bytes),
+             stream},
+            kernel, static_cast<const __nv_bfloat16*>(x.data), d, 3072, T));
+        return true;
+    }
+    // 9 <= T <= 16
+    using S = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<16, 16, 1>, 3072>;
+    auto [d, ctas] = build_desc(S::kBlockRows);
+    static constexpr auto kernel = nvfp4_a16_sliced_k_multi_kernel<S>;
+    const int bytes              = nvfp4_prepare_shared<S::kSharedBytes, kernel>();
+    CUDA_CHECK(pdl::launch_consumer(
+        {dim3(static_cast<unsigned>(ctas)), dim3(S::kThreads), static_cast<std::size_t>(bytes),
+         stream},
+        kernel, static_cast<const __nv_bfloat16*>(x.data), d, 3072, T));
+    return true;
+}
 
 } // namespace infernix::ops::detail

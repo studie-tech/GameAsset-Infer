@@ -32,7 +32,10 @@ FastPathConfiguration fast_path_configuration(const execution::Parameters& param
             break;
         }
     }
-    cfg.has_screened_head  = parameters.output_head_screen.has_value();
+    cfg.has_screened_head =
+        parameters.output_head_screen.has_value() ||
+        (parameters.output_head_tiered.has_value() && parameters.output_head_tiered->valid() &&
+         parameters.output_head_tiered->hot_rows > 0);
     cfg.fp8_kv_config      = text.indexer.fp8_kv_cache;
     cfg.fp8_indexer_config = text.indexer.fp8_indexer;
     return cfg;
@@ -56,9 +59,22 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::QsaPrepareFused:
     case FastPath::HcI8Residual: return true;
     case FastPath::SampledMtpDrafts:
-    case FastPath::BlockVerification:
         return options.purpose == EnginePurpose::Generation &&
                options.speculative.backend == SpeculativeBackend::Mtp;
+    case FastPath::BlockVerification:
+        return options.purpose == EnginePurpose::Generation &&
+               (options.speculative.backend == SpeculativeBackend::Mtp ||
+                options.speculative.backend == SpeculativeBackend::DFlash2);
+    case FastPath::UniverTrees:
+        return options.purpose == EnginePurpose::Generation &&
+               options.speculative.backend == SpeculativeBackend::DFlash2 &&
+               (options.speculative.draft_tree_auto ||
+                std::any_of(options.speculative.draft_tree_nodes.begin(),
+                            options.speculative.draft_tree_nodes.end(),
+                            [](std::uint32_t n) { return n != 0; }) ||
+                std::find(options.fast_path_candidates.begin(),
+                          options.fast_path_candidates.end(),
+                          FastPath::UniverTrees) != options.fast_path_candidates.end());
     case FastPath::AdaptiveMtp:
         return options.purpose == EnginePurpose::Generation &&
                options.speculative.backend == SpeculativeBackend::Mtp &&
@@ -92,6 +108,7 @@ bool fast_path_qualified(FastPath path, const FastPathConfiguration& configurati
     case FastPath::HcI8Residual: return true;
     case FastPath::SampledMtpDrafts:
     case FastPath::BlockVerification:
+    case FastPath::UniverTrees:
     case FastPath::AdaptiveMtp:
     case FastPath::BatchSplitAttention:
     case FastPath::IdleWidePrefill:
@@ -148,6 +165,7 @@ execution::ForwardFastPaths FastPathSelection::forward() const noexcept {
         .block_verification    = selected(FastPath::BlockVerification),
         .adaptive_mtp          = selected(FastPath::AdaptiveMtp),
         .mtp_rows              = selected(FastPath::MtpRows),
+        .univer_trees          = selected(FastPath::UniverTrees),
     };
 }
 

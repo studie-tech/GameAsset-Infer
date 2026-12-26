@@ -81,7 +81,10 @@ extern const Nvfp4LinearShape kNvfp4N512K3072;
 extern const Nvfp4LinearShape kNvfp4N768K3072;
 extern const Nvfp4LinearShape kNvfp4N3072K768;
 extern const Nvfp4LinearShape kNvfp4N12288K3072;
+extern const Nvfp4LinearShape kNvfp4N24576K3072;
+extern const Nvfp4LinearShape kNvfp4N5120K3072;
 extern const Nvfp4LinearShape kNvfp4N3072K12288;
+extern const Nvfp4LinearShape kNvfp4N3072K15360;
 extern const Nvfp4LinearShape kNvfp4N3072K6144;
 // NemoChonk-Flash-422B-A24B-Preview (dim=5632) linear shapes.
 extern const Nvfp4LinearShape kNvfp4N256K5632;

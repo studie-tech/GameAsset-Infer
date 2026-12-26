@@ -1,16 +1,20 @@
 #include "runtime/engine/nemochonk_instance.h"
 
+#include "core/cuda_vmm.h"
 #include "core/device.h"
 #include "core/startup.h"
 #include "models/nemochonk/load.h"
 #include "models/nemochonk/program/fast_paths.h"
+#include "models/nemochonk/program/vmm_kv_pool.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/engine_plan.h"
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace infernix::runtime {
 namespace {
@@ -19,18 +23,89 @@ void refuse(bool condition, const char* what) {
     if (condition) { throw std::invalid_argument(std::string("NemoChonk: ") + what); }
 }
 
+std::vector<std::filesystem::path> dflash2_companions_beside(const std::filesystem::path& artifact_path,
+                                                             const artifact::Directory& target_dir) {
+    std::vector<std::filesystem::path> out;
+    const auto parent =
+        artifact_path.parent_path().empty() ? std::filesystem::path(".") : artifact_path.parent_path();
+    std::error_code ec;
+    if (!std::filesystem::is_directory(parent, ec) || ec) { return out; }
+    models::nemochonk::Config target_cfg;
+    try {
+        target_cfg = models::nemochonk::parse_config(target_dir, {});
+    } catch (...) {
+        return out;
+    }
+    std::filesystem::directory_iterator it(parent, ec);
+    if (ec) { return out; }
+    for (const std::filesystem::directory_iterator end; it != end; it.increment(ec)) {
+        if (ec) { return {}; }
+        std::error_code file_ec;
+        if (!it->is_regular_file(file_ec) || file_ec) { continue; }
+        const auto ext = it->path().extension();
+        if (ext != ".infernix" && ext != ".ninfer") { continue; }
+        if (it->path() == artifact_path) { continue; }
+        bool is_companion = false;
+        try {
+            const artifact::Reader candidate(it->path());
+            is_companion = models::nemochonk::dflash2_companion_of(candidate.directory(), target_cfg.text);
+        } catch (...) {}
+        if (is_companion) { out.push_back(it->path()); }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 } // namespace
 
 bool artifact_is_nemochonk(const artifact::Reader& reader) { return models::nemochonk::is_nemochonk(reader); }
 
 EngineOptions normalize_nemochonk_options(EngineOptions options) {
-    refuse(options.purpose == EnginePurpose::CausalScoring, "causal scoring is not supported yet");
-    refuse((options.speculative.backend != SpeculativeBackend::None &&
-            options.speculative.backend != SpeculativeBackend::Mtp) ||
-               !options.speculative.draft_model.empty(),
-           "only MTP speculative drafting is supported");
-    refuse(options.lossless || options.reference, "the lossless route is not supported yet");
-    if (options.prefill_chunk == 0) { options.prefill_chunk = 4096; }
+    if (options.purpose == EnginePurpose::CausalScoring) {
+        options.max_concurrency       = 1;
+        options.max_pending_requests  = 1;
+        options.kv_capacity           = KvCapacityPolicy::explicit_capacity(options.max_context);
+        options.speculative           = {};
+        options.enable_vision         = false;
+        options.use_cuda_graph        = false;
+        options.context_cache.enabled = false;
+    }
+    const bool ok_backend = options.speculative.backend == SpeculativeBackend::None ||
+                            options.speculative.backend == SpeculativeBackend::Mtp ||
+                            options.speculative.backend == SpeculativeBackend::DFlash2;
+    refuse(!ok_backend, "only MTP (--spec mtp) and DFlash2 (--spec dflash2 --draft-model FILE) "
+                        "speculative drafting are supported");
+    if (!options.speculative.draft_model.empty() && options.speculative.backend_auto) {
+        options.speculative.backend_auto = false;
+        options.speculative.backend      = SpeculativeBackend::DFlash2;
+    }
+    refuse(!options.speculative.draft_model.empty() &&
+               options.speculative.backend != SpeculativeBackend::DFlash2,
+           "--draft-model requires --spec dflash2 or --spec auto");
+    if (options.speculative.draft_min_p.has_value()) {
+        const float mp = *options.speculative.draft_min_p;
+        refuse(!std::isfinite(mp) || mp < 0.0F || mp > 1.0F,
+               "--spec-min-p must be finite and in [0, 1]");
+    }
+    refuse(options.reference && (!options.lossless || options.purpose != EnginePurpose::CausalScoring),
+           "the design reference (--reference) is the lossless route's causal scoring");
+    refuse(options.lossless && (options.fast_paths || !options.fast_path_candidates.empty()),
+           "the lossless route runs no fast path: disable fast paths");
+    refuse(options.lossless && options.purpose == EnginePurpose::CausalScoring &&
+               options.prefill_chunk != 0 && options.prefill_chunk < options.max_context,
+           "the lossless route scores each window in one call: --prefill-chunk must cover --max-context");
+    refuse(options.lossless && (options.enable_vision ||
+                                options.speculative.backend != SpeculativeBackend::None ||
+                                options.speculative.ngram_draft_tokens != 0 ||
+                                !options.speculative.draft_model.empty()),
+           "the lossless route takes text without speculation or the vision tower");
+    refuse(options.lossless && options.purpose == EnginePurpose::Generation &&
+               options.kv_cache != KvCacheStorage::BFloat16,
+           "lossless generation takes bf16 KV");
+    if (options.lossless) { options.use_cuda_graph = false; }
+    if (options.prefill_chunk == 0) {
+        options.prefill_chunk = options.lossless ? options.max_context : 4096U;
+    }
     if (options.max_concurrency == 0) { options.max_concurrency = 1; }
     // Serving consumers (metrics.cpp, request_log.cpp, operational_log.cpp) read both fields
     // unconditionally. NemoChonk keeps its block-paged prefix snapshots in device memory (up to
@@ -70,6 +145,23 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
         throw std::invalid_argument("artifact is not NemoChonkForCausalLM");
     }
     EngineOptions options = normalize_nemochonk_options(requested);
+    if ((options.speculative.backend == SpeculativeBackend::DFlash2 ||
+         options.speculative.backend_auto) &&
+        options.speculative.draft_model.empty()) {
+        const auto companions = dflash2_companions_beside(options.artifact_path, reader.directory());
+        if (companions.size() == 1) {
+            options.speculative.draft_model  = companions.front();
+            options.speculative.backend_auto = false;
+            options.speculative.backend      = SpeculativeBackend::DFlash2;
+        } else if (options.speculative.backend == SpeculativeBackend::DFlash2) {
+            throw std::invalid_argument(
+                companions.empty()
+                    ? "NemoChonk: --spec dflash2 requires --draft-model FILE (no compatible "
+                      "DFlash2 companion found beside the model artifact)"
+                    : "NemoChonk: multiple DFlash2 companions found beside the model artifact; "
+                      "select one with --draft-model FILE");
+        }
+    }
     models::LoadOptions load_options = models::load_options(options, models::Architecture::NemoChonk);
     auto plan = models::nemochonk::plan_load(reader, load_options);
     if (options.enable_vision && !plan.config().vision.has_value()) {
@@ -78,20 +170,49 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     if (options.speculative.backend_auto) {
         options.speculative.backend_auto = false;
         options.speculative.backend =
-            plan.config().mtp.has_value() ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
+            plan.config().dflash2.has_value()
+                ? SpeculativeBackend::DFlash2
+                : (plan.config().mtp.has_value() ? SpeculativeBackend::Mtp
+                                                 : SpeculativeBackend::None);
     }
     const std::uint32_t concurrency =
         std::max<std::uint32_t>(1, std::min<std::uint32_t>(options.max_concurrency,
                                                             models::nemochonk::kMaximumConcurrency));
     models::nemochonk::ProgramOptions program_options;
-    program_options.max_context = options.max_context;
-    program_options.max_concurrency = concurrency;
-    program_options.prefill_chunk = options.prefill_chunk;
-    program_options.use_cuda_graph = options.use_cuda_graph;
-    if (options.speculative.backend == SpeculativeBackend::Mtp) {
+    program_options.max_context      = options.max_context;
+    program_options.max_concurrency  = concurrency;
+    program_options.causal_scoring   = (options.purpose == EnginePurpose::CausalScoring);
+    program_options.lossless         = options.lossless;
+    program_options.design_reference = options.lossless && options.reference;
+    program_options.bf16_logits      = (options.logits_dtype == LogitsDtype::BF16);
+    program_options.prefill_chunk    = options.prefill_chunk;
+    program_options.use_cuda_graph   = options.use_cuda_graph;
+    if (options.speculative.backend == SpeculativeBackend::DFlash2 &&
+        plan.config().dflash2.has_value()) {
+        const std::uint32_t max_k = std::min<std::uint32_t>(15U, plan.config().dflash2->block_size - 1U);
+        if (options.speculative.draft_tokens > max_k) {
+            throw std::invalid_argument(
+                "NemoChonk: DFlash2 --draft-tokens must be in [1, " + std::to_string(max_k) + "]");
+        }
+        program_options.dflash2_draft_tokens =
+            options.speculative.draft_tokens > 0 ? options.speculative.draft_tokens : max_k;
+        program_options.dflash2_draft_tokens_auto = options.speculative.draft_tokens_auto;
+        std::copy_n(options.speculative.draft_tree_nodes.begin(), std::min(program_options.draft_tree_nodes.size(), options.speculative.draft_tree_nodes.size()), program_options.draft_tree_nodes.begin());
+        program_options.draft_tree_auto           = options.speculative.draft_tree_auto;
+        program_options.draft_tree_paths =
+            std::clamp<std::uint32_t>(options.speculative.draft_tree_paths, 2U, 8U);
+        program_options.draft_min_p =
+            static_cast<double>(options.speculative.draft_min_p.value_or(0.0F));
+        options.speculative.draft_tokens = program_options.dflash2_draft_tokens;
+    } else if (options.speculative.backend == SpeculativeBackend::Mtp) {
+        const std::uint32_t default_mtp = options.speculative.draft_tokens_auto ? 4U : 3U;
         program_options.mtp_draft_tokens =
-            options.speculative.draft_tokens > 0 ? std::min<std::uint32_t>(options.speculative.draft_tokens, 7U) : 3U;
+            options.speculative.draft_tokens > 0
+                ? std::min<std::uint32_t>(options.speculative.draft_tokens, 7U)
+                : default_mtp;
         program_options.mtp_draft_tokens_auto = options.speculative.draft_tokens_auto;
+        program_options.draft_min_p =
+            static_cast<double>(options.speculative.draft_min_p.value_or(0.0F));
         options.speculative.draft_tokens      = program_options.mtp_draft_tokens;
     }
     if (options.speculative.ngram_draft_tokens_auto) {
@@ -105,6 +226,7 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
     program_options.ngram_min_match       = std::clamp<std::uint32_t>(options.speculative.ngram_min_match, 4U, 64U);
     program_options.context_cache_enabled = options.context_cache.enabled;
     program_options.enable_vision         = options.enable_vision && plan.config().vision.has_value();
+    program_options.reproducible          = !options.fast_paths;
     if (program_options.enable_vision) {
         const auto& vc              = *plan.config().vision;
         const std::uint32_t max_e   = vc.max_image_size / vc.patch_size;
@@ -130,25 +252,79 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
         (options.fast_paths || cand_pv8) && plan.config().text.indexer.fp8_kv_cache;
     program_options.fast_paths.fp8_indexer =
         (options.fast_paths || cand_pv8) && plan.config().text.indexer.fp8_indexer;
+
+    const bool include_mtp = program_options.mtp_draft_tokens > 0U && plan.config().mtp.has_value();
+    const bool include_df_full =
+        program_options.dflash2_draft_tokens > 0U && plan.config().dflash2.has_value();
+    const std::uint64_t paged_bpt = models::nemochonk::nemochonk_paged_kv_bytes_per_token(
+        plan.config().text, plan.config().dflash2, program_options.fast_paths.fp8_kv_cache,
+        program_options.fast_paths.fp8_indexer, include_mtp, include_df_full);
+    const std::uint32_t max_pool_tokens = options.max_context * concurrency;
+    const VramSnapshot vram = open_vram_budget_source(device.device, options.vram_past_budget)->query();
+    const HostMemorySnapshot host = host_memory_snapshot();
+    const std::uint64_t weights_bytes = plan.device_bytes();
+    const std::uint64_t avail_bytes = vram.integrated
+                                          ? (vram.device_total != 0
+                                                 ? std::min<std::uint64_t>(vram.device_free + vram.reclaimable,
+                                                                            vram.device_total)
+                                                 : vram.device_free + vram.reclaimable)
+                                          : vram.device_free;
+    const std::uint64_t os_reserve = vram.integrated ? options.ram_free_bytes : 0ULL;
+    const std::uint64_t headroom   = 2ULL << 30;
+    const std::size_t vmm_gran =
+        vmm::supported(device.device) ? vmm::granularity(device.device) : (2ULL << 20);
+    const models::nemochonk::ProgramDevicePlan fixed_plan =
+        models::nemochonk::Program::plan_device(program_options, plan.config(), vmm_gran);
+
+    if (options.kv_capacity.mode == KvCapacityMode::Explicit) {
+        if (options.kv_capacity.explicit_tokens < options.max_context) {
+            throw std::invalid_argument("NemoChonk: --kv-capacity must be at least --max-context");
+        }
+        program_options.kv_capacity_tokens = options.kv_capacity.explicit_tokens;
+    } else {
+        // Automatic: fit up to max_context * concurrency inside available memory minus OS reserve and headroom.
+        const std::uint64_t overhead = weights_bytes + fixed_plan.fixed_bytes() + os_reserve + headroom;
+        if (avail_bytes > overhead && paged_bpt > 0) {
+            const std::uint64_t fit_tokens = (avail_bytes - overhead) / paged_bpt;
+            const std::uint64_t aligned_fit =
+                fit_tokens >= 16384ULL ? (fit_tokens / 16384ULL) * 16384ULL : fit_tokens;
+            const std::uint64_t chosen =
+                std::min<std::uint64_t>(max_pool_tokens, std::max<std::uint64_t>(options.max_context, aligned_fit));
+            program_options.kv_capacity_tokens = static_cast<std::uint32_t>(chosen);
+        } else {
+            program_options.kv_capacity_tokens = options.max_context;
+        }
+    }
     const models::nemochonk::ProgramDevicePlan device_plan =
-        models::nemochonk::Program::plan_device(program_options, plan.config());
+        models::nemochonk::Program::plan_device(program_options, plan.config(), vmm_gran);
     if (planned != nullptr) {
-        const VramSnapshot vram = open_vram_budget_source(device.device, options.vram_past_budget)->query();
-        const HostMemorySnapshot host = host_memory_snapshot();
         plan_readings(*planned, device.props.name, vram, host, options);
         planned->architecture = std::string(models::architecture_name(models::Architecture::NemoChonk));
         planned->max_context = options.max_context;
-        planned->vram.weights_bytes = plan.device_bytes();
+        planned->vram.weights_bytes = weights_bytes;
         planned->vram.state_bytes = device_plan.state;
-        planned->vram.workspace_bytes = device_plan.workspace + device_plan.io;
-        planned->vram.kv_bytes = 0;
+        planned->vram.workspace_bytes = device_plan.workspace;
+        planned->vram.io_bytes = device_plan.io;
+        planned->vram.kv_bytes = device_plan.kv_pool;
+        planned->vram.kv_tokens = device_plan.kv_tokens;
+        planned->vram.bytes_per_page_group = device_plan.kv_bytes_per_token;
+        planned->vram.page_group_tokens = 1U;
+        const std::uint64_t required_headroom =
+            options.kv_capacity.mode == KvCapacityMode::Automatic ? headroom : 0ULL;
+        planned->vram.headroom_bytes = required_headroom;
         planned->vram.minimum_reservation_bytes = device_plan.fixed_bytes();
-        planned->vram.planned_bytes = plan.device_bytes() + device_plan.fixed_bytes();
-        planned->vram.left_bytes = planned->vram.planned_bytes <= vram.device_free
-                                       ? vram.device_free - planned->vram.planned_bytes
-                                       : 0;
-        if (planned->vram.planned_bytes > vram.device_free) {
-            plan_refuse(*planned, "NemoChonk: the model and the Program's fixed buffers exceed the free device memory");
+        planned->vram.planned_bytes = weights_bytes + device_plan.fixed_bytes() + device_plan.kv_pool;
+        const std::uint64_t total_required =
+            planned->vram.planned_bytes + os_reserve + required_headroom;
+        planned->vram.left_bytes = total_required <= avail_bytes ? avail_bytes - total_required : 0;
+        if (total_required > avail_bytes) {
+            plan_refuse(*planned,
+                        "NemoChonk: weights + fixed buffers + VMM KV pool (" +
+                            std::to_string(planned->vram.planned_bytes >> 20) +
+                            " MiB) + os_reserve (" + std::to_string(os_reserve >> 20) +
+                            " MiB) + headroom (" + std::to_string(required_headroom >> 20) +
+                            " MiB) exceed available memory (" +
+                            std::to_string(avail_bytes >> 20) + " MiB)");
         }
         return {nullptr, LoadSummary{}, ModelMetadata{}, options};
     }
@@ -158,18 +334,20 @@ ConstructedNemoChonk construct_nemochonk(const EngineOptions& requested, DeviceC
         models::nemochonk::select_fast_paths(instance->parameters, instance->model->config().text, options);
     program_options.fast_paths = fast.forward();
     instance->program = std::make_unique<models::nemochonk::Program>(instance->parameters, device, program_options);
-    // The state capacity resolution (the Program's per-lane FP8/BF16 KV + 512K shared block-paged prefix pool).
+    const auto& final_plan = instance->program->device_plan();
     KvCapacityResolution& resolution = instance->kv_capacity_resolution;
-    resolution.mode = KvCapacityMode::Explicit;
+    resolution.mode = options.kv_capacity.mode;
     resolution.main_page_groups = 1;
     resolution.maximum_main_page_groups = 1;
-    resolution.resolved_tokens = instance->capacity * concurrency;
-    resolution.minimum_runtime_reservation_bytes = device_plan.fixed_bytes();
-    resolution.runtime_reservation_bytes = device_plan.fixed_bytes();
+    resolution.resolved_tokens = final_plan.kv_tokens;
+    resolution.minimum_runtime_reservation_bytes = final_plan.fixed_bytes();
+    resolution.runtime_reservation_bytes = final_plan.fixed_bytes() + final_plan.kv_pool;
     resolution.bytes_per_additional_main_page_group = 0;
-    resolution.available_after_weights_bytes = 0;
+    resolution.available_after_weights_bytes =
+        avail_bytes > weights_bytes ? avail_bytes - weights_bytes : 0;
     resolution.available_after_startup_bytes = 0;
-    resolution.automatic_headroom_bytes = 0;
+    resolution.automatic_headroom_bytes =
+        options.kv_capacity.mode == KvCapacityMode::Automatic ? headroom : 0;
     resolution.planned_slack_bytes = 0;
 
     const auto& stats = instance->model->storage_stats();

@@ -334,20 +334,22 @@ public:
     // Inkling 2: the common cores over its own frontend and Program.
     using Inkling2Core        = runtime::EngineCore<runtime::Inkling2Instance>;
     using Inkling2ScoringCore = runtime::CausalScoreCore<runtime::Inkling2Instance>;
-    // NemoChonk (Mistral 5 Nano): the common core over its own frontend and Program.
-    using NemoChonkCore       = runtime::EngineCore<runtime::NemoChonkInstance>;
+    // NemoChonk (Mistral 5 Nano): the common cores over its own frontend and Program.
+    using NemoChonkCore        = runtime::EngineCore<runtime::NemoChonkInstance>;
+    using NemoChonkScoringCore = runtime::CausalScoreCore<runtime::NemoChonkInstance>;
     // Liquid AI LFM (LFM2.5, LFM3 + DFlash2, LFM2.5-MoE): generation + causal scoring cores.
-    using LfmCore             = runtime::EngineCore<runtime::LfmInstance>;
-    using LfmScoringCore      = runtime::CausalScoreCore<runtime::LfmInstance>;
+    using LfmCore              = runtime::EngineCore<runtime::LfmInstance>;
+    using LfmScoringCore       = runtime::CausalScoreCore<runtime::LfmInstance>;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Qwen4ExpScoringCore>,
                               std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>,
-                              std::unique_ptr<NemoChonkCore>,
+                              std::unique_ptr<NemoChonkCore>, std::unique_ptr<NemoChonkScoringCore>,
                               std::unique_ptr<LfmCore>, std::unique_ptr<LfmScoringCore>>;
     template <class CoreState>
     static constexpr bool kScoring = std::is_same_v<CoreState, std::unique_ptr<ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Qwen4ExpScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Inkling2ScoringCore>> ||
+                                     std::is_same_v<CoreState, std::unique_ptr<NemoChonkScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<LfmScoringCore>>;
 
     template <class CoreState>
@@ -395,7 +397,11 @@ public:
             load.cuda_sync_mode = device.sync_mode();
             sampling_defaults   = nemochonk->frontend.sampling_defaults();
             StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
-            core = std::make_unique<NemoChonkCore>(*nemochonk, device, options);
+            if (options.purpose == EnginePurpose::CausalScoring) {
+                core = std::make_unique<NemoChonkScoringCore>(*nemochonk, device);
+            } else {
+                core = std::make_unique<NemoChonkCore>(*nemochonk, device, options);
+            }
             finalize_phase.complete();
             return;
         }

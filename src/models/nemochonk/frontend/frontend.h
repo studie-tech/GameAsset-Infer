@@ -36,10 +36,13 @@ struct FrontendOptions {
 struct PreparedPromptData {
     std::vector<TokenId> token_ids;
     std::vector<PreparedVisionImage> images;
+    std::vector<std::uint32_t> tap_frontiers;
     std::shared_ptr<const ToolNames> tools;
     bool reusable = true;
     // The Mistral format never leaves the template's thinking opener at the prompt's end.
     bool opens_reasoning = false;
+    // Whether reasoning is permitted during generation (even though starts/opens_reasoning are false).
+    bool allows_reasoning = false;
     bool continue_final_assistant = false;
     double tokenize_seconds = 0.0;
     double media_preprocess_seconds = 0.0;

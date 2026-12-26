@@ -12,7 +12,7 @@ void dsa_attention_maybe_sparse(const Tensor& q, const Tensor& k, const Tensor& 
                                 const Tensor* idx, std::int32_t start_position, Tensor& out,
                                 float scale, cudaStream_t stream, WorkspaceArena* workspace,
                                 const Tensor* k_scales, const Tensor* v_scales,
-                                bool batch_split_attention) {
+                                bool batch_split_attention, const std::int32_t* tree_masks) {
     if (q.data == nullptr || q.dtype != DType::BF16 || !q.is_contiguous() ||
         out.data == nullptr || out.dtype != DType::BF16 || !out.is_contiguous()) {
         throw std::invalid_argument("dsa_attention: q/out must be contiguous BF16");
@@ -59,7 +59,29 @@ void dsa_attention_maybe_sparse(const Tensor& q, const Tensor& k, const Tensor& 
     }
     if (!std::isfinite(scale)) { throw std::invalid_argument("dsa_attention: scale must be finite"); }
     detail::dsa_attention_launch(q, k, v, idx, start_position, out, scale, stream, workspace,
-                                 k_scales, v_scales, batch_split_attention);
+                                 k_scales, v_scales, batch_split_attention, tree_masks);
+}
+
+void dsa_mask_indexer_scores_tree(Tensor& scores, const std::int32_t* tree_masks,
+                                  std::int32_t start_position, cudaStream_t stream) {
+    if (scores.data == nullptr || scores.dtype != DType::FP32 || !scores.is_contiguous() ||
+        tree_masks == nullptr || scores.ne[1] <= 0 || scores.ne[1] > 32) {
+        throw std::invalid_argument("dsa_mask_indexer_scores_tree: invalid arguments");
+    }
+    detail::dsa_mask_indexer_scores_tree_launch(scores, tree_masks, start_position, stream);
+}
+
+void dsa_compact_tree_kv(std::int32_t layers, const DsaCompactTreeTargets& targets,
+                         std::int32_t start_position, std::int32_t kd, std::int32_t id,
+                         bool fp8_kv, bool fp8_ik, const std::int32_t* accepted_path,
+                         std::int32_t kept, cudaStream_t stream) {
+    if (layers <= 0 || layers > DsaCompactTreeTargets::kMaxLayers || accepted_path == nullptr ||
+        kd <= 0 || id <= 0) {
+        throw std::invalid_argument("dsa_compact_tree_kv: invalid arguments");
+    }
+    if (kept <= 1) return;
+    detail::dsa_compact_tree_kv_launch(layers, targets, start_position, kd, id, fp8_kv, fp8_ik,
+                                       accepted_path, kept, stream);
 }
 
 void dsa_quantize_fp8_rows(const Tensor& src_bf16, Tensor& dst_fp8, Tensor& dst_scales,
@@ -112,7 +134,8 @@ void dsa_append_kvi_fused(const Tensor& k_bf16, const Tensor& v_bf16, const Tens
 void dsa_batch_append_kvi(std::int32_t lanes, std::int32_t tokens_per_lane, const Tensor& k_bf16,
                           const Tensor& v_bf16, const Tensor& ik_bf16,
                           const DsaBatchCacheTargets& targets, bool fp8_kv, bool fp8_ik,
-                          cudaStream_t stream) {
+                          cudaStream_t stream, const Tensor* ik_norm_w, const Tensor* ik_norm_b,
+                          float norm_eps) {
     if (lanes <= 0 || lanes > DsaBatchCacheTargets::kMaxLanes || tokens_per_lane <= 0 ||
         k_bf16.data == nullptr || v_bf16.data == nullptr || ik_bf16.data == nullptr ||
         k_bf16.dtype != DType::BF16 || v_bf16.dtype != DType::BF16 ||
@@ -122,7 +145,54 @@ void dsa_batch_append_kvi(std::int32_t lanes, std::int32_t tokens_per_lane, cons
         throw std::invalid_argument("dsa_batch_append_kvi: invalid arguments");
     }
     detail::dsa_batch_append_kvi_launch(lanes, tokens_per_lane, k_bf16, v_bf16, ik_bf16, targets,
-                                        fp8_kv, fp8_ik, stream);
+                                        fp8_kv, fp8_ik, stream, ik_norm_w, ik_norm_b, norm_eps);
+}
+
+void dsa_attention_batched(std::int32_t lanes, std::int32_t tokens_per_lane, const Tensor& q,
+                           const DsaBatchAttendDesc& desc, const Tensor* idx, Tensor& out,
+                           float scale, bool fp8_kv, bool batch_split_attention,
+                           WorkspaceArena& workspace, cudaStream_t stream) {
+    if (lanes <= 0 || lanes > DsaBatchAttendDesc::kMaxLanes || tokens_per_lane <= 0 ||
+        tokens_per_lane > 16 || q.data == nullptr || out.data == nullptr ||
+        q.dtype != DType::BF16 || out.dtype != DType::BF16 || q.ne[0] != 256 || q.ne[1] != 16 ||
+        q.ne[2] != lanes * tokens_per_lane || out.ne[0] != 256 || out.ne[1] != 16 ||
+        out.ne[2] != lanes * tokens_per_lane || !std::isfinite(scale)) {
+        throw std::invalid_argument("dsa_attention_batched: invalid arguments");
+    }
+    detail::dsa_attention_batched_launch(lanes, tokens_per_lane, q, desc, idx, out, scale, fp8_kv,
+                                         batch_split_attention, workspace, stream);
+}
+
+void dsa_batch_append_kvi_device(std::int32_t lanes, std::int32_t tokens_per_lane,
+                                 const Tensor& k_bf16, const Tensor& v_bf16, const Tensor& ik_bf16,
+                                 const DsaGraphLayerDesc* d_desc, bool fp8_kv, bool fp8_ik,
+                                 cudaStream_t stream, const Tensor* ik_norm_w,
+                                 const Tensor* ik_norm_b, float norm_eps) {
+    if (lanes <= 0 || lanes > DsaGraphLayerDesc::kMaxLanes || tokens_per_lane <= 0 ||
+        d_desc == nullptr || k_bf16.data == nullptr || v_bf16.data == nullptr ||
+        ik_bf16.data == nullptr) {
+        throw std::invalid_argument("dsa_batch_append_kvi_device: invalid arguments");
+    }
+    detail::dsa_batch_append_kvi_device_launch(lanes, tokens_per_lane, k_bf16, v_bf16, ik_bf16,
+                                               d_desc, fp8_kv, fp8_ik, stream, ik_norm_w,
+                                               ik_norm_b, norm_eps);
+}
+
+void dsa_attention_batched_device(std::int32_t lanes, std::int32_t tokens_per_lane, const Tensor& q,
+                                  const DsaGraphLayerDesc* d_desc, const Tensor* idx, Tensor& out,
+                                  float scale, bool fp8_kv, bool batch_split_attention,
+                                  std::int32_t splits, WorkspaceArena& workspace,
+                                  cudaStream_t stream, const std::int32_t* tree_masks) {
+    if (lanes <= 0 || lanes > DsaGraphLayerDesc::kMaxLanes || tokens_per_lane <= 0 ||
+        tokens_per_lane > 16 || d_desc == nullptr || q.data == nullptr || out.data == nullptr ||
+        q.dtype != DType::BF16 || out.dtype != DType::BF16 || q.ne[0] != 256 || q.ne[1] != 16 ||
+        q.ne[2] != lanes * tokens_per_lane || out.ne[0] != 256 || out.ne[1] != 16 ||
+        out.ne[2] != lanes * tokens_per_lane || !std::isfinite(scale)) {
+        throw std::invalid_argument("dsa_attention_batched_device: invalid arguments");
+    }
+    detail::dsa_attention_batched_device_launch(lanes, tokens_per_lane, q, d_desc, idx, out, scale,
+                                                fp8_kv, batch_split_attention, splits, workspace,
+                                                stream, tree_masks);
 }
 
 void dsa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& idx,
@@ -151,6 +221,36 @@ void dsa_batch_attention(std::int32_t lanes, std::int32_t tokens_per_lane, const
     }
     detail::dsa_batch_attention_launch(lanes, tokens_per_lane, q, targets, fp8_kv, out, scale,
                                        stream, workspace);
+}
+
+void mtp_pack_verify_inputs(const std::int32_t* draft_grid, std::int32_t* batch_ids,
+                            std::int32_t* drafts_kb, const std::int32_t* cand_step,
+                            std::int32_t* cand_kb, const float* q_step, float* q_kb,
+                            std::int32_t B, std::int32_t K, std::int32_t C, cudaStream_t stream) {
+    detail::mtp_pack_verify_inputs_launch(draft_grid, batch_ids, drafts_kb, cand_step, cand_kb,
+                                          q_step, q_kb, B, K, C, stream);
+}
+
+void dflash2_apply_ngram_hints(Tensor& candidate_ids, Tensor& scores, const Tensor& ngram_hints,
+                               const Tensor& ngram_match_lens, std::int32_t K, std::int32_t B,
+                               bool is_tree, cudaStream_t stream) {
+    if (K <= 0 || B <= 0 || candidate_ids.data == nullptr || scores.data == nullptr ||
+        ngram_hints.data == nullptr || ngram_match_lens.data == nullptr) {
+        return;
+    }
+    detail::dflash2_apply_ngram_hints_launch(candidate_ids, scores, ngram_hints, ngram_match_lens,
+                                             K, B, is_tree, stream);
+}
+
+void mtp_pack_root_fork_verify_inputs(const std::int32_t* draft_grid,
+                                      const std::int32_t* top_rows_0, std::int32_t* batch_ids,
+                                      std::int32_t* drafts_kb, const std::int32_t* cand_step,
+                                      std::int32_t* cand_kb, const float* q_step, float* q_kb,
+                                      std::int32_t K, std::int32_t C, std::uint64_t seed,
+                                      std::int32_t pos_0, cudaStream_t stream) {
+    detail::mtp_pack_root_fork_verify_inputs_launch(draft_grid, top_rows_0, batch_ids, drafts_kb,
+                                                    cand_step, cand_kb, q_step, q_kb, K, C, seed,
+                                                    pos_0, stream);
 }
 
 } // namespace infernix::ops
