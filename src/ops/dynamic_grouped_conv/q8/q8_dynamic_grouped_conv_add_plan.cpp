@@ -54,7 +54,8 @@ Plan resolve_plan(int hidden, int input_rows, int width, int batch) {
 } // namespace
 
 bool nvfp4_parent_registered(int hidden, int input_rows) noexcept {
-    return (hidden == 2304 && input_rows == 6912) ||
+    return (hidden == 2048 && (input_rows == 6144 || input_rows == 2048)) ||
+           (hidden == 2304 && input_rows == 6912) ||
            (hidden == 3072 && (input_rows == 12288 || input_rows == 3072)) ||
            (hidden == 1536 && input_rows == 3072);
 }

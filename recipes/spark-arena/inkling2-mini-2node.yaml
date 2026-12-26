@@ -1,0 +1,54 @@
+recipe_version: '1'
+name: Inkling-2-Mini-NVFP4-2Node-GameAsset-Infer
+description: >-
+  GameAsset-Infer (https://github.com/studie-tech/GameAsset-Infer), an open Apache-2.0
+  fork of Infernix maintained by Studie-Tech ApS for GameAsset.dev (www.gameasset.dev),
+  TheNinja-RPG (www.theninja-rpg.com), and ReviewDuck.ai (www.reviewduck.ai).
+  2-node NVIDIA DGX Spark GB10 cluster (direct 200GbE QSFP56 interconnect, MTU 9000)
+  running two unmodified public HF wallawalla47/Inkling-2-Mini-Infernix NVFP4 + DFlash2
+  NVFP4 MLP replicas behind GameAsset-Infer's prefix-sticky least-inflight HTTP/SSE router
+  (tools/cluster_router.py, 100% prefix cache affinity). Each node runs --w4-weights, FP8 KV
+  cache (1.57M shared pool/node), 16 GiB pinned host hybrid-snapshot prefix cache/node,
+  8,064-token multi-request packed prefill (--decode-share 0.0), n-gram copy drafts (7/4),
+  and conservative draft-only expert pruning (0.18).
+model: thinkingmachines/Inkling-2-Mini
+container: gameasset-infer-gb10-inkling2-cluster:local
+cluster_only: true
+solo_only: false
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 1
+  max_model_len: 131072
+  served_model_name: thinkingmachines/Inkling-2-Mini
+  max_concurrency: 6
+  kv_capacity: 1572864
+  host_context_mib: 16384
+  prefill_chunk: 8064
+env:
+  INFERNIX_DRAFT_EXPERT_PRUNE: '0.18'
+command: |
+  # Built from https://github.com/studie-tech/GameAsset-Infer (Apache-2.0, -DCMAKE_CUDA_ARCHITECTURES=121a)
+  # Public artifact (100% unmodified, includes companion DFlash2 NVFP4 MLP drafter):
+  #   hf download wallawalla47/Inkling-2-Mini-Infernix
+  # Run one replica per Spark (Node 0 on 127.0.0.1:8081, Node 1 on 10.200.10.2:8081 over 200GbE):
+  /src/build-native/apps/infernix-serve \
+    /models/Inkling-2-Mini-Infernix/Inkling-2-Mini-Infernix.infernix \
+    --draft-model /models/Inkling-2-Mini-Infernix/drafter/Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix \
+    --spec dflash2 --draft-tokens auto \
+    --chat-template /src/tools/chat_templates/inkling2.jinja \
+    --model-id {served_model_name} \
+    --w4-weights --kv-dtype fp8 \
+    --reasoning-loop off --preserve-thinking \
+    --ngram-draft-tokens 7 --ngram-min-match 4 \
+    --max-context {max_model_len} \
+    --kv-capacity {kv_capacity} \
+    --host-context-mib {host_context_mib} \
+    --max-concurrency {max_concurrency} \
+    --prefill-chunk {prefill_chunk} \
+    --decode-share 0.0 \
+    --host 0.0.0.0 --port 8081 &
+  # Front both 200GbE replicas with the prefix-sticky router:
+  exec python3 /src/tools/cluster_router.py \
+    --host {host} --port {port} \
+    --backends http://127.0.0.1:8081 http://10.200.10.2:8081

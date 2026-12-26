@@ -92,6 +92,16 @@ private:
     std::uint32_t max_context_ = 0;
     ops::ScreenedHeadCounters* proposal_counters_ = nullptr;
     float* audit_logits_                           = nullptr;
+
+    struct Nvfp4LayerWeights {
+        Weight gate_up{};
+        Weight down{};
+        Weight output{};
+    };
+    bool use_nvfp4_                                = false;
+    std::vector<DeviceBuffer> nvfp4_buffers_;
+    Weight nvfp4_feature_proj_{};
+    std::vector<Nvfp4LayerWeights> nvfp4_layers_;
 };
 
 } // namespace infernix::models::qwen4_exp::execution

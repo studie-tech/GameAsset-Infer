@@ -60,6 +60,14 @@ extern const Nvfp4LinearShape kNvfp4N2560K640;
 // Inkling 2 Mini DFlash2 drafter (block_scale_k16_m128x4_v1, A16Only).
 extern const Nvfp4LinearShape kNvfp4N13824K2304;
 extern const Nvfp4LinearShape kNvfp4N2304K6912;
+// Qwen4-35B-A3B DFlash2 drafter on-the-fly NVFP4 shapes (A16Only).
+extern const Nvfp4LinearShape kNvfp4N2048K6144;
+extern const Nvfp4LinearShape kNvfp4N2048K2048;
+extern const Nvfp4LinearShape kNvfp4N2048K10240;
+
+std::size_t nvfp4_weight_required_bytes(std::int32_t n, std::int32_t k);
+Weight quantize_q8_to_nvfp4_device(const Weight& q8, void* dst_payload, std::size_t dst_bytes,
+                                   cudaStream_t stream);
 // Qwen4-35B-A3B dense W4 shapes (A16Only).
 extern const Nvfp4LinearShape kNvfp4N12288K2048;
 extern const Nvfp4LinearShape kNvfp4N2048K4096;

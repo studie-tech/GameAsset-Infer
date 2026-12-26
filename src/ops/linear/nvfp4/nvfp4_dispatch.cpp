@@ -19,7 +19,7 @@ const std::array kShapes{&kNvfp4N14336K5120, &kNvfp4N16384K5120, &kNvfp4N34816K5
                          &kNvfp4N13952K2560, &kNvfp4N12800K2560, &kNvfp4N2560K6144,
                          &kNvfp4N2048K2560, &kNvfp4N6144K2560, &kNvfp4N512K2560,
                          &kNvfp4N128K2560, &kNvfp4N10240K2560, &kNvfp4N2560K2560,
-                         &kNvfp4N1280K2560, &kNvfp4N2560K640, &kNvfp4N13824K2304, &kNvfp4N2304K6912,
+                         &kNvfp4N1280K2560, &kNvfp4N2560K640, &kNvfp4N13824K2304, &kNvfp4N2304K6912, &kNvfp4N2048K6144, &kNvfp4N2048K2048, &kNvfp4N2048K10240,
                          &kNvfp4N12288K2048, &kNvfp4N2048K4096, &kNvfp4N9856K2048, &kNvfp4N1024K2048,
                          &kNvfp4N2048K512, &kNvfp4N10240K2048,
                          &kNvfp4N3072K3072, &kNvfp4N9216K3072, &kNvfp4N4608K3072,

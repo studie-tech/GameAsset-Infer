@@ -1477,8 +1477,8 @@ void tiered_lm_head_compact_impl(const Tensor& x, const Tensor& bf16_head, const
             CUDA_CHECK(cudaGetLastError());
         } else if (is_q8) {
             const int total_warps = T * out_k;
-            const int grid        = (total_warps + 15) / 16;
-            q8_compact_rescore_kernel<H><<<grid, 512, 0, stream>>>(
+            const int grid        = (total_warps + 3) / 4;
+            q8_compact_rescore_kernel<H><<<grid, 128, 0, stream>>>(
                 x_base, static_cast<const int8_t*>(q8_head.qdata),
                 static_cast<const __half*>(q8_head.scales), static_cast<int>(q8_head.padded_shape[1]),
                 T, cap, out_k, ids_base, counts_base, logits_base, d_live_count);

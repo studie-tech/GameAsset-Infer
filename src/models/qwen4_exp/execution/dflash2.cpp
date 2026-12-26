@@ -9,6 +9,8 @@
 #include "infernix/ops/ggml_rows.h"
 #include "infernix/ops/linear.h"
 #include "infernix/ops/linear_swiglu.h"
+#include "infernix/ops/silu_mul.h"
+#include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "infernix/ops/linear_topk.h"
 #include "infernix/ops/ggml_linear.h"
 #include "infernix/ops/prepare_masked_block.h"
@@ -117,6 +119,25 @@ DFlash2::DFlash2(const Parameters& parameters, const DFlash2Config& config, Prop
         config_.conv_group != 16) {
         throw std::invalid_argument("Qwen4Exp DFlash2: the drafter is outside the fused Ops' registered geometry");
     }
+    const char* nvfp4_env = std::getenv("INFERNIX_DFLASH_NVFP4");
+    if (nvfp4_env != nullptr && nvfp4_env[0] != '\0' && nvfp4_env[0] != '0' &&
+        text_.hidden_size == 2048 && config_.intermediate == 6144 && config_.layers == 5) {
+        auto convert = [&](const Weight& q8_w) -> Weight {
+            const std::size_t bytes = ops::detail::nvfp4_weight_required_bytes(q8_w.n, q8_w.k);
+            nvfp4_buffers_.emplace_back(bytes);
+            return ops::detail::quantize_q8_to_nvfp4_device(q8_w, nvfp4_buffers_.back().p, bytes, device_.stream);
+        };
+        nvfp4_buffers_.reserve(1 + 3 * p_.layers.size());
+        nvfp4_feature_proj_ = convert(p_.feature_projection.weight);
+        nvfp4_layers_.resize(p_.layers.size());
+        for (std::size_t l = 0; l < p_.layers.size(); ++l) {
+            nvfp4_layers_[l].gate_up = convert(p_.layers[l].gate_up.weight);
+            nvfp4_layers_[l].down    = convert(p_.layers[l].down.weight);
+            nvfp4_layers_[l].output  = convert(p_.layers[l].output.weight);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+        use_nvfp4_ = true;
+    }
 }
 
 void DFlash2::materialize(const DFlash2ContextCall& call) {
@@ -130,7 +151,12 @@ void DFlash2::materialize(const DFlash2ContextCall& call) {
     auto scope = work_.scope();
     Tensor context = work_.alloc(DType::BF16, {H, W, B});
     Tensor flat    = context.view({H, W * B});
-    project(call.features.view({call.features.ne[0], W * B}), p_.feature_projection, flat, work_, s);
+    if (use_nvfp4_) {
+        ops::linear(call.features.view({call.features.ne[0], W * B}), nvfp4_feature_proj_, flat,
+                    ops::LinearPolicy::A16Only, work_, s);
+    } else {
+        project(call.features.view({call.features.ne[0], W * B}), p_.feature_projection, flat, work_, s);
+    }
     ops::rmsnorm(flat, p_.context_norm, config_.rms_norm_eps, false, flat, s);
     std::array<ops::ContextKVMaterializeLayerView, ops::kContextKVMaterializeMaxLayers> layers;
     for (std::size_t l = 0; l < config_.layers; ++l) {
@@ -264,10 +290,11 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
                 config_.causal ? ops::SlidingWindowMask::Causal : ops::SlidingWindowMask::Symmetric, scale, ring_[l],
                 envelope, work_, attention, s);
             {
-                auto scratch_scope = work_.scope();
+                const Weight& out_w = use_nvfp4_ ? nvfp4_layers_[l].output : layer.output.weight;
+                auto scratch_scope  = work_.scope();
                 WorkspaceArena scratch(work_.alloc_bytes(
-                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, D * Hq, W, W, B, B)));
-                ops::linear_dynamic_grouped_conv_add(attention.view({D * Hq, W, B}), layer.output.weight,
+                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, D * Hq, W, W, B, B, out_w.qtype)));
+                ops::linear_dynamic_grouped_conv_add(attention.view({D * Hq, W, B}), out_w,
                                                      layer.attention_base, delta, residual, scratch, s);
             }
         }
@@ -287,13 +314,22 @@ void DFlash2::propose(const DFlash2ProposalCall& call) {
             }
             {
                 Tensor flat = product.view({I, columns});
-                ops::linear_swiglu(prepared.view({H, columns}), layer.gate_up.weight, flat, layer.gate_up.policy, work_, s);
+                if (use_nvfp4_) {
+                    auto inner     = work_.scope();
+                    Tensor gate_up = work_.alloc(DType::BF16, {2 * I, columns});
+                    ops::linear(prepared.view({H, columns}), nvfp4_layers_[l].gate_up, gate_up,
+                                ops::LinearPolicy::A16Only, work_, s);
+                    ops::silu_mul(gate_up.slice(0, 0, I), gate_up.slice(0, I, I), flat, s);
+                } else {
+                    ops::linear_swiglu(prepared.view({H, columns}), layer.gate_up.weight, flat, layer.gate_up.policy, work_, s);
+                }
             }
             {
-                auto scratch_scope = work_.scope();
-                WorkspaceArena scratch(
-                    work_.alloc_bytes(ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, W, W, B, B)));
-                ops::linear_dynamic_grouped_conv_add(product, layer.down.weight, layer.mlp_base, delta, residual, scratch, s);
+                const Weight& down_w = use_nvfp4_ ? nvfp4_layers_[l].down : layer.down.weight;
+                auto scratch_scope   = work_.scope();
+                WorkspaceArena scratch(work_.alloc_bytes(
+                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, W, W, B, B, down_w.qtype)));
+                ops::linear_dynamic_grouped_conv_add(product, down_w, layer.mlp_base, delta, residual, scratch, s);
             }
         }
     }
@@ -336,8 +372,11 @@ std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config
     for (const std::int32_t columns : {std::min(context_columns, kBatchedContextColumns), context_columns}) {
         const std::int32_t rows = columns <= kBatchedContextColumns ? max_batch : 1;
         const std::size_t cells = static_cast<std::size_t>(columns) * static_cast<std::size_t>(rows);
-        context = std::max(context, (H * cells * 2 + kSlack) +
-                                        ops::linear_workspace_capacity_bytes(kQ8, dim(H), dim(F), kA16, 1, dim(cells)) +
+        std::size_t feat_ws = ops::linear_workspace_capacity_bytes(kQ8, dim(H), dim(F), kA16, 1, dim(cells));
+        try {
+            feat_ws = std::max(feat_ws, ops::linear_workspace_capacity_bytes(QType::NVFP4, dim(H), dim(F), kA16, 1, dim(cells)));
+        } catch (const std::invalid_argument&) {}
+        context = std::max(context, (H * cells * 2 + kSlack) + feat_ws +
                                         ops::context_kv_materialize_workspace_capacity_bytes(
                                             static_cast<std::int32_t>(config.layers), rows, 1, columns));
     }
@@ -348,15 +387,27 @@ std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config
     const std::size_t branch = (H * cells * 2 + kSlack) + (G * 2 * cells * 2 + kSlack);
     const std::size_t prepare =
         ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(dim(H), 2, max_width, 1, max_batch);
-    const std::size_t add_attention =
+    std::size_t add_attention =
         ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(dim(H), dim(q), 2, max_width, 1, max_batch);
-    const std::size_t add_mlp =
+    std::size_t add_mlp =
         ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(dim(H), dim(I), 2, max_width, 1, max_batch);
+    try {
+        add_attention = std::max(add_attention,
+            ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(dim(H), dim(q), 2, max_width, 1, max_batch, QType::NVFP4));
+    } catch (const std::invalid_argument&) {}
+    try {
+        add_mlp = std::max(add_mlp,
+            ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(dim(H), dim(I), 2, max_width, 1, max_batch, QType::NVFP4));
+    } catch (const std::invalid_argument&) {}
     const std::size_t window =
         ops::sliding_window_attention_workspace_capacity_bytes(
             {dim(D), dim(config.attention.heads), dim(config.attention.kv_heads)},
             config.window, {0, max_context}, 2, max_width, max_batch);
-    const std::size_t swiglu = ops::linear_swiglu_workspace_capacity_bytes(kQ8, dim(2 * I), dim(H), kA16, 1, dim(cells));
+    std::size_t swiglu = ops::linear_swiglu_workspace_capacity_bytes(kQ8, dim(2 * I), dim(H), kA16, 1, dim(cells));
+    try {
+        swiglu = std::max(swiglu, (2 * I * cells * 2 + kSlack) +
+            ops::linear_workspace_capacity_bytes(QType::NVFP4, dim(2 * I), dim(H), kA16, 1, dim(cells)));
+    } catch (const std::invalid_argument&) {}
     const std::size_t attention = branch + (q + 2 * kv) * cells * 2 + 3 * kSlack + (q * cells * 2 + kSlack) +
                                   std::max(prepare, window) + add_attention + 2 * kSlack;
     const std::size_t mlp = branch + (I * cells * 2 + kSlack) + std::max(prepare, swiglu) + add_mlp + 2 * kSlack;
