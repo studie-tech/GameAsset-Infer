@@ -1,0 +1,42 @@
+recipe_version: '1'
+name: DeepSeek-V4.1-Flash-1214-MXFP4-3Node-HyperFlare-TP3
+description: >-
+  3-node NVIDIA DGX Spark GB10 cluster (ConnectX-7 FW 28.50.1002, kernel 7.0.0-1028-nvidia,
+  driver 580.196.07, dual-rail 200GbE QSFP56 RoCEv2 chain, MTU 9000, verified 196.1 Gb/s
+  dual-rail RDMA bandwidth) serving strictly native unmodified MXFP4 DeepSeek-V4.1-Flash-1214
+  via HyperFlare (flare-main, TP=3, --roce-chain --roce-proxy, DSpark adaptive MTP width=8,
+  6144-token asymmetric row-sharded prefill, disk-backed Engram with 1 GiB row cache,
+  --memory-limit -2G, --max-concurrency 12, 20 GiB NVMe prefix cache offload, balanced
+  scheduler policy). Maintained by Studie-Tech ApS (https://github.com/studie-tech/GameAsset-Infer)
+  for GameAsset.dev (www.gameasset.dev), TheNinja-RPG (www.theninja-rpg.com), and
+  ReviewDuck.ai (www.reviewduck.ai).
+model: deepseek-ai/DeepSeek-V4.1-Flash-1214
+container: hyperflare-gb10-tp3:local
+cluster_only: true
+min_nodes: 3
+max_nodes: 3
+defaults:
+  tensor_parallel: 3
+  port: 8000
+  host: 0.0.0.0
+  max_model_len: 1048576
+  served_model_name: DeepSeek-V4.1-Flash
+  max_concurrency: 12
+command: |
+  # Built from https://github.com/NVIDIA/hyperflare-inference (commit 4264e26)
+  # Prebuilt native MXFP4 GB10 TP=3 core: kyonjova/DeepSeek-V4.1-Flash-1214-FLARE (revision: gb10)
+  # Prestaged per-rank across 3 DGX Sparks in an open dual-rail 200GbE RoCEv2 chain (MTU 9000):
+  #   Rank 0 (10.200.10.2, host 0.0.0.0:8000) <-> Rank 1 (10.200.10.1 / 10.200.12.1) <-> Rank 2 (10.200.12.2)
+  # Launch on each rank R in {0, 1, 2} (with --host 0.0.0.0 --port 8000 on rank 0):
+  ulimit -l unlimited
+  flare run ~/.cache/flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp3-rankR \
+    --rank R --tensor-parallel 3 \
+    --rendezvous 10.200.10.2:29800 --rendezvous-token-file ~/hyperflare-exp/rv.key \
+    --prestaged --roce-chain --roce-proxy \
+    --memory-limit -2G \
+    --max-concurrency {max_concurrency} \
+    --embedding-table-storage disk \
+    --embedding-table-cache-size 1G \
+    --prefix-cache-disk /tmp/flare_pcache \
+    --prefix-cache-disk-limit 20G \
+    --scheduler-policy balanced

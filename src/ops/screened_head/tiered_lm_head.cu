@@ -1705,8 +1705,27 @@ void tiered_lm_head_topk(const Tensor& x, const Tensor& bf16_head, const Weight&
         const char* env = std::getenv("INFERNIX_DRAFT_LM_HEAD_HOT_ONLY");
         return env != nullptr && env[0] == '1' && env[1] == '\0';
     }();
+    static const std::int32_t kDraftHotMinT = []() -> std::int32_t {
+        const char* env = std::getenv("INFERNIX_DRAFT_LM_HEAD_HOT_MIN_T");
+        if (env != nullptr && env[0] != '\0') {
+            const long v = std::strtol(env, nullptr, 10);
+            if (v >= 1) { return static_cast<std::int32_t>(v); }
+        }
+        return 24;
+    }();
+    static const std::int32_t kDraftHotMaxRows = []() -> std::int32_t {
+        const char* env = std::getenv("INFERNIX_DRAFT_LM_HEAD_HOT_ROWS");
+        if (env != nullptr && env[0] != '\0') {
+            const long v = std::strtol(env, nullptr, 10);
+            if (v >= kTieredLmHeadTopK) { return static_cast<std::int32_t>(v); }
+        }
+        return 0;
+    }();
+    const bool use_hot_only = kDraftHotOnly && T >= kDraftHotMinT && tiered.hot_rows >= kTieredLmHeadTopK;
+    const std::int32_t eff_max_scan =
+        (max_scan_rows > 0) ? max_scan_rows : (use_hot_only && kDraftHotMaxRows > 0 ? kDraftHotMaxRows : 0);
     tiered_lm_head_compact_impl(x, bf16_head, q8_head, tiered, policy, tmp_ids, tmp_logits, tmp_counts, work, stream,
-                                 kDraftHotOnly && T >= 24 && tiered.hot_rows >= kTieredLmHeadTopK, max_scan_rows);
+                                 use_hot_only, eff_max_scan);
     sort_top16_from_compact_kernel<<<T, 32, 0, stream>>>(
         static_cast<const int32_t*>(tmp_ids.data), static_cast<const float*>(tmp_logits.data),
         static_cast<const int32_t*>(tmp_counts.data), T, kCap,

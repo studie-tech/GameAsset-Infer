@@ -62,6 +62,7 @@ HOP_BY_HOP_HEADERS = frozenset(
 class BackendState:
     index: int
     url: str
+    weight: float = 1.0
     inflight: int = 0
     total_requests: int = 0
     sticky_hits: int = 0
@@ -127,12 +128,17 @@ class ClusterRouter:
         self,
         backend_urls: List[str],
         *,
+        weights: Optional[List[float]] = None,
         lru_capacity: int = 4096,
         max_sticky_skew: int = 6,
         min_prefix_chars: int = 256,
     ) -> None:
+        if weights is not None and len(weights) != len(backend_urls):
+            raise ValueError("weights length must match backends length")
+        w_list = weights if weights is not None else [1.0] * len(backend_urls)
         self.backends = [
-            BackendState(index=i, url=u.rstrip("/")) for i, u in enumerate(backend_urls)
+            BackendState(index=i, url=u.rstrip("/"), weight=max(0.01, float(w)))
+            for i, (u, w) in enumerate(zip(backend_urls, w_list))
         ]
         self.lru_capacity = lru_capacity
         self.max_sticky_skew = max_sticky_skew
@@ -165,13 +171,15 @@ class ClusterRouter:
     def _pick_least_inflight(self) -> BackendState:
         n = len(self.backends)
         best: Optional[BackendState] = None
-        best_inflight = 1 << 30
+        best_key: Optional[Tuple[float, float]] = None
         for offset in range(n):
             idx = (self._rr_cursor + offset) % n
             b = self.backends[idx]
-            if b.inflight < best_inflight:
+            # Minimize normalized load (inflight / weight); tie-break toward larger weight
+            key = (b.inflight / b.weight, -b.weight)
+            if best_key is None or key < best_key:
                 best = b
-                best_inflight = b.inflight
+                best_key = key
         assert best is not None
         self._rr_cursor = (best.index + 1) % n
         return best
@@ -180,8 +188,8 @@ class ClusterRouter:
         if prefix_key is not None and prefix_key in self.prefix_lru:
             idx = self.prefix_lru[prefix_key]
             candidate = self.backends[idx]
-            min_inflight = min(b.inflight for b in self.backends)
-            if candidate.inflight <= min_inflight + self.max_sticky_skew:
+            min_norm = min(b.inflight / b.weight for b in self.backends)
+            if (candidate.inflight / candidate.weight) <= min_norm + self.max_sticky_skew:
                 self.prefix_lru.move_to_end(prefix_key)
                 candidate.sticky_hits += 1
                 return candidate, True
@@ -319,6 +327,7 @@ class ClusterRouter:
 async def run_server(args: argparse.Namespace) -> None:
     router = ClusterRouter(
         args.backends,
+        weights=args.weights,
         lru_capacity=args.lru_capacity,
         max_sticky_skew=args.max_sticky_skew,
         min_prefix_chars=args.min_prefix_chars,
@@ -366,6 +375,7 @@ def main() -> None:
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--backends", nargs="+", required=True, help="List of backend base URLs")
+    parser.add_argument("--weights", nargs="+", type=float, default=None, help="Optional relative capacity weights per backend (e.g. 2 1 for TP2+TP1)")
     parser.add_argument("--lru-capacity", type=int, default=4096)
     parser.add_argument("--max-sticky-skew", type=int, default=6)
     parser.add_argument("--min-prefix-chars", type=int, default=256)
