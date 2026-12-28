@@ -1,0 +1,28 @@
+recipe_version: "1"
+name: "Inkling-2-Mini-Infernix — GameAsset-Infer 16-Lane NVFP4 + DFlash2 + Lockstep Batching (1x DGX Spark GB10)"
+model: wallawalla47/Inkling-2-Mini-Infernix
+container: infernix-native-gb10
+cluster_only: false
+defaults:
+  tensor_parallel: 1
+  port: 8000
+command: |
+  # Engine: GameAsset-Infer (https://github.com/studie-tech/GameAsset-Infer)
+  # Built for NVIDIA GB10 (sm_121a) with CUDA 13.0 and 16-lane Inkling-2 concurrency support (--max-concurrency 10).
+  # Unmodified public artifact: wallawalla47/Inkling-2-Mini-Infernix (+ companion DFlash2 NVFP4 MLP drafter).
+  # FP8 KV cache (2.62M-token shared pool) + 24 GiB pinned host prefix cache + lockstep batching (--decode-share 0.0).
+  INFERNIX_DRAFT_EXPERT_PRUNE=0.18 \
+  ./build-native/apps/infernix-serve \
+    ./Inkling-2-Mini-Infernix.infernix \
+    --draft-model ./drafter/Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix \
+    --spec dflash2 --draft-tokens auto \
+    --chat-template ./tools/chat_templates/inkling2.jinja \
+    --model-id wallawalla47/Inkling-2-Mini-Infernix \
+    --w4-weights --kv-dtype fp8 \
+    --reasoning-loop off --preserve-thinking \
+    --ngram-draft-tokens 7 --ngram-min-match 4 \
+    --max-context 131072 --kv-capacity 2621440 \
+    --host-context-mib 24576 --max-concurrency 10 \
+    --prefill-chunk 8064 --decode-share 0.0 \
+    --pending-timeout-ms 600000 \
+    --host 0.0.0.0 --port 8000

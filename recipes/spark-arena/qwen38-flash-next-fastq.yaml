@@ -1,0 +1,56 @@
+recipe_version: '1'
+name: Qwen3.8-Flash-Next-NVFP4-FastQ-DFlash2-GameAsset-Infer
+description: >-
+  GameAsset-Infer (https://github.com/studie-tech/GameAsset-Infer), an open Apache-2.0
+  fork of Infernix maintained by Studie-Tech ApS for GameAsset.dev (www.gameasset.dev),
+  TheNinja-RPG (www.theninja-rpg.com), and ReviewDuck.ai (www.reviewduck.ai).
+  Native GB10 sm_121a Qwen4ExpForCausalLM deployment of
+  eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ (125B MoE, 67.5 GiB GPU
+  weights, 100% resident on device) paired with wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix
+  and 63-token n-gram speculation, W4A4 routed experts (--expert-a4-activations), A8 dense/prefill
+  activations (--a8-activations, mxfp8-a8, hc-i8-residual, qsa-blk8-pool), FP16 GDN state
+  (--fast-path fp16-gdn-state), FP8 paged KV cache (1.05M token pool), Blackwell PDL screened
+  LM head, and lockstep prefill-first scheduling (--decode-share 0).
+model: eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ
+container: gameasset-infer-gb10-v10:local
+cluster_only: false
+solo_only: true
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 1
+  max_model_len: 110000
+  served_model_name: eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ
+  max_concurrency: 10
+  kv_capacity: 1050000
+  prefill_chunk: 16384
+command: |
+  # Built from https://github.com/studie-tech/GameAsset-Infer (Apache-2.0, -DCMAKE_CUDA_ARCHITECTURES=121a)
+  # Weights:
+  #   hf download eugene-kamenev/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ --local-dir /models/qwen38fn
+  #   hf download wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix --local-dir /models/qwen38fn-dflash2
+  export INFERNIX_ADAPTIVE_GAMMA=1
+  export INFERNIX_DRAFT_EXPERT_PRUNE=0.15
+  export INFERNIX_DRAFT_TEMP_CAP=0.35
+  export INFERNIX_PREFILL_MOE_A4_TERMS=1
+  export INFERNIX_PREFILL_NVFP4_A4_TERMS=1
+  export INFERNIX_PREFILL_MOE_MASS_CAP=0.10
+  exec /src/build-native/apps/infernix-serve \
+    /models/qwen38fn/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-FastQ-RHT16.infernix \
+    --model-id {served_model_name} \
+    --chat-template /src/tools/chat_templates/qwen3_8.jinja \
+    --reasoning-effort medium \
+    --ngram-volume /models/qwen38fn/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram \
+    --spec dflash2 \
+    --draft-model /models/qwen38fn-dflash2/Qwen3.8-Flash-Next-DFlash2-Infernix.infernix \
+    --draft-tokens auto \
+    --ngram-draft-tokens 63 --ngram-min-match 8 --lm-head-draft \
+    --max-context {max_model_len} \
+    --max-concurrency {max_concurrency} \
+    --kv-dtype fp8 --kv-capacity {kv_capacity} \
+    --prefill-chunk {prefill_chunk} \
+    --decode-share 0 \
+    --expert-a4-activations --a8-activations \
+    --fast-path mxfp8-a8 --fast-path hc-i8-residual --fast-path qsa-blk8-pool --fast-path fp16-gdn-state \
+    --ngram-residency volume --ngram-cache-mib 8192 --host-context-mib 4096 \
+    --host {host} --port {port}

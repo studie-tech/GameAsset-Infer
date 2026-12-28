@@ -87,6 +87,9 @@ def text_config(raw: Mapping) -> dict:
     is_moe = mtype == "lfm2_moe"
 
     layer_types = raw.get("layer_types")
+    if layer_types is None and isinstance(raw.get("full_attn_idxs"), list):
+        full_set = set(int(i) for i in raw["full_attn_idxs"])
+        layer_types = ["full_attention" if i in full_set else "conv" for i in range(layers)]
     if not isinstance(layer_types, list) or len(layer_types) != layers:
         raise ValueError(f"layer_types must have {layers} entries")
     for lt in layer_types:

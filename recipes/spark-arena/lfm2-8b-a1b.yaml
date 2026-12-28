@@ -1,0 +1,19 @@
+recipe_version: "1"
+name: "LFM2-8B-A1B — GameAsset-Infer NVFP4 + FP8 KV + Lockstep Batching (1x DGX Spark GB10)"
+model: LiquidAI/LFM2-8B-A1B
+container: infernix-native-gb10
+cluster_only: false
+defaults:
+  tensor_parallel: 1
+  port: 8000
+command: |
+  # Engine: GameAsset-Infer (https://github.com/studie-tech/GameAsset-Infer)
+  # Built for NVIDIA GB10 (sm_121a) with CUDA 13.0 and 16-lane concurrency support.
+  # Converted cleanly from public LiquidAI/LFM2-8B-A1B with --recipe lfm_nvfp4 (4.89 GB).
+  # Hybrid short-conv + full-attention + MoE with FP8 KV cache and lockstep decode batching (--decode-share 0).
+  ./build-native/apps/infernix-serve \
+    ./model_lfm_nvfp4.infernix \
+    --model-id LiquidAI/LFM2-8B-A1B \
+    --max-context 110000 --max-concurrency 10 --pending-timeout-ms 600000 \
+    --kv-dtype fp8 --decode-share 0 --prefill-chunk 8192 \
+    --host 0.0.0.0 --port 8000

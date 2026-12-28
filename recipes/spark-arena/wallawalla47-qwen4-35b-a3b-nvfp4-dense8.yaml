@@ -1,0 +1,44 @@
+recipe_version: '1'
+name: Qwen4-35B-A3B-NVFP4-Dense8-GameAsset-Infer
+description: >-
+  GameAsset-Infer V11 (https://github.com/studie-tech/GameAsset-Infer), an open Apache-2.0
+  fork of Infernix maintained by Studie-Tech ApS for GameAsset.dev (www.gameasset.dev),
+  TheNinja-RPG (www.theninja-rpg.com), and ReviewDuck.ai (www.reviewduck.ai).
+  Native GB10 sm_121a Qwen4Exp backend for wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix
+  with DFlash2 speculative decoding, RAM-resident 63-token n-gram volume, W4A4 experts + A8 dense
+  activations, FP16 GDN state, FP8 paged KV cache, --reasoning-effort medium, and lockstep
+  prefill-first batching (--decode-share 0 --prefill-chunk 16384).
+model: wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix
+container: gameasset-infer-gb10-v11:local
+cluster_only: false
+solo_only: true
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 1
+  max_model_len: 110000
+  served_model_name: wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix
+  max_concurrency: 8
+  prefill_chunk: 16384
+command: |
+  # Built from https://github.com/studie-tech/GameAsset-Infer (Apache-2.0, -DCMAKE_CUDA_ARCHITECTURES=121a)
+  export INFERNIX_ADAPTIVE_GAMMA=1
+  export INFERNIX_DRAFT_EXPERT_PRUNE=0.15
+  export INFERNIX_DRAFT_TEMP_CAP=0.35
+  export INFERNIX_PREFILL_MOE_A4_TERMS=1
+  export INFERNIX_PREFILL_NVFP4_A4_TERMS=1
+  export INFERNIX_PREFILL_MOE_MASS_CAP=0.10
+  exec /src/build-native/apps/infernix-serve \
+    /models/Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix \
+    --model-id {served_model_name} \
+    --ngram-volume /models/Qwen4-35B-A3B-NVFP4-Infernix.ngram \
+    --ngram-residency ram --ngram-draft-tokens 63 --ngram-min-match 8 \
+    --spec dflash2 --draft-model /models/Qwen4-35B-A3B-DFlash2-Infernix.infernix \
+    --draft-tokens auto --lm-head-draft \
+    --reasoning-effort medium \
+    --max-context {max_model_len} --max-concurrency {max_concurrency} \
+    --pending-timeout-ms 600000 \
+    --kv-dtype fp8 --kv-capacity 1050000 --host-context-mib 4096 \
+    --prefill-chunk {prefill_chunk} --decode-share 0 \
+    --expert-a4-activations --a8-activations --fast-path fp16-gdn-state \
+    --host {host} --port {port}

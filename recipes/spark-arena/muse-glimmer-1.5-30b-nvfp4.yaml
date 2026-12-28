@@ -1,0 +1,34 @@
+recipe_version: '1'
+name: Muse-Glimmer-1.5-30B-NVFP4-GameAsset-Infer
+description: >-
+  GameAsset-Infer V11 (https://github.com/studie-tech/GameAsset-Infer), an open Apache-2.0
+  fork of Infernix maintained by Studie-Tech ApS for GameAsset.dev (www.gameasset.dev),
+  TheNinja-RPG (www.theninja-rpg.com), and ReviewDuck.ai (www.reviewduck.ai).
+  Native GB10 sm_121a Muse Glimmer 1.5 backend for wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix
+  with bundled DFlash2 speculative decoding, FP8 paged KV cache, --reasoning-effort medium,
+  INFERNIX_DRAFT_TEMP_CAP=0.35, and lockstep prefill-first batching (--decode-share 0 --prefill-chunk 2048).
+model: wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix
+container: gameasset-infer-gb10-v11:local
+cluster_only: false
+solo_only: true
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 1
+  max_model_len: 110000
+  served_model_name: wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix
+  max_concurrency: 8
+  prefill_chunk: 2048
+command: |
+  # Built from https://github.com/studie-tech/GameAsset-Infer (Apache-2.0, -DCMAKE_CUDA_ARCHITECTURES=121a)
+  export INFERNIX_DRAFT_TEMP_CAP=0.35
+  exec /src/build-native/apps/infernix-serve \
+    /models/Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix \
+    --model-id {served_model_name} \
+    --reasoning-effort medium \
+    --spec dflash2 --draft-tokens auto \
+    --max-context {max_model_len} --max-concurrency {max_concurrency} \
+    --pending-timeout-ms 600000 \
+    --kv-dtype fp8 --kv-capacity 1050000 --host-context-mib 4096 \
+    --prefill-chunk {prefill_chunk} --decode-share 0 \
+    --host {host} --port {port}

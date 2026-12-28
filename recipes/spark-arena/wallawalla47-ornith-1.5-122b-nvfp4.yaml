@@ -1,0 +1,28 @@
+recipe_version: "1"
+name: "Ornith-1.5-122B-NVFP4-Infernix — GameAsset-Infer Elastic KV + Exclusive VRAM Experts + MTP (1x DGX Spark GB10)"
+model: wallawalla47/Ornith-1.5-122B-NVFP4-Infernix
+container: infernix-native-gb10
+cluster_only: false
+defaults:
+  tensor_parallel: 1
+  port: 8000
+command: |
+  # Engine: GameAsset-Infer (https://github.com/studie-tech/GameAsset-Infer)
+  # Built for NVIDIA GB10 (sm_121a) with CUDA 13.0.
+  # Unmodified public NVFP4 weights: wallawalla47/Ornith-1.5-122B-NVFP4-Infernix (75.33 GB)
+  # Elastic KV (--kv-capacity auto) + exclusive VRAM expert cache (--expert-ram-layout exclusive --vram-headroom-mib 6144)
+  # + lockstep decode batching (--decode-share 0) + FP16 GDN state + native MTP speculative decoding.
+  INFERNIX_ADAPTIVE_GAMMA=1 \
+  INFERNIX_DRAFT_EXPERT_PRUNE=0.15 \
+  INFERNIX_DRAFT_TEMP_CAP=0.35 \
+  ./build-native/apps/infernix-serve \
+    ./Ornith-1.5-122B-NVFP4-Infernix-00001-of-00003.infernix \
+    --model-id wallawalla47/Ornith-1.5-122B-NVFP4-Infernix \
+    --expert-ram-layout exclusive --vram-headroom-mib 6144 \
+    --spec mtp --draft-tokens auto \
+    --reasoning-effort medium \
+    --max-context 110000 --max-concurrency 8 --pending-timeout-ms 600000 \
+    --kv-dtype fp8 --kv-capacity auto --host-context-mib 4096 \
+    --prefill-chunk 16384 --decode-share 0 \
+    --fast-path fp16-gdn-state \
+    --host 0.0.0.0 --port 8000
