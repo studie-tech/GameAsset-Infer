@@ -12,6 +12,7 @@ description: >-
   GameAsset.dev (www.gameasset.dev), TheNinja-RPG (www.theninja-rpg.com), and ReviewDuck.ai
   (www.reviewduck.ai).
 model: deepseek-ai/DeepSeek-V4.1-Flash-1214
+runtime: flare
 container: hyperflare-gb10-tp4:local
 cluster_only: true
 min_nodes: 4
