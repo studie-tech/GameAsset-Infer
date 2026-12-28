@@ -1,0 +1,51 @@
+recipe_version: '1'
+name: DeepSeek-V4.1-Flash-1214-MXFP4-4Node-HyperFlare-TP4
+description: >-
+  4-node NVIDIA DGX Spark GB10 cluster (ConnectX-7 FW 28.50.1002, kernel 7.0.0-1028-nvidia,
+  driver 580.196.07, dual-rail 200GbE QSFP56 RoCEv2 closed ring, MTU 9000, verified 196.0 Gb/s
+  dual-rail RDMA bandwidth per neighbor, full all-to-all ring routing) serving strictly lossless
+  unmodified Native MXFP4 DeepSeek-V4.1-Flash-1214 via HyperFlare (rebased commit dda6df0 with
+  0-TV packed-shape scheduler tuner FLARE_MAX_PACKED_B2=10, TP=4, --roce-ring --roce-proxy,
+  DSpark MTP draft_tokens=7, Layer-1 RAM + Layer-14 resident scales + 522 MiB L14 row cache
+  with 0 evictions, 1.5M GPU KV tokens + 15 GiB NVMe prefix cache offload, balanced scheduler
+  policy). Maintained by Studie-Tech ApS (https://github.com/studie-tech/GameAsset-Infer) for
+  GameAsset.dev (www.gameasset.dev), TheNinja-RPG (www.theninja-rpg.com), and ReviewDuck.ai
+  (www.reviewduck.ai).
+model: deepseek-ai/DeepSeek-V4.1-Flash-1214
+container: hyperflare-gb10-tp4:local
+cluster_only: true
+min_nodes: 4
+max_nodes: 4
+defaults:
+  tensor_parallel: 4
+  port: 8000
+  host: 0.0.0.0
+  max_model_len: 1048576
+  served_model_name: DeepSeek-V4.1-Flash
+  max_concurrency: 10
+command: |
+  # Built from https://github.com/NVIDIA/hyperflare-inference (commit dda6df0)
+  # with tools/hyperflare/rounds-packed-tuner.patch from https://github.com/studie-tech/GameAsset-Infer
+  # Prebuilt strictly lossless Native MXFP4 GB10 TP=4 core:
+  #   kyonjova/DeepSeek-V4.1-Flash-1214-FLARE (revision: gb10, --tensor-parallel 4 --rank R)
+  # Prestaged per-rank across 4 DGX Sparks in a closed dual-rail 200GbE RoCEv2 ring (MTU 9000):
+  #   Rank 0 (10.200.10.2, host 0.0.0.0:8000) <-> Rank 1 (10.200.10.1 / 10.200.12.1)
+  #   <-> Rank 2 (10.200.12.2 / 10.200.16.1) <-> Rank 3 (10.200.16.2 / 10.200.14.2) <-> Rank 0 (10.200.14.1)
+  # Configure ring routes via tools/hyperflare/setup-4node-ring-routes.sh, then launch on each rank R in {0, 1, 2, 3}
+  # (with --host 0.0.0.0 --port 8000 on rank 0):
+  ulimit -l unlimited
+  FLARE_MAX_PACKED_B2=10 flare run \
+    ~/.cache/flare/cores/models/deepseek-ai_2FDeepSeek-V4.1-Flash-1214/gb10-tp4-rankR \
+    --rank R --tensor-parallel 4 \
+    --rendezvous 10.200.10.2:29870 --rendezvous-token-file ~/hyperflare-exp/rv.key \
+    --prestaged --roce-ring --roce-proxy \
+    --memory-limit -1G --kv-cache-limit 1500000 \
+    --max-concurrency {max_concurrency} \
+    --mtp-draft-tokens 7 \
+    --embedding-table-storage disk \
+    --embedding-table-resident-scales \
+    --embedding-table-cache-size 23960M \
+    --embedding-table-workers 4 \
+    --prefix-cache-disk /tmp/flare_pcache \
+    --prefix-cache-disk-limit 15G \
+    --scheduler-policy balanced

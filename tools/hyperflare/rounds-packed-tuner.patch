@@ -1,0 +1,60 @@
+diff --git a/helios/src/scheduler/policy.rs b/helios/src/scheduler/policy.rs
+index fe82652..26c7a8c 100644
+--- a/helios/src/scheduler/policy.rs
++++ b/helios/src/scheduler/policy.rs
+@@ -163,6 +163,16 @@ impl PolicyConfig {
+ 
+     /// Adaptive verification exponent for a physical round batch capacity.
+     pub fn alpha_for_batch(&self, batch: usize) -> f64 {
++        static ALPHA_B2: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
++        static ALPHA_ALL: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
++        if batch == 2 {
++            if let Some(a) = *ALPHA_B2.get_or_init(|| std::env::var("FLARE_ALPHA_B2").ok().and_then(|s| s.parse().ok())) {
++                return a;
++            }
++        }
++        if let Some(a) = *ALPHA_ALL.get_or_init(|| std::env::var("FLARE_ALPHA").ok().and_then(|s| s.parse().ok())) {
++            return a;
++        }
+         if self.adaptive_verification_alpha_by_batch.is_empty() {
+             return self.adaptive_verification_alpha;
+         }
+diff --git a/helios/src/scheduler/rounds.rs b/helios/src/scheduler/rounds.rs
+index 70c2a0e..ebdf439 100644
+--- a/helios/src/scheduler/rounds.rs
++++ b/helios/src/scheduler/rounds.rs
+@@ -1143,9 +1143,34 @@ impl RequestScheduler {
+         }
+         let all_mask = shallow_mask | deep_mask;
+         let mixed_bins = shallow_mask != 0 && deep_mask != 0;
++        static MAX_PACKED_B1: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
++        static MAX_PACKED_B2: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
++        static MIN_PACKED_B2: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
++        static MAX_PACKED_B4: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
++        static MAX_PACKED_B16: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
++        static LOG_PACKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        static LOG_CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++        let cap_b1 = *MAX_PACKED_B1.get_or_init(|| std::env::var("FLARE_MAX_PACKED_B1").ok().and_then(|s| s.parse().ok()));
++        let cap_b2 = *MAX_PACKED_B2.get_or_init(|| std::env::var("FLARE_MAX_PACKED_B2").ok().and_then(|s| s.parse().ok()));
++        let min_b2 = *MIN_PACKED_B2.get_or_init(|| std::env::var("FLARE_MIN_PACKED_B2").ok().and_then(|s| s.parse().ok()));
++        let cap_b4 = *MAX_PACKED_B4.get_or_init(|| std::env::var("FLARE_MAX_PACKED_B4").ok().and_then(|s| s.parse().ok()));
++        let cap_b16 = *MAX_PACKED_B16.get_or_init(|| std::env::var("FLARE_MAX_PACKED_B16").ok().and_then(|s| s.parse().ok()));
++        let do_log = *LOG_PACKED.get_or_init(|| std::env::var("FLARE_LOG_PACKED").is_ok());
++        let log_now = do_log && (LOG_CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 200 == 199);
+         for (shape, deep_nanos) in self.costs.packed_round_shapes_both_bins() {
+             if shape.batch > self.limits.request_slots
+                 || !self.speculative_widths_for(shape.batch).contains(&shape.width) { continue; }
++            if shape.batch == 1 { if let Some(c) = cap_b1 { if shape.tokens > c { continue; } } }
++            if shape.batch == 2 {
++                if let Some(c) = cap_b2 { if shape.tokens > c { continue; } }
++                if shape.drafts > 0 { if let Some(m) = min_b2 { if shape.tokens < m { continue; } } }
++            }
++            if shape.batch == 4 { if let Some(c) = cap_b4 { if shape.tokens > c { continue; } } }
++            if shape.batch >= 8 { if let Some(c) = cap_b16 { if shape.tokens > c { continue; } } }
++            if log_now && shape.batch <= 2 {
++                eprintln!("[PACKED_SHAPE] b={} d={} w={} tok={} nanos={} deep_nanos={}",
++                    shape.batch, shape.drafts, shape.width, shape.tokens, shape.nanos, deep_nanos);
++            }
+             let alpha = self.policy.alpha_for_batch(shape.batch);
+             let alpha_bits = alpha.to_bits();
+             let cache_key = (alpha_bits, shape.drafts, shape.width);

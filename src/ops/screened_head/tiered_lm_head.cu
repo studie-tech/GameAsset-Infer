@@ -8,6 +8,7 @@
 #include "ops/screened_head/screened_head_launch.h"
 
 #include "core/device.h"
+#include "core/pdl.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -35,6 +36,15 @@ constexpr int kCtaGrid      = 240;
 constexpr int kMaxChunkCols = 48;
 
 enum class TieredHeadKind : int { Bf16 = 0, Q8 = 1, Fp8 = 2 };
+
+inline pdl::Dependency tiered_pdl_dep() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("INFERNIX_TIERED_PDL");
+        if (env == nullptr || env[0] == '\0') return true;
+        return std::strcmp(env, "0") != 0 && std::strcmp(env, "false") != 0;
+    }();
+    return enabled ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized;
+}
 
 inline void require(bool cond, const char* msg) {
     if (!cond) { throw std::invalid_argument(std::string("tiered_lm_head: ") + msg); }
@@ -452,14 +462,17 @@ __global__ void quant_cold_1bit_kernel(const bf16* __restrict__ bf16_head, const
 // ============================================================================
 
 template <int kHidden>
-__global__ void had32_prerot_kernel(const bf16* __restrict__ X, __half2* __restrict__ X_had_h2,
+__global__ void had32_prerot_kernel(const bf16* X, __half2* __restrict__ X_had_h2,
                                     float* __restrict__ X_sc, int M,
-                                    const int32_t* __restrict__ d_live_count = nullptr, int col0 = 0) {
+                                    const int32_t* d_live_count = nullptr, int col0 = 0) {
     constexpr int kGroupsPerWarp = (kHidden / 32) / 8;
     constexpr int kHalf2Stride   = kHidden / 2;
     const int m                  = static_cast<int>(blockIdx.x);
-    if (m >= M) return;
-    if (d_live_count != nullptr && col0 + m >= *d_live_count) return;
+    pdl::wait_for_dependencies();
+    if (m >= M || (d_live_count != nullptr && col0 + m >= *d_live_count)) {
+        pdl::trigger_dependents();
+        return;
+    }
     const int tid  = static_cast<int>(threadIdx.x); // 0..255 (8 warps)
     const int wid  = tid >> 5;
     const int lane = tid & 31;
@@ -498,11 +511,12 @@ __global__ void had32_prerot_kernel(const bf16* __restrict__ X, __half2* __restr
         float partner = __shfl_xor_sync(0xffffffffu, vs, 1);
         if ((lane & 1) == 0) { dst[g * 16 + (lane >> 1)] = __floats2half2_rn(vs, partner); }
     }
+    pdl::trigger_dependents();
 }
 
 template <int kHidden, int M_TILES, int CTA_GRID>
-__device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ X_had_h2,
-                                                    const float* __restrict__ X_sc, const uint4* __restrict__ W_q3_hot,
+__device__ __forceinline__ void run_tiered_tc_top32(const __half2* X_had_h2,
+                                                    const float* X_sc, const uint4* __restrict__ W_q3_hot,
                                                     const uint32_t* __restrict__ W_s3_hot,
                                                     const int32_t* __restrict__ W_hot_ids, int hot_total, float ws2_3b,
                                                     const uint4* __restrict__ W_q1, const __half* __restrict__ W_rs1,
@@ -532,6 +546,7 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
     init_lm3_lut_h2(sLUT3, tid);
     for (int m = wid; m < SX_M; m += 4) s_cta_top[m][lane] = 0ULL;
     if (tid < SX_M) s_min_top[tid] = 0ULL;
+    pdl::wait_for_dependencies();
     __syncthreads();
 
     const int sw_lane = (lane >> 2) & 1;
@@ -763,20 +778,22 @@ __device__ __forceinline__ void run_tiered_tc_top32(const __half2* __restrict__ 
         const int64_t dst     = (static_cast<int64_t>(m) * CTA_GRID + static_cast<int64_t>(blockIdx.x)) * 32;
         cta_top32[dst + lane] = s_cta_top[m][lane];
     }
+    pdl::trigger_dependents();
 }
 
 #define DEFINE_TIERED_TC_TOP32(NAME, MT, GRID, MIN_BLK)                                                            \
     template <int kHidden>                                                                                         \
     __global__ void __launch_bounds__(128, MIN_BLK)                                                                \
-    NAME(const __half2* __restrict__ X_had_h2, const float* __restrict__ X_sc, const uint4* __restrict__ W_q3_hot, \
+    NAME(const __half2* X_had_h2, const float* X_sc, const uint4* __restrict__ W_q3_hot,                          \
          const uint32_t* __restrict__ W_s3_hot, const int32_t* __restrict__ W_hot_ids, int hot_total, float ws2_3b,\
          const uint4* __restrict__ W_q1, const __half* __restrict__ W_rs1, const int32_t* __restrict__ W_cold_ids, \
          uint64_t* __restrict__ cta_top32, int M, int V_r,                                                         \
-         const int32_t* __restrict__ d_live_count = nullptr, int col0 = 0) {                                       \
+         const int32_t* d_live_count = nullptr, int col0 = 0) {                                                    \
         int eff_M = M;                                                                                             \
         if (d_live_count != nullptr) {                                                                             \
+            pdl::wait_for_dependencies();                                                                          \
             const int live = *d_live_count;                                                                        \
-            if (col0 >= live) return;                                                                              \
+            if (col0 >= live) { pdl::trigger_dependents(); return; }                                               \
             eff_M = min(M, live - col0);                                                                           \
         }                                                                                                          \
         run_tiered_tc_top32<kHidden, MT, GRID>(X_had_h2, X_sc, W_q3_hot, W_s3_hot, W_hot_ids, hot_total, ws2_3b,   \
@@ -792,14 +809,17 @@ DEFINE_TIERED_TC_TOP32(tiered_tc_top32_m48, 6, 144, 3)
 
 #undef DEFINE_TIERED_TC_TOP32
 
-__global__ void merge_top128_compact_kernel(const uint64_t* __restrict__ cta_top32, int32_t* __restrict__ out_ids,
+__global__ void merge_top128_compact_kernel(const uint64_t* cta_top32, int32_t* __restrict__ out_ids,
                                             int32_t* __restrict__ out_counts, int M, int cap, int max_kept,
                                             int min_ranks, float margin, ScreenedHeadCounters* counters, int cta_grid,
-                                            const int32_t* __restrict__ d_live_count = nullptr, int col0 = 0) {
+                                            const int32_t* d_live_count = nullptr, int col0 = 0) {
     const int kBlocksPerWarp = cta_grid / 8;
     const int m              = static_cast<int>(blockIdx.x);
-    if (m >= M) return;
-    if (d_live_count != nullptr && col0 + m >= *d_live_count) return;
+    pdl::wait_for_dependencies();
+    if (m >= M || (d_live_count != nullptr && col0 + m >= *d_live_count)) {
+        pdl::trigger_dependents();
+        return;
+    }
     const int tid      = static_cast<int>(threadIdx.x); // 0..255
     const int wid      = tid >> 5;
     const int lane     = tid & 31;
@@ -916,6 +936,7 @@ __global__ void merge_top128_compact_kernel(const uint64_t* __restrict__ cta_top
             if (by_cap > 0) { atomicAdd(&counters->cap_dropped, static_cast<unsigned long long>(by_cap)); }
         }
     }
+    pdl::trigger_dependents();
 }
 
 constexpr int kAuditThreads = 512;
@@ -1048,17 +1069,18 @@ void validate_tiered_policy(const ScreenedHeadPolicy& policy) {
 // concurrency; L1-cached x_col via __ldg, streaming weights via __ldcs).
 template <int kHidden>
 __global__ void __launch_bounds__(128)
-q8_compact_rescore_kernel(const bf16* __restrict__ X, const int8_t* __restrict__ codes,
+q8_compact_rescore_kernel(const bf16* X, const int8_t* __restrict__ codes,
                           const __half* __restrict__ scales, int padded_k, int columns, int cap, int out_k,
-                          const int32_t* __restrict__ ids, const int32_t* __restrict__ counts,
+                          const int32_t* ids, const int32_t* counts,
                           float* __restrict__ out_logits,
-                          const int32_t* __restrict__ d_live_count = nullptr) {
+                          const int32_t* d_live_count = nullptr) {
+    pdl::wait_for_dependencies();
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int e    = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
     const int col  = e / out_k;
     const int idx  = e % out_k;
     const int eff_cols = d_live_count != nullptr ? *d_live_count : columns;
-    if (col >= eff_cols || idx >= __ldcg(counts + col)) return;
+    if (col >= eff_cols || idx >= __ldcg(counts + col)) { pdl::trigger_dependents(); return; }
 
     const int64_t slot = static_cast<int64_t>(col) * cap + idx;
     const int64_t row  = static_cast<int64_t>(__ldcg(ids + slot));
@@ -1083,21 +1105,23 @@ q8_compact_rescore_kernel(const bf16* __restrict__ X, const int8_t* __restrict__
     }
     sum = warp_sum(sum);
     if (lane == 0) { out_logits[slot] = sum; }
+    pdl::trigger_dependents();
 }
 
 // Exact FP8_E4M3FN_ROW_BF16 rescore of the top-out_k candidates per column (4 warps/CTA for 48-SM
 // GB10 concurrency; L1-cached x_col via __ldg, streaming weights via __ldcs).
 template <int kHidden>
 __global__ void __launch_bounds__(128)
-fp8_compact_rescore_kernel(const bf16* __restrict__ X, const uint8_t* __restrict__ codes,
+fp8_compact_rescore_kernel(const bf16* X, const uint8_t* __restrict__ codes,
                            const bf16* __restrict__ row_scales, int columns, int cap, int out_k,
-                           const int32_t* __restrict__ ids, const int32_t* __restrict__ counts,
+                           const int32_t* ids, const int32_t* counts,
                            float* __restrict__ out_logits) {
+    pdl::wait_for_dependencies();
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int e    = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
     const int col  = e / out_k;
     const int idx  = e % out_k;
-    if (col >= columns || idx >= __ldcg(counts + col)) return;
+    if (col >= columns || idx >= __ldcg(counts + col)) { pdl::trigger_dependents(); return; }
 
     const int64_t slot = static_cast<int64_t>(col) * cap + idx;
     const int64_t row  = static_cast<int64_t>(__ldcg(ids + slot));
@@ -1122,6 +1146,7 @@ fp8_compact_rescore_kernel(const bf16* __restrict__ X, const uint8_t* __restrict
     }
     sum = warp_sum(sum) * __bfloat162float(__ldcs(row_scales + row));
     if (lane == 0) { out_logits[slot] = sum; }
+    pdl::trigger_dependents();
 }
 
 template <class Fn>
@@ -1308,28 +1333,32 @@ __global__ void pack_valid_columns_kernel(const int32_t* __restrict__ valid_colu
         for (int j = 0; j < v; ++j) { live_map[live++] = base + j; }
     }
     *d_live_count = live;
+    pdl::trigger_dependents();
 }
 
 template <int kHidden>
-__global__ void gather_bf16_cols_kernel(const bf16* __restrict__ x_src, const int32_t* __restrict__ live_map,
-                                        const int32_t* __restrict__ d_live_count, bf16* __restrict__ x_dst) {
+__global__ void gather_bf16_cols_kernel(const bf16* x_src, const int32_t* live_map,
+                                        const int32_t* d_live_count, bf16* __restrict__ x_dst) {
+    pdl::wait_for_dependencies();
     const int k = static_cast<int>(blockIdx.x);
-    if (k >= *d_live_count) return;
+    if (k >= *d_live_count) { pdl::trigger_dependents(); return; }
     const int src_col = live_map[k];
     const auto* src   = reinterpret_cast<const uint4*>(x_src + static_cast<int64_t>(src_col) * kHidden);
     auto* dst         = reinterpret_cast<uint4*>(x_dst + static_cast<int64_t>(k) * kHidden);
     for (int tid = static_cast<int>(threadIdx.x); tid < (kHidden >> 3); tid += static_cast<int>(blockDim.x)) {
         dst[tid] = src[tid];
     }
+    pdl::trigger_dependents();
 }
 
-__global__ void scatter_compact_out_kernel(const int32_t* __restrict__ live_map,
-                                           const int32_t* __restrict__ d_live_count, int cap,
-                                           const int32_t* __restrict__ ids_src, const float* __restrict__ logits_src,
-                                           const int32_t* __restrict__ counts_src, int32_t* __restrict__ ids_dst,
+__global__ void scatter_compact_out_kernel(const int32_t* live_map,
+                                           const int32_t* d_live_count, int cap,
+                                           const int32_t* ids_src, const float* logits_src,
+                                           const int32_t* counts_src, int32_t* __restrict__ ids_dst,
                                            float* __restrict__ logits_dst, int32_t* __restrict__ counts_dst) {
+    pdl::wait_for_dependencies();
     const int k = static_cast<int>(blockIdx.x);
-    if (k >= *d_live_count) return;
+    if (k >= *d_live_count) { pdl::trigger_dependents(); return; }
     const int dst_col = live_map[k];
     const int tid     = static_cast<int>(threadIdx.x);
     const int kept    = counts_src[k];
@@ -1340,6 +1369,7 @@ __global__ void scatter_compact_out_kernel(const int32_t* __restrict__ live_map,
         ids_dst[dbase + i]    = ids_src[sbase + i];
         logits_dst[dbase + i] = logits_src[sbase + i];
     }
+    pdl::trigger_dependents();
 }
 
 void tiered_lm_head_compact_impl(const Tensor& x, const Tensor& bf16_head, const Weight& q8_head,
@@ -1403,11 +1433,13 @@ void tiered_lm_head_compact_impl(const Tensor& x, const Tensor& bf16_head, const
         auto* counts_packed = static_cast<int32_t*>(work.alloc_bytes(static_cast<std::size_t>(T) * sizeof(int32_t)).data);
         live_map            = static_cast<int32_t*>(work.alloc_bytes(static_cast<std::size_t>(T) * sizeof(int32_t)).data);
         d_live_count        = static_cast<int32_t*>(work.alloc_bytes(sizeof(int32_t)).data);
-        pack_valid_columns_kernel<<<1, 1, 0, stream>>>(valid_columns, batch, row_width, live_map, d_live_count);
+        const pdl::Dependency dep = tiered_pdl_dep();
+        CUDA_CHECK(pdl::launch_with(dep, {dim3(1), dim3(1), 0, stream}, pack_valid_columns_kernel,
+                                    valid_columns, batch, row_width, live_map, d_live_count));
         with_tiered_hidden(hidden, [&]<int H>(std::integral_constant<int, H>) {
-            gather_bf16_cols_kernel<H><<<T, 256, 0, stream>>>(x_base, live_map, d_live_count, x_packed);
+            CUDA_CHECK(pdl::launch_with(dep, {dim3(T), dim3(256), 0, stream}, gather_bf16_cols_kernel<H>,
+                                        x_base, live_map, d_live_count, x_packed));
         });
-        CUDA_CHECK(cudaGetLastError());
         x_base      = x_packed;
         ids_base    = ids_packed;
         logits_base = logits_packed;
@@ -1425,70 +1457,67 @@ void tiered_lm_head_compact_impl(const Tensor& x, const Tensor& bf16_head, const
     with_tiered_hidden(hidden, [&]<int H>(std::integral_constant<int, H>) {
         for (int col0 = 0; col0 < T; col0 += kMaxChunkCols) {
             const int M = std::min(kMaxChunkCols, T - col0);
-            had32_prerot_kernel<H><<<M, 256, 0, stream>>>(
-                x_base + static_cast<int64_t>(col0) * H, x_had_h2, x_sc, M, d_live_count, col0);
-            CUDA_CHECK(cudaGetLastError());
+            const pdl::Dependency dep = tiered_pdl_dep();
+            CUDA_CHECK(pdl::launch_with(dep, {dim3(M), dim3(256), 0, stream}, had32_prerot_kernel<H>,
+                                        x_base + static_cast<int64_t>(col0) * H, x_had_h2, x_sc, M,
+                                        d_live_count, col0));
 
             int cta_grid = kCtaGrid;
             if (M <= 8) {
-                tiered_tc_top32_m8<H><<<240, 128, 0, stream>>>(
+                CUDA_CHECK(pdl::launch_with(dep, {dim3(240), dim3(128), 0, stream}, tiered_tc_top32_m8<H>,
                     x_had_h2, x_sc, w_q3_hot, w_s3_hot, w_hot_ids, tiered.hot_rows, tiered.ws2_3b,
-                    w_q1_cold, w_rs1_cold, w_cold_ids, cta_top32, M, scan_rows, d_live_count, col0);
+                    w_q1_cold, w_rs1_cold, w_cold_ids, cta_top32, M, scan_rows, d_live_count, col0));
             } else if (M <= 16) {
-                tiered_tc_top32_m16<H><<<240, 128, 0, stream>>>(
+                CUDA_CHECK(pdl::launch_with(dep, {dim3(240), dim3(128), 0, stream}, tiered_tc_top32_m16<H>,
                     x_had_h2, x_sc, w_q3_hot, w_s3_hot, w_hot_ids, tiered.hot_rows, tiered.ws2_3b,
-                    w_q1_cold, w_rs1_cold, w_cold_ids, cta_top32, M, scan_rows, d_live_count, col0);
+                    w_q1_cold, w_rs1_cold, w_cold_ids, cta_top32, M, scan_rows, d_live_count, col0));
             } else if (M <= 24) {
-                tiered_tc_top32_m24<H><<<240, 128, 0, stream>>>(
+                CUDA_CHECK(pdl::launch_with(dep, {dim3(240), dim3(128), 0, stream}, tiered_tc_top32_m24<H>,
                     x_had_h2, x_sc, w_q3_hot, w_s3_hot, w_hot_ids, tiered.hot_rows, tiered.ws2_3b,
-                    w_q1_cold, w_rs1_cold, w_cold_ids, cta_top32, M, scan_rows, d_live_count, col0);
+                    w_q1_cold, w_rs1_cold, w_cold_ids, cta_top32, M, scan_rows, d_live_count, col0));
             } else if (M <= 32) {
                 cta_grid = 192;
-                tiered_tc_top32_m32<H><<<192, 128, 0, stream>>>(
+                CUDA_CHECK(pdl::launch_with(dep, {dim3(192), dim3(128), 0, stream}, tiered_tc_top32_m32<H>,
                     x_had_h2, x_sc, w_q3_hot, w_s3_hot, w_hot_ids, tiered.hot_rows, tiered.ws2_3b,
-                    w_q1_cold, w_rs1_cold, w_cold_ids, cta_top32, M, scan_rows, d_live_count, col0);
+                    w_q1_cold, w_rs1_cold, w_cold_ids, cta_top32, M, scan_rows, d_live_count, col0));
             } else if (M <= 40) {
                 cta_grid = 144;
-                tiered_tc_top32_m40<H><<<144, 128, 0, stream>>>(
+                CUDA_CHECK(pdl::launch_with(dep, {dim3(144), dim3(128), 0, stream}, tiered_tc_top32_m40<H>,
                     x_had_h2, x_sc, w_q3_hot, w_s3_hot, w_hot_ids, tiered.hot_rows, tiered.ws2_3b,
-                    w_q1_cold, w_rs1_cold, w_cold_ids, cta_top32, M, scan_rows, d_live_count, col0);
+                    w_q1_cold, w_rs1_cold, w_cold_ids, cta_top32, M, scan_rows, d_live_count, col0));
             } else {
                 cta_grid = 144;
-                tiered_tc_top32_m48<H><<<144, 128, 0, stream>>>(
+                CUDA_CHECK(pdl::launch_with(dep, {dim3(144), dim3(128), 0, stream}, tiered_tc_top32_m48<H>,
                     x_had_h2, x_sc, w_q3_hot, w_s3_hot, w_hot_ids, tiered.hot_rows, tiered.ws2_3b,
-                    w_q1_cold, w_rs1_cold, w_cold_ids, cta_top32, M, scan_rows, d_live_count, col0);
+                    w_q1_cold, w_rs1_cold, w_cold_ids, cta_top32, M, scan_rows, d_live_count, col0));
             }
-            CUDA_CHECK(cudaGetLastError());
 
-            merge_top128_compact_kernel<<<M, 256, 0, stream>>>(
+            CUDA_CHECK(pdl::launch_with(dep, {dim3(M), dim3(256), 0, stream}, merge_top128_compact_kernel,
                 cta_top32, ids_base + static_cast<int64_t>(col0) * cap, counts_base + col0, M, cap,
-                out_k, min_ranks, policy.margin, policy.counters, cta_grid, d_live_count, col0);
-            CUDA_CHECK(cudaGetLastError());
+                out_k, min_ranks, policy.margin, policy.counters, cta_grid, d_live_count, col0));
         }
 
         // Pass-2: exact rescore of the top-out_k candidates per column.
+        const pdl::Dependency dep = tiered_pdl_dep();
         if (is_fp8) {
             const int total_warps = T * out_k;
             const int grid        = (total_warps + 3) / 4;
-            fp8_compact_rescore_kernel<H><<<grid, 128, 0, stream>>>(
+            CUDA_CHECK(pdl::launch_with(dep, {dim3(grid), dim3(128), 0, stream}, fp8_compact_rescore_kernel<H>,
                 x_base, static_cast<const uint8_t*>(q8_head.qdata),
                 static_cast<const bf16*>(q8_head.scales), T, cap, out_k, ids_base, counts_base,
-                static_cast<float*>(logits.data));
-            CUDA_CHECK(cudaGetLastError());
+                static_cast<float*>(logits.data)));
         } else if (is_q8) {
             const int total_warps = T * out_k;
             const int grid        = (total_warps + 3) / 4;
-            q8_compact_rescore_kernel<H><<<grid, 128, 0, stream>>>(
+            CUDA_CHECK(pdl::launch_with(dep, {dim3(grid), dim3(128), 0, stream}, q8_compact_rescore_kernel<H>,
                 x_base, static_cast<const int8_t*>(q8_head.qdata),
                 static_cast<const __half*>(q8_head.scales), static_cast<int>(q8_head.padded_shape[1]),
-                T, cap, out_k, ids_base, counts_base, logits_base, d_live_count);
-            CUDA_CHECK(cudaGetLastError());
+                T, cap, out_k, ids_base, counts_base, logits_base, d_live_count));
             if (use_compact_valid) {
-                scatter_compact_out_kernel<<<T, 128, 0, stream>>>(
+                CUDA_CHECK(pdl::launch_with(dep, {dim3(T), dim3(128), 0, stream}, scatter_compact_out_kernel,
                     live_map, d_live_count, cap, ids_base, logits_base, counts_base,
                     static_cast<int32_t*>(ids.data), static_cast<float*>(logits.data),
-                    static_cast<int32_t*>(counts.data));
-                CUDA_CHECK(cudaGetLastError());
+                    static_cast<int32_t*>(counts.data)));
             }
         } else {
             detail::screened_head::bf16_rescore_compact(x, bf16_head.data, H, T, ids_base, counts_base,
@@ -1523,9 +1552,10 @@ void tiered_lm_head_compact(const Tensor& x, const Tensor& bf16_head, const Weig
 namespace {
 
 __global__ __launch_bounds__(32) void argmax_from_compact_kernel(
-    const int32_t* __restrict__ in_ids, const float* __restrict__ in_logits,
-    const int32_t* __restrict__ counts, int T, int cap, int32_t* __restrict__ out_tokens,
+    const int32_t* in_ids, const float* in_logits,
+    const int32_t* counts, int T, int cap, int32_t* __restrict__ out_tokens,
     float* __restrict__ out_top_logprob) {
+    pdl::wait_for_dependencies();
     const int col  = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
     if (col >= T) { return; }
@@ -1570,9 +1600,10 @@ __global__ __launch_bounds__(32) void argmax_from_compact_kernel(
 // descending Top-16 (ties broken by lower token id) into candidate_ids [16, T] and
 // candidate_scores [16, T]. Zero shared memory, zero local stack spills.
 __global__ __launch_bounds__(32) void sort_top16_from_compact_kernel(
-    const int32_t* __restrict__ in_ids, const float* __restrict__ in_logits,
-    const int32_t* __restrict__ counts, int T, int cap, int32_t* __restrict__ out_ids,
+    const int32_t* in_ids, const float* in_logits,
+    const int32_t* counts, int T, int cap, int32_t* __restrict__ out_ids,
     float* __restrict__ out_scores) {
+    pdl::wait_for_dependencies();
     const int col  = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
     if (col >= T) { return; }
@@ -1622,9 +1653,10 @@ __global__ __launch_bounds__(32) void sort_top16_from_compact_kernel(
 // Same Top-16 descending sort over Top-64 exact-rescored candidates, subtracting the Top-64
 // log-sum-exp so outputs are normalized log-probabilities (`<= 0`) with exact relative logit diffs.
 __global__ __launch_bounds__(32) void sort_top16_logprobs_from_compact_kernel(
-    const int32_t* __restrict__ in_ids, const float* __restrict__ in_logits,
-    const int32_t* __restrict__ counts, int T, int cap, int32_t* __restrict__ out_ids,
+    const int32_t* in_ids, const float* in_logits,
+    const int32_t* counts, int T, int cap, int32_t* __restrict__ out_ids,
     float* __restrict__ out_logprobs) {
+    pdl::wait_for_dependencies();
     const int col  = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
     if (col >= T) { return; }
@@ -1726,11 +1758,10 @@ void tiered_lm_head_topk(const Tensor& x, const Tensor& bf16_head, const Weight&
         (max_scan_rows > 0) ? max_scan_rows : (use_hot_only && kDraftHotMaxRows > 0 ? kDraftHotMaxRows : 0);
     tiered_lm_head_compact_impl(x, bf16_head, q8_head, tiered, policy, tmp_ids, tmp_logits, tmp_counts, work, stream,
                                  use_hot_only, eff_max_scan);
-    sort_top16_from_compact_kernel<<<T, 32, 0, stream>>>(
+    CUDA_CHECK(pdl::launch_with(tiered_pdl_dep(), {dim3(T), dim3(32), 0, stream}, sort_top16_from_compact_kernel,
         static_cast<const int32_t*>(tmp_ids.data), static_cast<const float*>(tmp_logits.data),
         static_cast<const int32_t*>(tmp_counts.data), T, kCap,
-        static_cast<int32_t*>(candidate_ids.data), static_cast<float*>(candidate_scores.data));
-    CUDA_CHECK(cudaGetLastError());
+        static_cast<int32_t*>(candidate_ids.data), static_cast<float*>(candidate_scores.data)));
 }
 
 void tiered_lm_head_top_logprobs(const Tensor& x, const Tensor& bf16_head, const Weight& q8_head,
@@ -1754,11 +1785,10 @@ void tiered_lm_head_top_logprobs(const Tensor& x, const Tensor& bf16_head, const
     ScreenedHeadPolicy policy{.margin = std::numeric_limits<float>::max(), .rescored = kCap};
     tiered_lm_head_compact(x, bf16_head, q8_head, tiered, policy, tmp_ids, tmp_logits, tmp_counts,
                            work, stream, max_scan_rows);
-    sort_top16_logprobs_from_compact_kernel<<<T, 32, 0, stream>>>(
+    CUDA_CHECK(pdl::launch_with(tiered_pdl_dep(), {dim3(T), dim3(32), 0, stream}, sort_top16_logprobs_from_compact_kernel,
         static_cast<const int32_t*>(tmp_ids.data), static_cast<const float*>(tmp_logits.data),
         static_cast<const int32_t*>(tmp_counts.data), T, kCap,
-        static_cast<int32_t*>(rows_out.data), static_cast<float*>(logprobs_out.data));
-    CUDA_CHECK(cudaGetLastError());
+        static_cast<int32_t*>(rows_out.data), static_cast<float*>(logprobs_out.data)));
 }
 
 void tiered_lm_head_argmax(const Tensor& x, const Tensor& bf16_head, const Weight& q8_head,
@@ -1784,11 +1814,10 @@ void tiered_lm_head_argmax(const Tensor& x, const Tensor& bf16_head, const Weigh
     ScreenedHeadPolicy policy{.margin = std::numeric_limits<float>::max(), .rescored = kCap};
     tiered_lm_head_compact(x, bf16_head, q8_head, tiered, policy, tmp_ids, tmp_logits, tmp_counts,
                            work, stream, max_scan_rows);
-    argmax_from_compact_kernel<<<T, 32, 0, stream>>>(
+    CUDA_CHECK(pdl::launch_with(tiered_pdl_dep(), {dim3(T), dim3(32), 0, stream}, argmax_from_compact_kernel,
         static_cast<const int32_t*>(tmp_ids.data), static_cast<const float*>(tmp_logits.data),
         static_cast<const int32_t*>(tmp_counts.data), T, kCap,
-        static_cast<int32_t*>(token_out.data), conf_ptr);
-    CUDA_CHECK(cudaGetLastError());
+        static_cast<int32_t*>(token_out.data), conf_ptr));
 }
 
 } // namespace infernix::ops

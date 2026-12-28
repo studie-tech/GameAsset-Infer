@@ -1,0 +1,11 @@
+--- a/flashinfer/experimental/b12x/attention/varlen/api.py
++++ b/flashinfer/experimental/b12x/attention/varlen/api.py
+@@ -141,6 +141,8 @@ def _run_out_fake(
+     softmax_scale,
+     handle,
+ ) -> None:
++    if isinstance(handle, torch.SymInt):
++        return
+     if type(handle) is not int:
+         raise TypeError(f"plan handle must be an integer, got {type(handle).__name__}")
+     plan = plan_from_handle(handle)
