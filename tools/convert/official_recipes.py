@@ -1053,6 +1053,93 @@ def qwen4_35b_a3b_rht16_all(model, recipe, sources):
             )
 
 
+# Exact 40-layer BF16 sensitivity-map spike layers (tools/qwen4_qat/stage1_kl_sensitivity.py):
+# Protecting only these ~17 high-sensitivity projections (~180 MB = <1% decode traffic) eliminates
+# >85% of dense-layer quantization error while keeping FastQ-RHT16 decode speed!
+_GAMEASSET_Q8_GDN_OUT = frozenset({0, 17, 18, 21, 22, 25, 26, 29, 33, 36})
+_GAMEASSET_Q8_GDN_QKVZ = frozenset({17, 21, 22, 25, 26, 29, 33})
+_GAMEASSET_Q8_SHARED = frozenset({0, 14, 39})
+_GAMEASSET_PLAIN_GDN_OUT = frozenset({6, 9, 20, 24, 37})
+
+
+def qwen4_35b_a3b_gameasset_qat(model, recipe, sources):
+    """GameAsset-dev KL-guided dynamic precision recipe for Qwen4-35B-A3B & REAP-27B NVFP4-QAT:
+    bit-exact ModelOpt NVFP4 routed experts (MR-GPTQ + W4A4 QAT, ``expert_a4_activations: optional``);
+    Q8 (``grouped_mse``) on ``output_head``, HC mixers, all QSA projections, and the exact
+    empirically measured dense sensitivity spike layers; RHT16-NVFP4 (``nvfp4_rht16_mse``) on all
+    other low-sensitivity GDN and shared-MLP projections."""
+
+    qwen4_35b_a3b_nvfp4(model, recipe, sources)
+    for name, parameter in model.parameters.items():
+        if not name.startswith("text/"):
+            continue
+        if name == "text/output_head" or name.endswith(_QWEN4_HC_TARGETS):
+            recipe.assign(name, format=Q8, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
+            continue
+        if not name.startswith("text/layers/"):
+            continue
+        layer_idx = int(name.split("/")[2])
+        if name.endswith(_QWEN4_QSA_TARGETS):
+            recipe.assign(name, format=Q8, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
+        elif name.endswith("/gdn/output"):
+            if layer_idx in _GAMEASSET_Q8_GDN_OUT:
+                recipe.assign(name, format=Q8, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
+            elif layer_idx in _GAMEASSET_PLAIN_GDN_OUT:
+                recipe.assign(name, format="nvfp4", method=nvfp4_mse, source=parameter.source, activation_policy="A16Only")
+            else:
+                recipe.assign(name, format="nvfp4", layout="block_scale_k16_m128x4_rht16_v1",
+                              method=nvfp4_rht16_mse, source=parameter.source, activation_policy="A16Only")
+        elif name.endswith(_QWEN4_GDN_QKVZ_TARGETS):
+            if layer_idx in _GAMEASSET_Q8_GDN_QKVZ:
+                recipe.assign(name, format=Q8, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
+            else:
+                recipe.assign(name, format="nvfp4", layout="block_scale_k16_m128x4_rht16_v1",
+                              method=nvfp4_rht16_mse, source=parameter.source, activation_policy="A16Only")
+        elif name.endswith(_QWEN4_SHARED_TARGETS):
+            if layer_idx in _GAMEASSET_Q8_SHARED:
+                recipe.assign(name, format=Q8, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
+            else:
+                recipe.assign(name, format="nvfp4", layout="block_scale_k16_m128x4_rht16_v1",
+                              method=nvfp4_rht16_mse, source=parameter.source, activation_policy="A16Only")
+
+
+def qwen4_35b_a3b_gameasset_mxfp6(model, recipe, sources):
+    """GameAsset-dev KL-guided MXFP6+Q8 hybrid precision recipe for Qwen4-35B-A3B & REAP-27B NVFP4-QAT:
+    bit-exact ModelOpt NVFP4 routed experts (MR-GPTQ + W4A4 QAT, ``expert_a4_activations: optional``);
+    Q8 (``grouped_mse``) on ``output_head``, HC mixers, all QSA projections, and the exact
+    empirically measured dense sensitivity spike layers; native OCP MXFP6-E3M2 (``mxfp6_mse``)
+    on all remaining GDN and shared-MLP projections (near-Q8 accuracy at 25% less dense bandwidth,
+    with all 11 DenseKernels::Mxfp6 fast paths natively qualified!)."""
+
+    qwen4_35b_a3b_nvfp4(model, recipe, sources)
+    for name, parameter in model.parameters.items():
+        if not name.startswith("text/"):
+            continue
+        if name == "text/output_head" or name.endswith(_QWEN4_HC_TARGETS):
+            recipe.assign(name, format=Q8, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
+            continue
+        if not name.startswith("text/layers/"):
+            continue
+        layer_idx = int(name.split("/")[2])
+        if name.endswith(_QWEN4_QSA_TARGETS):
+            recipe.assign(name, format=Q8, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
+        elif name.endswith("/gdn/output"):
+            if layer_idx in _GAMEASSET_Q8_GDN_OUT:
+                recipe.assign(name, format=Q8, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
+            else:
+                recipe.assign(name, format=MXFP6_E3M2, method=mxfp6_mse, source=parameter.source, activation_policy="A16Only")
+        elif name.endswith(_QWEN4_GDN_QKVZ_TARGETS):
+            if layer_idx in _GAMEASSET_Q8_GDN_QKVZ:
+                recipe.assign(name, format=Q8, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
+            else:
+                recipe.assign(name, format=MXFP6_E3M2, method=mxfp6_mse, source=parameter.source, activation_policy="A16Only")
+        elif name.endswith(_QWEN4_SHARED_TARGETS):
+            if layer_idx in _GAMEASSET_Q8_SHARED:
+                recipe.assign(name, format=Q8, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
+            else:
+                recipe.assign(name, format=MXFP6_E3M2, method=mxfp6_mse, source=parameter.source, activation_policy="A16Only")
+
+
 def nemochonk_nanobf16(model, recipe, sources):
     """Faithful BF16 conversion of NemoChonk (Mistral 5 Nano): every BF16 tensor keeps its dtype
     (the router biases keep FP32) and the checkpoint's pre-packed MXFP4 routed experts keep their
@@ -1574,6 +1661,8 @@ RECIPES = {
     "qwen4_35b_a3b_nvfp4": qwen4_35b_a3b_nvfp4,
     "qwen4_35b_a3b_fastq_rht16": qwen4_35b_a3b_fastq_rht16,
     "qwen4_35b_a3b_rht16_all": qwen4_35b_a3b_rht16_all,
+    "qwen4_35b_a3b_gameasset_qat": qwen4_35b_a3b_gameasset_qat,
+    "qwen4_35b_a3b_gameasset_mxfp6": qwen4_35b_a3b_gameasset_mxfp6,
     "qwen4_35b_a3b_dense8": qwen4_35b_a3b_dense8,
     "qwen4_35b_a3b_mxfp6_e3m2": qwen4_35b_a3b_mxfp6_e3m2,
     "qwen4_35b_a3b_mxfp6_e2m3": qwen4_35b_a3b_mxfp6_e2m3,

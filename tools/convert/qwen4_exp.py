@@ -778,6 +778,12 @@ def build_dflash2_companion(base: SafetensorsSource, draft: SafetensorsSource) -
 
     target = text_config(base.config, mtp=False)
     config = draft_config(draft.config, target, "dflash2")
+    _DFLASH2_CFG_KEYS = (
+        "target_layer_ids", "mask_token_id", "conv_kernel_size",
+        "conv_group_size", "selector_rank", "selector_top_k",
+    )
+    config["dflash_config"] = {k: config["dflash_config"][k] for k in _DFLASH2_CFG_KEYS}
+    config["rope_parameters"] = {"rope_theta": config["rope_parameters"]["rope_theta"]}
     config["target_config"] = {key: target[key] for key in DFLASH2_TARGET_FIELDS}
     _, _, count, special = load_resources(base.root, vocab_size=target["vocab_size"])
     if config["dflash_config"]["selector_top_k"] > count:
