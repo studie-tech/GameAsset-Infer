@@ -1,0 +1,88 @@
+recipe_version: '1'
+name: Edge0-145B-NVFP4-DFlash2-GameAsset-Infer
+description: >-
+  GameAsset-Infer (https://github.com/studie-tech/GameAsset-Infer), an open Apache-2.0
+  fork of Infernix maintained by Studie-Tech ApS for GameAsset.dev (www.gameasset.dev),
+  TheNinja-RPG (www.theninja-rpg.com), and ReviewDuck.ai (www.reviewduck.ai).
+  Native GB10 sm_121a Latent Sparse MoE execution of Edge0/Edge0-145B-NVFP4 (145B Latent
+  MoE, 48 layers, 512 NVFP4 experts x top-10 at latent width 1792, 8 D/U Q8_0 latent
+  groups, 52.9 GiB GPU weights 100% resident on device, 49 GiB FP8 PLE n-gram volume
+  with 16 GiB RAM cache) bit-exactly converted via tools/convert/edge0_145b.py and paired
+  with wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix + 63-token n-gram speculation.
+  Includes tuned GB10 sliced-K Q8 dispatch for D_cat [14336,2560] and U_cat [2560,14336]
+  (16 K-warps), W8A8 INT8 Tensor Core prefill for all Q8 dense/latent projections,
+  2-term NVFP4xNVFP4 Tensor Core prefill experts with A8 narrow-tail fallback, concurrent
+  side-stream shared_expert overlap, 0-TV tiered LM head (H=2560, 16K hot rows, hot-only
+  draft head), 0-TV block verification, heterogeneous per-row draft trimming, FP16 GDN
+  state with deferred fold, and 1.05M FP8 paged KV pool.
+model: Edge0/Edge0-145B-NVFP4
+container: gameasset-infer-gb10-edge0-v4:local
+cluster_only: false
+solo_only: true
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  tensor_parallel: 1
+  max_model_len: 110000
+  served_model_name: Edge0/Edge0-145B-NVFP4
+  max_concurrency: 10
+  kv_capacity: 1050000
+  prefill_chunk: 8192
+  ngram_cache_mib: 16384
+  host_context_mib: 4096
+env:
+  INFERNIX_TIERED_LM_HEAD: '1'
+  INFERNIX_TIERED_HOT_ROWS: '16384'
+  INFERNIX_DRAFT_LM_HEAD_HOT_ONLY: '1'
+  INFERNIX_DRAFT_LM_HEAD_HOT_MIN_T: '1'
+  INFERNIX_TMP_SCREENED_VERIFY: '0'
+  INFERNIX_ADAPTIVE_GAMMA: '1'
+  INFERNIX_DFLASH_TRIM_W: '1'
+  INFERNIX_DEFERRED_GDN_FOLD: '1'
+  INFERNIX_HETERO_MIN_REACH: '0.20'
+  INFERNIX_PREFILL_A4_RESIDUAL: '1'
+  INFERNIX_UCAT_W16: '1'
+  INFERNIX_DRAFT_EXPERT_PRUNE: '0.18'
+  INFERNIX_Q8_A8_MIN_TOKENS: '48'
+  INFERNIX_MULTIROW_MAX_DRAFTS: '7'
+  INFERNIX_DFLASH_DRAFT_COST: '0.12'
+  INFERNIX_PAIR_DRAFT_COST: '0.10'
+  INFERNIX_MULTIROW_WIDTH_COST: '0.10'
+  INFERNIX_DRAFT_TEMP_CAP: '0.35'
+command: |
+  # Built from https://github.com/studie-tech/GameAsset-Infer (Apache-2.0, -DCMAKE_CUDA_ARCHITECTURES=121a)
+  # Public weights (bit-exact conversion, zero re-quantization):
+  #   hf download Edge0/Edge0-145B-NVFP4 --local-dir /models/edge0-raw
+  #   hf download wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix --local-dir /models/qwen38fn-dflash2
+  #   python3 /src/tools/convert/edge0_145b.py /models/edge0-raw /models/edge0-infernix/edge0-145b-nvfp4.infernix
+  exec /src/build-sm121a/apps/infernix-serve \
+    /models/edge0-infernix/edge0-145b-nvfp4.infernix \
+    --model-id {served_model_name} \
+    --ngram-volume /models/edge0-infernix/edge0-145b-nvfp4.infernix.ngram \
+    --spec dflash2 \
+    --draft-model /models/qwen38fn-dflash2/Qwen3.8-Flash-Next-DFlash2-Infernix.infernix \
+    --draft-tokens auto \
+    --ngram-draft-tokens 63 --ngram-min-match 8 \
+    --max-context {max_model_len} \
+    --max-concurrency {max_concurrency} \
+    --kv-dtype fp8 --kv-capacity {kv_capacity} \
+    --prefill-chunk {prefill_chunk} \
+    --decode-share 0 \
+    --a8-activations \
+    --fast-path dflash2-pairs \
+    --fast-path free-cache-resume \
+    --fast-path gdn-conv-fused \
+    --fast-path qsa-prepare-fused \
+    --fast-path gdn-f16-accumulate \
+    --fast-path router-mma \
+    --fast-path q8-sliced-k \
+    --fast-path fp16-gdn-state \
+    --fast-path hc-i8-residual \
+    --fast-path qsa-blk8-pool \
+    --fast-path expert-a4-residual \
+    --fast-path screened-lm-head \
+    --fast-path block-verification \
+    --ngram-residency volume \
+    --ngram-cache-mib {ngram_cache_mib} \
+    --host-context-mib {host_context_mib} \
+    --host {host} --port {port}

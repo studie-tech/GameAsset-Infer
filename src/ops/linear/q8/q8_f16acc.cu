@@ -29,6 +29,7 @@ void dispatch(const Tensor& x, const Weight& weight, Output output, F16Accumulat
               cudaStream_t stream) {
     const auto shape = [&](std::int32_t n, std::int32_t k) { return weight.n == n && weight.k == k; };
     if (shape(16384, 2560)) return run<16384, 2560>(x, weight, output, scratch, stream);
+    if (shape(14336, 2560)) return run<14336, 2560>(x, weight, output, scratch, stream);
     if (shape(13952, 2560)) return run<13952, 2560>(x, weight, output, scratch, stream);
     if (shape(12800, 2560)) return run<12800, 2560>(x, weight, output, scratch, stream);
     if (shape(2560, 2560)) return run<2560, 2560>(x, weight, output, scratch, stream);
@@ -48,7 +49,7 @@ void require_route(const Tensor& x, const Weight& weight) {
 } // namespace
 
 bool q8_f16acc_problem(std::int32_t n, std::int32_t k) noexcept {
-    return (k == 2560 && (n == 16384 || n == 13952 || n == 12800 || n == 2560 || n == 1280)) ||
+    return (k == 2560 && (n == 16384 || n == 14336 || n == 13952 || n == 12800 || n == 2560 || n == 1280)) ||
            (n == 2560 && (k == 6144 || k == 640));
 }
 

@@ -69,6 +69,9 @@ struct MoeParameters {
     Tensor shared_score;             // BF16 [H, 1]: the shared-expert gate row
     LinearParameters shared_gate_up; // [2 * I_shared, H]: gate rows, then up rows
     LinearParameters shared_down;    // [H, I_shared]
+    std::optional<LinearParameters> latent_down; // [G * H_lat, H]
+    std::optional<LinearParameters> latent_up;   // [H, G * H_lat]
+    Tensor latent_labels;                        // I32 [E]
     const ExpertBank* bank = nullptr;
     const ops::offloaded_moe::ExpertScales* device_scales = nullptr; // [E]
     // The lossless route's (TextConfig::lossless): each NVFP4 matrix's weight multiplier in alpha_* (an

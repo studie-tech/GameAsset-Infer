@@ -158,10 +158,13 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void grouped_kerne
                     int row;
                     if constexpr (!Shape::kTokenRows) {
                         row = first + c;
-                    } else if constexpr (Shape::kSharedJobs) {
-                        row = entry_column(call.dispatch.entries[first + c], call.top_k, call.dispatch.shared_first);
                     } else {
-                        row = call.dispatch.entries[first + c] / call.top_k;
+                        if constexpr (Shape::kSharedJobs) {
+                            row = entry_column(call.dispatch.entries[first + c], call.top_k, call.dispatch.shared_first);
+                        } else {
+                            row = call.dispatch.entries[first + c] / call.top_k;
+                        }
+                        if (call.latent_labels != nullptr) { row += call.latent_labels[expert] * call.latent_tokens; }
                     }
                     rows[i] = (Shape::kTokenRows ? call.x_limbs : call.h_rows) + static_cast<std::size_t>(row) * Shape::kRowBytes;
                 }

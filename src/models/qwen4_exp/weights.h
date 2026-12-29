@@ -49,6 +49,7 @@ struct GdnWeights {
 struct MoeWeights {
     WeightId router, shared_score;
     WeightId shared_gate, shared_up, shared_down;
+    WeightId latent_down, latent_up, latent_labels; // valid when TextConfig::moe.latent_dim > 0
     WeightId experts;      // nvfp4_mul bank in nvfp4_expert_rg16_v1, pinned host memory
     // FP32 [experts, 3]: gate, up, down activation global scales of a W4A4 bank (its use allows A4);
     // not bound for a W4A16 bank (its use is A16-only: experts stored without activation scales).

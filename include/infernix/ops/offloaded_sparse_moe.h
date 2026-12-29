@@ -368,6 +368,11 @@ struct MoeExpertSource {
     // prefill: when non-null alongside routing_weights, narrow and wide Down kernels atomicAdd
     // weighted expert outputs directly into [H, T] (L2-resident on GB10) instead of materializing [H, k*T] BF16.
     void* fused_combine_bf16 = nullptr;
+    // Optional Latent MoE group mapping (Edge0-145B): when non-null, x has shape [H_lat, T * G]
+    // laid out as G contiguous [H_lat, T] slabs (group g at slab g * T), and expert e reads its
+    // token t from column latent_labels[e] * latent_tokens + t. outputs stays [H_lat, top_k * T].
+    const std::int32_t* latent_labels = nullptr; // device I32 [E]
+    std::int32_t latent_tokens        = 0;       // logical T
 };
 
 /// Workspace of one moe_experts call of `columns` (T) columns and `entries` (k*T) routed entries
@@ -436,5 +441,15 @@ void moe_combine_inject(const Tensor& outputs, const MoeRouting& routing, const 
                         Tensor* next_norm_out = nullptr,
                         float next_norm_eps = 0.0F,
                         Tensor* residual_fp8_scale = nullptr);
+
+/// Latent MoE helper: transposes D_cat output xl_col (BF16 [G * H_lat, T]) into G contiguous
+/// [H_lat, T] slabs xl_slab (BF16 [H_lat, T * G]). For T == 1 the caller may alias xl_col directly.
+void latent_pack_slabs(const Tensor& xl_col, std::int32_t groups, Tensor& xl_slab, cudaStream_t stream);
+
+/// Latent MoE helper: combines routed expert outputs (BF16 [H_lat, K * T]) weighted by routing.weights
+/// into per-group latent accumulators z (BF16 [G * H_lat, T]) according to device labels (I32 [E]).
+/// Masked columns (routing.mask) write 0.
+void latent_group_combine(const Tensor& outputs, const MoeRouting& routing, const std::int32_t* labels,
+                          std::int32_t groups, Tensor& z, cudaStream_t stream);
 
 } // namespace infernix::ops

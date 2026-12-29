@@ -150,7 +150,7 @@ GdnWeights bind_gdn(Bindings& b, const TextConfig& c, const std::string& prefix)
 }
 
 MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& prefix, Residency experts) {
-    const std::uint64_t h = c.hidden_size, e = c.moe.experts, s = c.moe.shared_intermediate;
+    const std::uint64_t h = c.hidden_size, eh = c.expert_hidden(), e = c.moe.experts, s = c.moe.shared_intermediate;
     const std::string input = prefix + "ffn_input", p = prefix + "moe/";
     MoeWeights out;
     out.router       = b.parameter(p + "router", {e, h}, input);
@@ -158,9 +158,16 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& c, const std::string& prefix,
     out.shared_gate  = b.parameter(p + "shared/gate", {s, h}, input);
     out.shared_up    = b.parameter(p + "shared/up", {s, h}, input);
     out.shared_down  = b.parameter(p + "shared/down", {h, s}, p + "shared/product");
+    if (c.moe.latent_dim != 0) {
+        const std::uint64_t gl = std::uint64_t(c.moe.latent_groups) * c.moe.latent_dim;
+        out.latent_down        = b.parameter(p + "latent_down", {gl, h}, input);
+        out.latent_up          = b.parameter(p + "latent_up", {h, gl}, p + "latent_combined");
+        out.latent_labels      = b.direct(p + "latent_labels", {e}, QType::INT32);
+    }
     // NVFP4 banks (nvfp4_mul), block-FP8 banks or a GGUF import's ggml banks; plan_load checks the
     // layouts.
-    out.experts      = b.parameter(p + "experts", {e, h, c.moe.intermediate}, input, std::nullopt, experts);
+    out.experts      = b.parameter(p + "experts", {e, eh, c.moe.intermediate},
+                                   c.moe.latent_dim != 0 ? (p + "latent_input") : input, std::nullopt, experts);
     // parse_config chose the arithmetic. A W4A4 bank (§16.2) permits 4-bit activations and carries
     // its activation scales; an A16-only bank is W4A16 (design §16.2.1) and has none. A bank whose
     // 4-bit activations are optional permits them and carries its scales, which only W4A4 reads.
@@ -651,7 +658,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             }
             const char* tiered_env    = std::getenv("INFERNIX_TIERED_LM_HEAD");
             const bool can_tiered_gpu = tiered_env != nullptr && tiered_env[0] == '1' && tiered_env[1] == '\0' &&
-                                        out->config.text.hidden_size == 2048 && !out->config.text.lossless;
+                                        (out->config.text.hidden_size == 2048 || out->config.text.hidden_size == 2560) &&
+                                        !out->config.text.lossless;
             if (!has_screen && !can_tiered_gpu) {
                 throw ArtifactError("--fast-path screened-lm-head needs the LM head's 2-bit screen (screen/output_head): "
                                     "convert the artifact with --screen-heads");
@@ -699,7 +707,11 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
                 }
                 if (kind && *kind != k) { throw ArtifactError("Qwen4Exp: every layer's expert bank must be of one kind"); }
                 kind = k;
-                if ((k == QuantLayout::GgmlExpertIq4Nl) != out->config.text.ggml_weights) {
+                if (k == QuantLayout::GgmlExpertIq4Nl && !out->config.text.ggml_weights) {
+                    throw ArtifactError("Qwen4Exp: ggml expert banks belong to a GGUF import");
+                }
+                if (out->config.text.ggml_weights && k != QuantLayout::GgmlExpertIq4Nl &&
+                    out->config.text.moe.latent_dim == 0) {
                     throw ArtifactError("Qwen4Exp: ggml expert banks belong to a GGUF import (and only there)");
                 }
                 if (k == QuantLayout::ExpertRg16 && g.format != QType::NVFP4_MUL) {
@@ -851,7 +863,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
             bank.planes = expert_bank_planes(*view.parts.front().parent);
         }
         if (bank.planes.experts != data->config.text.moe.experts ||
-            bank.planes.hidden != data->config.text.hidden_size ||
+            bank.planes.hidden != data->config.text.expert_hidden() ||
             bank.planes.intermediate != data->config.text.moe.intermediate) {
             throw ArtifactError("expert bank geometry differs from the text config");
         }

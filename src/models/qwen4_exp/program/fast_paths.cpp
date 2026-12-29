@@ -1235,9 +1235,9 @@ bool expert_a4_residual_decode_supported(const TextConfig& text, const models::L
     if (!device_has_warp_block_scaled_mma()) { return false; }
     // Two-term narrow W4A16 decode kernels & CPU miss engines exist only for Flash-Next (2560, 640),
     // and device-resident GPU-only OMMA kernels for Qwen4-35B (2048, 512) with device_experts=true.
-    const bool flash_next_experts = text.hidden_size == 2560 && text.moe.intermediate == 640;
+    const bool flash_next_experts = text.expert_hidden() == 2560 && text.moe.intermediate == 640;
     const bool qwen4_35b_device_experts =
-        text.hidden_size == 2048 && text.moe.intermediate == 512 && load.device_experts;
+        text.expert_hidden() == 2048 && text.moe.intermediate == 512 && load.device_experts;
     return flash_next_experts || qwen4_35b_device_experts;
 }
 

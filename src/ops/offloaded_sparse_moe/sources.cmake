@@ -18,6 +18,7 @@ target_link_libraries(infernix_ops PUBLIC infernix_offloaded_moe_cpu)
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/narrow_expert.cu")
 # A whole MoE layer: routing, device-side dispatch, the exact expert kernels and the combine.
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/moe_layer.cu")
+target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/latent_moe_helpers.cu")
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/qwen4_b300_moe.cu")
 # The wide route: experts with more than eight columns on block-scaled tensor cores.
 target_sources(infernix_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/cuda/wide_expert.cu")

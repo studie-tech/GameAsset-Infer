@@ -109,7 +109,11 @@ void launch_q8_n16384_k2560_conv_snapshot(const Tensor& x, const Weight& weight,
 [[nodiscard]] Q8Launch select_q8_n12800_k2560_invariant(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n13952_k2560_invariant(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n16384_k2560_invariant(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n14336_k2560_invariant(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n2560_k12800_invariant(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n2560_k14336(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n2560_k14336_fast(std::int32_t tokens);
+[[nodiscard]] Q8Launch select_q8_n2560_k14336_invariant(std::int32_t tokens);
 // Inkling 2 Mini DFlash2 feature projection (four taps of 2304).
 [[nodiscard]] Q8Launch select_q8_n2304_k9216(std::int32_t tokens);
 

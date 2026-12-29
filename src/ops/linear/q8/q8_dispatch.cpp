@@ -59,6 +59,11 @@ constexpr std::array kShapes{
     // DFlash2's feature_projection (the drafter companion's [2560, 12800] and [2304, 9216] context projections).
     ShapeEntry{2560, 12800, select_q8_n2560_k12800, select_q8_n2560_k12800_fast,
                select_q8_n2560_k12800_invariant},
+    // Edge0-145B Latent MoE D_cat [14336, 2560] and U_cat [2560, 14336].
+    ShapeEntry{14336, 2560, select_q8_n16384_k2560, select_q8_n16384_k2560_fast,
+               select_q8_n14336_k2560_invariant},
+    ShapeEntry{2560, 14336, select_q8_n2560_k14336, select_q8_n2560_k14336_fast,
+               select_q8_n2560_k14336_invariant},
     ShapeEntry{2304, 9216, select_q8_n2304_k9216},
     ShapeEntry{324, 10240, select_q8_n324_k10240},
     ShapeEntry{320, 10240, select_q8_n320_k10240, nullptr, select_q8_n320_k10240_invariant},
@@ -168,7 +173,8 @@ void q8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy pol
     // shape, or by the opt-in LinearRoutes::Q8A8 flag on high-N compute-bound shapes (N >= 4096,
     // where quantize_x overhead is amortized across >= 32 row tiles; smaller-N shapes like
     // [2048, 4096] measured slower than A16 on GB10). A16ColumnInvariant keeps exact tiles.
-    if ((allows_a8(policy) || (has_route(routes, LinearRoutes::Q8A8) && w.n >= 4096)) &&
+    if ((allows_a8(policy) ||
+         (has_route(routes, LinearRoutes::Q8A8) && (w.n >= 4096 || (w.n == 2560 && w.k >= 6144)))) &&
         !column_invariant(policy) && q8_a8_admits(w.n, w.k, x.ne[1])) {
         if (workspace == nullptr) {
             throw std::invalid_argument("q8 linear: the a8 prefill route requires caller workspace");

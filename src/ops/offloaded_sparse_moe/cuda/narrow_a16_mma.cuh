@@ -109,28 +109,34 @@ __device__ __forceinline__ void nmma16_fill_scaled(std::int32_t* scaled, int thr
 // Every token's x limbs and exponent (CTA t < columns, one block per thread), and the jobs' gate/up CTA counts
 // cleared (CTA `columns`).
 template <class G>
-__global__ void __launch_bounds__(G::kHidden / 16)
+__global__ void __launch_bounds__(((G::kHidden / 16 + 31) / 32) * 32)
     a16_nmma_prepare_kernel(const std::uint16_t* __restrict__ x, int columns, std::uint8_t* __restrict__ limbs,
                             std::int32_t* __restrict__ emax, std::uint32_t* __restrict__ job_ctas, int max_jobs) {
-    constexpr int kEncodeThreads = G::kHidden / 16;
-    static_assert(kEncodeThreads % 32 == 0);
+    constexpr int kBlocks        = G::kHidden / 16;
+    constexpr int kEncodeThreads = ((kBlocks + 31) / 32) * 32;
     __shared__ unsigned keys[kEncodeThreads / 32];
     const int t = static_cast<int>(blockIdx.x), b = static_cast<int>(threadIdx.x);
     if (t == columns) {
         for (int j = b; j < max_jobs; j += kEncodeThreads) { job_ctas[j] = 0U; }
         return;
     }
-    const auto* source = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(t) * G::kHidden + 16 * b);
-    std::uint16_t v[16];
-    moe::wide::unpack16(source[0], source[1], v);
-    const unsigned key = __reduce_max_sync(0xFFFFFFFFU, moe::wide::a16_key(v));
+    std::uint16_t v[16] = {};
+    unsigned my_key     = 0;
+    if (b < kBlocks) {
+        const auto* source = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(t) * G::kHidden + 16 * b);
+        moe::wide::unpack16(source[0], source[1], v);
+        my_key = moe::wide::a16_key(v);
+    }
+    const unsigned key = __reduce_max_sync(0xFFFFFFFFU, my_key);
     if (b % 32 == 0) { keys[b / 32] = key; }
     __syncthreads();
     unsigned all = 0;
 #pragma unroll
     for (int w = 0; w < kEncodeThreads / 32; ++w) { all = max(all, keys[w]); }
     const int e = moe::wide::a16_emax(all);
-    moe::wide::store_a16_block(limbs + static_cast<std::size_t>(t) * Nmma16Shape<G>::kXRowBytes, b, v, e);
+    if (b < kBlocks) {
+        moe::wide::store_a16_block(limbs + static_cast<std::size_t>(t) * Nmma16Shape<G>::kXRowBytes, b, v, e);
+    }
     if (b == 0) { emax[t] = e; }
 }
 
@@ -208,7 +214,10 @@ __global__ void __launch_bounds__(kNmma16Threads) gate_up_nmma16_kernel(Nmma16Ar
     const int g = lane / 4, t = lane % 4;
     const int group = static_cast<int>(blockIdx.x) * kNmma16Warps + warp;
     const std::uint8_t* units = record + static_cast<std::size_t>(group) * G::kGateUpBlocks * moe::kUnitBytes;
-    const auto token = [&](int c) { return moe::wide::entry_column(dispatch.entries[first + c], a.top_k, dispatch.shared_first); };
+    const int latent_off = a.source.latent_labels != nullptr ? a.source.latent_labels[expert] * a.source.latent_tokens : 0;
+    const auto token = [&](int c) {
+        return moe::wide::entry_column(dispatch.entries[first + c], a.top_k, dispatch.shared_first) + latent_off;
+    };
     const bool shared_x = count <= kNmma16SharedX;
     if (shared_x) {
         constexpr int kChunks = S::kXRowBytes / 16;
@@ -372,7 +381,8 @@ void launch_prepare_a16_nmma(const Tensor& x, moe::ExpertShape shape, int max_jo
                              const moe::wide::ExpertsWorkspace& layout, cudaStream_t stream) {
     const int columns = static_cast<int>(x.ne[1]);
     moe::with_expert_geometry(shape, [&]<class G>() {
-        a16_nmma_prepare_kernel<G><<<static_cast<unsigned>(columns + 1), G::kHidden / 16, 0, stream>>>(
+        constexpr int kEncodeThreads = ((G::kHidden / 16 + 31) / 32) * 32;
+        a16_nmma_prepare_kernel<G><<<static_cast<unsigned>(columns + 1), kEncodeThreads, 0, stream>>>(
             static_cast<const std::uint16_t*>(x.data), columns, layout.x_limbs, layout.x_emax, layout.job_ctas, max_jobs);
         check_launch("A16 tensor-core prepare");
     });

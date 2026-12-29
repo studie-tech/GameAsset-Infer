@@ -2992,13 +2992,15 @@ __device__ __forceinline__ void gate_up_a16_body(const bf16* __restrict__ x, int
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     stage_async(record + static_cast<std::size_t>(kGateUpGroups * slice) * G::kGateUpBlocks * moe::kUnitBytes,
                 sm.stage, kGateUpSliceBytesOf<G>);
+    const int latent_off = source.latent_labels != nullptr ? source.latent_labels[expert] * source.latent_tokens : 0;
     for (int pass = 0; pass < count; pass += Columns) {
         const int n = min(Columns, count - pass);
         __syncthreads();
         const auto column = [&](int c) {
             return reinterpret_cast<const std::uint16_t*>(x) +
                    static_cast<std::size_t>(moe::wide::entry_column(dispatch.entries[first + pass + c], top_k,
-                                                                    dispatch.shared_first)) *
+                                                                    dispatch.shared_first) +
+                                            latent_off) *
                        hidden;
         };
         encode_a16_emax<Columns, static_cast<int>(G::kGateUpBlocks)>(column, n, sm.emax, sm.key);
@@ -5024,8 +5026,12 @@ FetchCall* fetch_call_of(void* workspace, const Tensor& x, const MoeExpertSource
     return reinterpret_cast<FetchCall*>(static_cast<std::byte*>(layout.cpu_call) + kFetchCallOffset);
 }
 
+inline int logical_columns(const Tensor& x, const MoeExpertSource& source) {
+    return source.latent_labels != nullptr ? source.latent_tokens : static_cast<int>(x.ne[1]);
+}
+
 bool cpu_served(const Tensor& x, const MoeExpertSource& source) {
-    return source.cpu.max_jobs > 0 && x.ne[1] <= source.cpu.max_columns;
+    return source.cpu.max_jobs > 0 && logical_columns(x, source) <= source.cpu.max_columns;
 }
 
 void require_cpu_channel(const Tensor& x, const MoeExpertSource& source) {
@@ -5062,7 +5068,7 @@ void require_fetch_channel(const MoeExpertSource& source, std::int32_t max_jobs)
 // Whether prepare_x launches anything for the call (a ring, a ggml bank, an 8-bit NVFP4 call or a tensor-core
 // narrow call).
 bool prepares_x(const Tensor& x, const MoeExpertSource& source, const moe::wide::ExpertsWorkspace& layout) {
-    const int columns   = static_cast<int>(x.ne[1]);
+    const int columns   = logical_columns(x, source);
     const bool nvfp4_a8 = nvfp4_a8_call(source, columns);
     return (layout.x_acts != nullptr && !nvfp4_a8) || ggml_bank(source) || nvfp4_a8 || nvfp4_a8_wide_call(source, columns) ||
            a16_nmma_call(source, columns, layout);
@@ -5070,7 +5076,7 @@ bool prepares_x(const Tensor& x, const MoeExpertSource& source, const moe::wide:
 
 void prepare_x(const Tensor& x, const MoeExpertSource& source, std::int32_t max_jobs,
                const moe::wide::ExpertsWorkspace& layout, cudaStream_t stream) {
-    const int columns        = static_cast<int>(x.ne[1]);
+    const int columns        = logical_columns(x, source);
     const bool nvfp4_a8      = nvfp4_a8_call(source, columns);
     const bool nvfp4_a8_wide = nvfp4_a8_wide_call(source, columns);
     if (layout.x_acts != nullptr && !nvfp4_a8) { launch_ring_prepare(x, layout, static_cast<int>(max_jobs), stream); }
@@ -5152,7 +5158,7 @@ void moe_experts_cpu_wait(const Tensor& x, const MoeDispatch& dispatch, const Mo
     if (forked(source, max_jobs, x.ne[1])) { CUDA_CHECK(cudaStreamWaitEvent(stream, source.fork_events[1], 0)); }
     if (!cpu_served(x, source)) {
         const bool ggml     = ggml_bank(source);
-        const bool nvfp4_a8 = nvfp4_a8_call(source, static_cast<int>(x.ne[1]));
+        const bool nvfp4_a8 = nvfp4_a8_call(source, logical_columns(x, source));
         if ((source.tail_skip_rank > 0 || source.draft_prune_threshold > 0.0F) && source.routing_weights == nullptr &&
             source.staging_slots == 0 && source.fetch.request == nullptr && source.omma_narrow && !ggml && !nvfp4_a8 &&
             source.activation == moe::ExpertActivation::kA4 &&
@@ -5200,15 +5206,18 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
             "experts: this expert geometry is registered for NVFP4 W4A16 banks on the exact, A4 residual and "
             "reference routes");
     // A shared job (design §8.6) adds one entry per column after the k*T routed ones.
+    require(source.latent_labels == nullptr || (source.latent_tokens > 0 && x.ne[1] % source.latent_tokens == 0),
+            "experts: latent_labels requires positive latent_tokens dividing x.ne[1]");
+    const int cols        = logical_columns(x, source);
     const bool shared_job = source.shared_record != nullptr;
     require(shared_job == (source.shared_expert >= 0) &&
-                (!shared_job || (dispatch.shared_first == x.ne[1] * top_k && !ggml &&
+                (!shared_job || (dispatch.shared_first == cols * top_k && !ggml &&
                                  source.activation == moe::ExpertActivation::kA16 &&
                                  source.ggml.gate_up_format == QType::NVFP4_MUL)) &&
                 (shared_job || dispatch.shared_first == 0x7FFFFFFF),
             "experts: a shared job needs an NVFP4 W4A16 bank, its record and a dispatch made with shared_job");
     require(x.ne[0] == source.shape.hidden && outputs.ne[0] == source.shape.hidden &&
-                outputs.ne[1] == x.ne[1] * top_k + (shared_job ? x.ne[1] : 0),
+                outputs.ne[1] == cols * top_k + (shared_job ? cols : 0),
             "experts geometry differs from the bank's record");
     const std::uint64_t record_bytes = ggml ? source.ggml.record_bytes : moe::wide::nvfp4_record_bytes(source.shape);
     require(max_jobs > 0 && max_jobs <= 65535 && (ggml || source.scales != nullptr) && source.frames != nullptr &&
@@ -5282,10 +5291,10 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     // An NVFP4 W4A16 bank's call on the 8-bit route (NarrowA16::kA8): every job on the 8-bit kernels, so neither
     // the narrow ring nor the wide route takes part. A wider call with WideA16::kA8 keeps the wide route (its
     // 8-bit grouped GEMM) for its wide jobs and the 8-bit kernels for the others.
-    const bool nvfp4_a8 = nvfp4_a8_call(source, static_cast<int>(x.ne[1]));
+    const bool nvfp4_a8 = nvfp4_a8_call(source, cols);
     // Encoded here unless the caller ran moe_experts_prepare on a stream ordered before this one.
     if (!x_prepared) { prepare_x(x, source, max_jobs, layout, stream); }
-    if (ggml && !a8_call(source, static_cast<int>(x.ne[1])) && x.ne[1] > moe::kMaxColumns) {
+    if (ggml && !a8_call(source, cols) && cols > moe::kMaxColumns) {
         launch_plan_ggml(dispatch, max_jobs, layout, stream);
     }
     // Passes of at most staging_slots jobs (one pass covering every job without staging).
@@ -5293,7 +5302,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     const int half      = source.staging_slots / 2;
     // In a call of more than eight columns, experts with more than eight take the wide route,
     // pass by pass once each pass's records are resolved; it is planned and x quantized before the passes.
-    const bool use_wide = !ggml && !nvfp4_a8 && x.ne[1] > moe::kMaxColumns && !forked(source, max_jobs, x.ne[1]);
+    const bool use_wide = !ggml && !nvfp4_a8 && cols > moe::kMaxColumns && !forked(source, max_jobs, cols);
     // The staging overlap is not combined with the wide route: in the Program, overlapped calls with
     // wide experts gave run-to-run differences (prefix-cache exactness failures, varying greedy ids;
     // design §19.3.8, "F1 nondeterminism") that serial passes do not; the cause is not identified.
@@ -5321,7 +5330,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
             check_launch("stage");
             CUDA_CHECK(cudaEventRecord(events[1 + b], source.overlap_stream));
             CUDA_CHECK(cudaStreamWaitEvent(stream, events[1 + b], 0));
-            launch_pass(x.ne[1], static_cast<const bf16*>(x.data), dispatch, buffer, top_k, job_records, flags, base, jobs,
+            launch_pass(cols, static_cast<const bf16*>(x.data), dispatch, buffer, top_k, job_records, flags, base, jobs,
                         layout, outputs.ne[1], static_cast<bf16*>(outputs.data), stream);
             if (wide) { moe::wide::run_pass(*wide, pass, stream); }
             CUDA_CHECK(cudaEventRecord(events[3 + b], stream));
@@ -5329,7 +5338,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         if (wait_for_cpu) { moe_experts_cpu_wait(x, dispatch, source, max_jobs, workspace, outputs, stream); }
         return;
     }
-    if (forked(source, max_jobs, x.ne[1])) {
+    if (forked(source, max_jobs, cols)) {
         // One pass: the misses are staged and then computed on the fork stream while this stream
         // computes the resident experts; both write disjoint outputs and h blocks, and every
         // expert's arithmetic is the same as in a serial pass.
@@ -5357,12 +5366,12 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
             check_launch("stage down");
             CUDA_CHECK(cudaEventRecord(source.split_events[1], source.fork_stream));
             CUDA_CHECK(cudaStreamWaitEvent(source.split_stream, source.split_events[0], 0));
-            launch_pass(x.ne[1], xs, dispatch, source, top_k, job_records, flags, 0, max_jobs, layout, outputs.ne[1],
+            launch_pass(cols, xs, dispatch, source, top_k, job_records, flags, 0, max_jobs, layout, outputs.ne[1],
                         out, source.split_stream, PassPhase::Staged, PassPart::GateUp);
             CUDA_CHECK(cudaStreamWaitEvent(source.split_stream, source.split_events[1], 0));
-            launch_pass(x.ne[1], xs, dispatch, source, top_k, job_records, flags, 0, max_jobs, layout, outputs.ne[1],
+            launch_pass(cols, xs, dispatch, source, top_k, job_records, flags, 0, max_jobs, layout, outputs.ne[1],
                         out, source.split_stream, PassPhase::Staged, PassPart::Down);
-            launch_pass(x.ne[1], xs, dispatch, source, top_k, job_records, flags, 0, max_jobs, layout, outputs.ne[1],
+            launch_pass(cols, xs, dispatch, source, top_k, job_records, flags, 0, max_jobs, layout, outputs.ne[1],
                         out, stream, PassPhase::Resident);
             CUDA_CHECK(cudaEventRecord(source.fork_events[1], source.split_stream));
             if (wait_for_cpu) { moe_experts_cpu_wait(x, dispatch, source, max_jobs, workspace, outputs, stream); }
@@ -5371,9 +5380,9 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         stage_kernel<<<kStageCtas, kThreads, 0, source.fork_stream>>>(dispatch, source, 0, max_jobs, flags,
                                                                       job_records, fetch, StageBytes{});
         check_launch("stage");
-        launch_pass(x.ne[1], xs, dispatch, source, top_k, job_records, flags, 0, max_jobs, layout, outputs.ne[1], out,
+        launch_pass(cols, xs, dispatch, source, top_k, job_records, flags, 0, max_jobs, layout, outputs.ne[1], out,
                     source.fork_stream, PassPhase::Staged);
-        launch_pass(x.ne[1], xs, dispatch, source, top_k, job_records, flags, 0, max_jobs, layout, outputs.ne[1], out,
+        launch_pass(cols, xs, dispatch, source, top_k, job_records, flags, 0, max_jobs, layout, outputs.ne[1], out,
                     stream, PassPhase::Resident);
         CUDA_CHECK(cudaEventRecord(source.fork_events[1], source.fork_stream));
         // Joined here, or in moe_experts_cpu_wait so the caller's unrelated work (the shared
@@ -5418,7 +5427,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         const bool use_xplane = omma_xplane || (use_wide && (outputs.ne[1] == static_cast<int>(x.ne[1]) * top_k) &&
                                                 layout.entry_map != nullptr && layout.narrow_jobs != nullptr &&
                                                 layout.pass_narrow != nullptr && layout.x_plane != nullptr);
-        launch_pass(x.ne[1], static_cast<const bf16*>(x.data), dispatch, source, top_k, job_records, flags, base, jobs,
+        launch_pass(cols, static_cast<const bf16*>(x.data), dispatch, source, top_k, job_records, flags, base, jobs,
                     layout, outputs.ne[1], static_cast<bf16*>(outputs.data), stream, PassPhase::All,
                     PassPart::Both, base / pass_jobs, use_xplane);
         if (wide) { moe::wide::run_pass(*wide, base / pass_jobs, stream); }

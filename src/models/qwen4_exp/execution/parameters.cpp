@@ -416,7 +416,8 @@ Parameters::Parameters(const Model& source) : model(source) {
         output_head_lora = prepare_output_head_lora(*source.lora(), c.lossless);
     }
     if (const char* env = std::getenv("INFERNIX_TIERED_LM_HEAD");
-        env != nullptr && env[0] == '1' && env[1] == '\0' && c.hidden_size == 2048 && !output_head_lora && !c.lossless) {
+        env != nullptr && env[0] == '1' && env[1] == '\0' && (c.hidden_size == 2048 || c.hidden_size == 2560) &&
+        !output_head_lora && !c.lossless) {
         const bool ok_q8   = output_head_q8 && !output_head_q8->is_ggml() &&
                              output_head_q8->weight.qtype == QType::Q8_G32_FP16;
         const bool ok_bf16 = !output_head_q8 && output_head.data != nullptr && output_head.dtype == DType::BF16;
@@ -515,6 +516,11 @@ Parameters::Parameters(const Model& source) : model(source) {
         out.moe.shared_score   = prepare.tensor(layer.moe.shared_score);
         out.moe.shared_gate_up = prepare.linear({layer.moe.shared_gate, layer.moe.shared_up});
         out.moe.shared_down    = prepare.linear({layer.moe.shared_down});
+        if (layer.moe.latent_down.valid()) {
+            out.moe.latent_down   = prepare.linear({layer.moe.latent_down});
+            out.moe.latent_up     = prepare.linear({layer.moe.latent_up});
+            out.moe.latent_labels = prepare.tensor(layer.moe.latent_labels);
+        }
         out.moe.bank           = &banks[i];
         out.moe.device_scales  = reinterpret_cast<const ops::offloaded_moe::ExpertScales*>(
             static_cast<const std::byte*>(scales_.p) + per_layer * i);
@@ -597,6 +603,8 @@ Parameters::Parameters(const Model& source) : model(source) {
                 }
                 pre(l.moe.shared_gate_up);
                 pre(l.moe.shared_down);
+                if (l.moe.latent_down) pre(*l.moe.latent_down);
+                if (l.moe.latent_up) pre(*l.moe.latent_up);
                 if (l.ple) pre(l.ple->projection);
             }
             if (draft_head.rows) pre(*draft_head.rows);

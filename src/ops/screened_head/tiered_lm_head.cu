@@ -1155,10 +1155,12 @@ void with_tiered_hidden(int hidden, Fn&& fn) {
         fn(std::integral_constant<int, 2048>{});
     } else if (hidden == 2304) {
         fn(std::integral_constant<int, 2304>{});
+    } else if (hidden == 2560) {
+        fn(std::integral_constant<int, 2560>{});
     } else if (hidden == 3072) {
         fn(std::integral_constant<int, 3072>{});
     } else {
-        throw std::invalid_argument("tiered_lm_head: only hidden_size in {2048, 2304, 3072} is supported");
+        throw std::invalid_argument("tiered_lm_head: only hidden_size in {2048, 2304, 2560, 3072} is supported");
     }
 }
 
@@ -1194,7 +1196,8 @@ TieredLmHeadWeights build_tiered_lm_head(const Tensor& bf16_head, const Weight& 
         vocab_rows = static_cast<std::int32_t>(bf16_head.ne[1]);
         padded_k   = hidden;
     }
-    require(hidden == 2048 || hidden == 2304 || hidden == 3072, "only hidden_size in {2048, 2304, 3072} is supported");
+    require(hidden == 2048 || hidden == 2304 || hidden == 2560 || hidden == 3072,
+            "only hidden_size in {2048, 2304, 2560, 3072} is supported");
     require(valid_rows >= kTieredLmHeadTopK && valid_rows <= vocab_rows, "invalid valid_rows");
 
     const std::size_t super_groups = static_cast<std::size_t>(hidden / 128);

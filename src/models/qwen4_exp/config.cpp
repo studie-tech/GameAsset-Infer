@@ -142,7 +142,7 @@ TextConfig text(const Json& value) {
          "ple_embed_dim", "ple_conv_kernel_size", "ngram_size", "heads_per_ngram",
          "ngram_vocab_size_base", "make_ngram_vocab_size_divisible_by", "seed",
          "split_ngram_parts", "eos_token_id", "ngram_table"},
-        {"gdn_output_order", "gdn_a", "expert_a4_activations"}, "text config");
+        {"gdn_output_order", "gdn_a", "expert_a4_activations", "moe_latent_dim", "moe_latent_groups"}, "text config");
     const auto& names = value.at("architectures");
     if (!names.is_array() || names.size() != 1) {
         throw ArtifactError("architectures must name one implementation");
@@ -218,6 +218,16 @@ TextConfig text(const Json& value) {
                dimension(value, "moe_intermediate_size"),
                dimension(value, "shared_expert_intermediate_size")};
     if (out.moe.top_k > out.moe.experts) { throw ArtifactError("selected experts exceed expert count"); }
+    if (value.contains("moe_latent_dim") || value.contains("moe_latent_groups")) {
+        if (!value.contains("moe_latent_dim") || !value.contains("moe_latent_groups")) {
+            throw ArtifactError("moe_latent_dim and moe_latent_groups must appear together");
+        }
+        out.moe.latent_dim    = dimension(value, "moe_latent_dim");
+        out.moe.latent_groups = dimension(value, "moe_latent_groups");
+        if (out.moe.latent_dim % 128 != 0) {
+            throw ArtifactError("moe_latent_dim must be a multiple of 128");
+        }
+    }
     if (value.contains("expert_a4_activations")) {
         if (value.at("expert_a4_activations") != "optional") {
             throw ArtifactError("expert_a4_activations must be optional");

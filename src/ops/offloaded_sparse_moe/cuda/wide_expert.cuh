@@ -806,11 +806,14 @@ struct GateUpEpilogueResidual {
     std::uint8_t* h_rows;
     int top_k;
     int shared_first; // MoeDispatch::shared_first (0x7FFFFFFF: routed entries only)
+    const std::int32_t* latent_labels = nullptr;
+    int latent_tokens                 = 0;
 
     template <int T>
     __device__ __forceinline__ void operator()(float (&acc)[T][Schedule::kMmaRows][4], const TileContext& ctx) const {
         using S               = Schedule;
         const ExpertScales sc = scales[ctx.expert];
+        const int latent_off  = latent_labels != nullptr ? latent_labels[ctx.expert] * latent_tokens : 0;
 #pragma unroll
         for (int m = 0; m < T; ++m) {
             if (m >= ctx.live_tiles) { break; } // the epilogue writes exactly the warp's live tiles
@@ -819,7 +822,7 @@ struct GateUpEpilogueResidual {
                 const int column = ctx.col_base + m * 16 + ctx.group + 8 * half;
                 if (column >= ctx.columns) { continue; }
                 const int entry = ctx.first + column;
-                const float rs  = x_row_scale[entry_column(entries[entry], top_k, shared_first)];
+                const float rs  = x_row_scale[entry_column(entries[entry], top_k, shared_first) + latent_off];
                 auto* h = reinterpret_cast<std::uint16_t*>(h_rows + static_cast<std::size_t>(entry) *
                                                                         A16Planes<G>::kHRowBytes);
 #pragma unroll

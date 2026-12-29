@@ -16,6 +16,8 @@
 #include "ops/linear/q8/q8_launch.h"
 #include "ops/linear/q8/q8_shapes.h"
 
+#include <cstdlib>
+
 namespace infernix::ops::detail {
 
 // The exact table: the fixed 8-K-warp family (capacity 8/16/32 rungs) through T = 32, then the
@@ -49,6 +51,29 @@ Q8Launch select_q8_n2560_k12800_fast(std::int32_t tokens) {
     if (tokens <= 16) return launch_q8_a16_sliced_r16_t16_w8_s2;
     if (tokens <= 32) return launch_q8_a16_sliced_r16_t32_w4_s2;
     return select_q8_n2560_k12800(tokens);
+}
+
+// Edge0-145B Latent MoE U_cat [2560, 14336]: same GB10 wide-K reduction geometry as [2560, 12800].
+Q8Launch select_q8_n2560_k14336(std::int32_t tokens) {
+    if (tokens <= 16) return select_q8_n2560_k14336_invariant(tokens);
+    if (tokens <= 32) return launch_q8_a16_sliced_r16_t32_w8_s1_m2;
+    if (tokens <= 48) return launch_q8_a16_sliced_r32_t48_w4_s1;
+    if (tokens <= 64) return launch_q8_a16_mma_r32_t32_k128_a1;
+    if (tokens <= 128) return launch_q8_a16_mma_r64x16_t128_k128_a2;
+    if (tokens <= 192) return launch_q8_a16_mma_r64x32_t96_k128_a1;
+    if (tokens <= 448) return launch_q8_a16_mma_r64_t128;
+    return launch_q8_a16_mma_r128x64_t128_k64_a1;
+}
+
+Q8Launch select_q8_n2560_k14336_fast(std::int32_t tokens) {
+    static const bool use_w16 = [] {
+        const char* env = std::getenv("INFERNIX_UCAT_W16");
+        return env != nullptr && env[0] == '1' && env[1] == '\0';
+    }();
+    if (tokens <= 1) return launch_q8_a16_simt_r1_t4_w8;
+    if (tokens <= 16) return use_w16 ? launch_q8_a16_sliced_r16_t16_w16_s1_m2 : launch_q8_a16_sliced_r16_t16_w8_s2;
+    if (tokens <= 32) return launch_q8_a16_sliced_r16_t32_w4_s2;
+    return select_q8_n2560_k14336(tokens);
 }
 
 } // namespace infernix::ops::detail

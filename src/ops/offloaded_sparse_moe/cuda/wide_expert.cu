@@ -619,8 +619,10 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
         // limbs and their gate/up CTA counts.
         o.has_nmma = registered_shape(shape) && a16_nmma_columns(columns) && !ring_call(shape, activation, wide_a16, columns);
         if (ring_call(shape, activation, wide_a16, columns) || o.has_nmma) { o.x_emax = take(t * sizeof(std::int32_t)); }
+        // Allocate x_limbs unconditionally for kA4Residual too so nvfp4_a8_wide_call can encode 8-bit x for
+        // narrow-tail prefill experts (avoiding slow exact gate_up_kernel_a16 fallback on narrow jobs).
+        o.x_limbs = take(t * x_row);
         if (o.has_nmma) {
-            o.x_limbs  = take(t * x_row);
             o.job_ctas = take(j * sizeof(std::uint32_t));
         }
         o.h_emax        = take(e * sizeof(std::int32_t));
@@ -655,25 +657,29 @@ constexpr int kEncodeWarps = 8;
 // Every token's x limbs and column exponent (W4A16 wide calls): one CTA per token, one 16-element
 // block per thread.
 template <class G>
-__global__ void __launch_bounds__(G::kHidden / 16)
+__global__ void __launch_bounds__(((G::kHidden / 16 + 31) / 32) * 32)
     encode_x_kernel(const std::uint16_t* __restrict__ x, const std::int32_t* __restrict__ pass_tiles, int passes,
                     std::uint8_t* __restrict__ limbs, std::int32_t* __restrict__ emax) {
     if (pass_tiles[passes] == 0) { return; }
-    constexpr int kThreads = G::kHidden / 16;
-    static_assert(kThreads % 32 == 0);
+    constexpr int kBlocks  = G::kHidden / 16;
+    constexpr int kThreads = ((kBlocks + 31) / 32) * 32;
     __shared__ unsigned keys[kThreads / 32];
     const int t = static_cast<int>(blockIdx.x), b = static_cast<int>(threadIdx.x);
-    const auto* source = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(t) * G::kHidden + 16 * b);
-    std::uint16_t v[16];
-    unpack16(source[0], source[1], v);
-    const unsigned key = __reduce_max_sync(0xFFFFFFFFU, a16_key(v));
+    std::uint16_t v[16] = {};
+    unsigned my_key     = 0;
+    if (b < kBlocks) {
+        const auto* source = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(t) * G::kHidden + 16 * b);
+        unpack16(source[0], source[1], v);
+        my_key = a16_key(v);
+    }
+    const unsigned key = __reduce_max_sync(0xFFFFFFFFU, my_key);
     if (b % 32 == 0) { keys[b / 32] = key; }
     __syncthreads();
     unsigned all = 0;
 #pragma unroll
     for (int w = 0; w < kThreads / 32; ++w) { all = max(all, keys[w]); }
     const int e = a16_emax(all);
-    store_a16_block(limbs + static_cast<std::size_t>(t) * A16Planes<G>::kXRowBytes, b, v, e);
+    if (b < kBlocks) { store_a16_block(limbs + static_cast<std::size_t>(t) * A16Planes<G>::kXRowBytes, b, v, e); }
     if (b == 0) { emax[t] = e; }
 }
 
@@ -829,24 +835,28 @@ __device__ __forceinline__ void store_terms(std::uint8_t* row, int b, int code_b
 
 // Every token's x row scale and pre-quantized x terms row: one CTA per token, register-cached in one pass.
 template <class G, int Terms>
-__global__ void __launch_bounds__(G::kHidden / 16)
+__global__ void __launch_bounds__(((G::kHidden / 16 + 31) / 32) * 32)
     x_row_scale_kernel(const std::uint16_t* __restrict__ x, const std::int32_t* __restrict__ pass_tiles, int passes,
                        float* __restrict__ row_scale, std::uint8_t* __restrict__ token_terms) {
     if (pass_tiles[passes] == 0) { return; }
     using P                = A4Planes<G>;
-    constexpr int kThreads = G::kHidden / 16;
-    static_assert(kThreads % 32 == 0);
+    constexpr int kBlocks  = G::kHidden / 16;
+    constexpr int kThreads = ((kBlocks + 31) / 32) * 32;
     __shared__ float maxima[kThreads / 32];
     const int t = static_cast<int>(blockIdx.x), b = static_cast<int>(threadIdx.x);
-    const auto* source = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(t) * G::kHidden + 16 * b);
-    const uint4 s0 = source[0], s1 = source[1];
-    std::uint16_t v[16];
-    unpack16(s0, s1, v);
+    uint4 s0 = make_uint4(0, 0, 0, 0), s1 = make_uint4(0, 0, 0, 0);
     float amax = 0.0F;
+    if (b < kBlocks) {
+        const auto* source = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(t) * G::kHidden + 16 * b);
+        s0                 = source[0];
+        s1                 = source[1];
+        std::uint16_t v[16];
+        unpack16(s0, s1, v);
 #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const float a = fabsf(canon::bf16_to_f32(v[j]));
-        amax          = a > amax || a != a ? a : amax; // NaN propagates (the row then has no terms)
+        for (int j = 0; j < 16; ++j) {
+            const float a = fabsf(canon::bf16_to_f32(v[j]));
+            amax          = a > amax || a != a ? a : amax; // NaN propagates (the row then has no terms)
+        }
     }
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -860,10 +870,12 @@ __global__ void __launch_bounds__(G::kHidden / 16)
     for (int w = 0; w < kThreads / 32; ++w) { all = maxima[w] > all || maxima[w] != maxima[w] ? maxima[w] : all; }
     const float rs = residual_row_scale(all);
     if (b == 0) { row_scale[t] = rs; }
-    TermBlock<Terms> q;
-    term_block_packed(s0, s1, rs, q);
-    store_terms(token_terms + static_cast<std::size_t>(t) * P::x_terms_row_bytes(Terms), b, P::kXCodeBytes,
-                P::kXRowBytes, q);
+    if (b < kBlocks) {
+        TermBlock<Terms> q;
+        term_block_packed(s0, s1, rs, q);
+        store_terms(token_terms + static_cast<std::size_t>(t) * P::x_terms_row_bytes(Terms), b, P::kXCodeBytes,
+                    P::kXRowBytes, q);
+    }
 }
 
 // Scatters each wide entry's pre-quantized token x terms row into the routed entry plane.
@@ -871,7 +883,8 @@ template <class G, int Terms>
 __global__ void __launch_bounds__(kQuantizeThreads)
     quantize_x_terms_kernel(const std::uint8_t* __restrict__ token_terms, int top_k, MoeDispatch dispatch,
                        const std::int32_t* __restrict__ tiles, const std::int32_t* __restrict__ pass_tiles, int passes,
-                       std::uint8_t* __restrict__ plane) {
+                       std::uint8_t* __restrict__ plane, const std::int32_t* __restrict__ latent_labels = nullptr,
+                       int latent_tokens = 0) {
     using P              = A4Planes<G>;
     constexpr int kRowB  = P::x_terms_row_bytes(Terms);
     static_assert(kRowB % sizeof(uint4) == 0);
@@ -882,12 +895,13 @@ __global__ void __launch_bounds__(kQuantizeThreads)
     const int total      = pass_tiles[passes];
     for (int tile = static_cast<int>(blockIdx.x); tile < total; tile += static_cast<int>(gridDim.x)) {
         const int job = tiles[2 * tile] & 0xFFFF, column = tiles[2 * tile + 1];
-        const int expert = dispatch.jobs[job];
-        const int first  = dispatch.offsets[expert] + column;
-        const int count  = min(kTileColumns, dispatch.offsets[expert + 1] - first);
+        const int expert     = dispatch.jobs[job];
+        const int first      = dispatch.offsets[expert] + column;
+        const int count      = min(kTileColumns, dispatch.offsets[expert + 1] - first);
+        const int latent_off = latent_labels != nullptr ? latent_labels[expert] * latent_tokens : 0;
         for (int i = warp; i < count; i += kWarps) {
             const int p      = first + i;
-            const int t      = entry_column(dispatch.entries[p], top_k, dispatch.shared_first);
+            const int t      = entry_column(dispatch.entries[p], top_k, dispatch.shared_first) + latent_off;
             const auto* src4 = reinterpret_cast<const uint4*>(token_terms + static_cast<std::size_t>(t) * kRowB);
             auto* dst4       = reinterpret_cast<uint4*>(plane + static_cast<std::size_t>(p) * kRowB);
 #pragma unroll
@@ -1015,7 +1029,7 @@ ExpertsWorkspace carve_experts_workspace(void* base, const ExpertShape& shape, s
     } else if (activation == ExpertActivation::kA16 && residual_terms(wide_a16).x != 0) {
         w.h_rows      = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
         w.x_emax      = o.has_ring || o.has_nmma ? reinterpret_cast<std::int32_t*>(p + o.x_emax) : nullptr;
-        w.x_limbs     = o.has_nmma ? reinterpret_cast<std::uint8_t*>(p + o.x_limbs) : nullptr;
+        w.x_limbs     = reinterpret_cast<std::uint8_t*>(p + o.x_limbs);
         w.job_ctas    = o.has_nmma ? reinterpret_cast<std::uint32_t*>(p + o.job_ctas) : nullptr;
         w.h_emax      = reinterpret_cast<std::int32_t*>(p + o.h_emax);
         w.x_terms_plane = reinterpret_cast<std::uint8_t*>(p + o.x_terms_plane);
@@ -1072,24 +1086,27 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
     call.top_k              = top_k;
     call.routing_weights    = source.routing_weights;
     call.fused_combine_bf16 = source.fused_combine_bf16;
-    const bool cpu = source.cpu.max_jobs > 0 && x.ne[1] <= source.cpu.max_columns;
+    call.latent_labels      = source.latent_labels;
+    call.latent_tokens      = source.latent_tokens;
+    const int cols          = source.latent_labels != nullptr ? source.latent_tokens : static_cast<int>(x.ne[1]);
+    const bool cpu          = source.cpu.max_jobs > 0 && cols <= source.cpu.max_columns;
     const bool resident_tail_skip = !cpu && (source.tail_skip_rank > 0 || source.draft_prune_threshold > 0.0F) &&
-                                    source.staging_slots == 0 && source.fetch.request == nullptr && x.ne[1] >= 2 &&
-                                    (x.ne[1] <= kMaxColumns ||
+                                    source.staging_slots == 0 && source.fetch.request == nullptr && cols >= 2 &&
+                                    (cols <= kMaxColumns ||
                                      (source.routing_weights != nullptr &&
                                       ((source.activation == ExpertActivation::kA4 && workspace.x_plane != nullptr) ||
                                        (source.activation == ExpertActivation::kA16 &&
                                         source.narrow_a16 == NarrowA16::kA4Residual))));
     const bool absorb_narrow_tail = false;
     const bool map_tokens = source.activation == ExpertActivation::kA4 && source.wide_a16 != WideA16::kLossless &&
-                            entries == static_cast<int>(x.ne[1]) * top_k && workspace.entry_map != nullptr;
+                            entries == cols * top_k && workspace.entry_map != nullptr;
     plan_kernel<<<1, kPlanThreads, 0, stream>>>(dispatch, source, top_k, max_jobs, pass_jobs, call.passes,
                                                 cpu ? workspace.cpu_flags : nullptr,
                                                 resident_tail_skip ? workspace.cpu_flags : nullptr, workspace.job_records,
                                                 workspace.tiles, workspace.pass_tiles, workspace.narrow_jobs,
                                                 workspace.pass_narrow, map_tokens ? workspace.entry_map : nullptr,
                                                 map_tokens ? entries * 2 : 0, absorb_narrow_tail,
-                                                a4_narrow_max_columns(source, static_cast<int>(x.ne[1])));
+                                                a4_narrow_max_columns(source, cols));
     check_launch("plan");
     if (source.activation == ExpertActivation::kA16 && source.wide_a16 == WideA16::kA8) {
         // W4A16 on 8-bit activations: every token's codes are already in the x region (moe_experts encodes them
@@ -1114,13 +1131,14 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
         call.h_row_scale   = workspace.h_row_scale;
         with_expert_geometry(source.shape, [&]<class G>() {
             const auto quantize_x = [&]<int Terms>() {
-                x_row_scale_kernel<G, Terms><<<x.ne[1], G::kHidden / 16, 0, stream>>>(
+                constexpr int kScaleThreads = ((G::kHidden / 16 + 31) / 32) * 32;
+                x_row_scale_kernel<G, Terms><<<x.ne[1], kScaleThreads, 0, stream>>>(
                     static_cast<const std::uint16_t*>(x.data), workspace.pass_tiles, call.passes, workspace.x_row_scale,
                     workspace.h_rows);
                 check_launch("x row scale");
                 quantize_x_terms_kernel<G, Terms><<<persistent_ctas() * 2, kQuantizeThreads, 0, stream>>>(
                     workspace.h_rows, top_k, dispatch, workspace.tiles, workspace.pass_tiles, call.passes,
-                    workspace.x_terms_plane);
+                    workspace.x_terms_plane, source.latent_labels, source.latent_tokens);
             };
             if (terms.x == 1) {
                 quantize_x.template operator()<1>();
@@ -1154,7 +1172,8 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
         call.h_emax  = workspace.h_emax;
         call.top_k   = top_k;
         with_expert_geometry(source.shape, [&]<class G>() {
-            encode_x_kernel<G><<<x.ne[1], G::kHidden / 16, 0, stream>>>(
+            constexpr int kEncodeThreads = ((G::kHidden / 16 + 31) / 32) * 32;
+            encode_x_kernel<G><<<x.ne[1], kEncodeThreads, 0, stream>>>(
                 static_cast<const std::uint16_t*>(x.data), workspace.pass_tiles, call.passes, workspace.x_limbs,
                 workspace.x_emax);
         });
@@ -1278,8 +1297,9 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
     if (call.a4_residual) {
         with_expert_geometry(call.shape, [&]<class G>() {
             const auto gate_up = [&]<int Terms>() {
-                const GateUpEpilogueResidual<G> epilogue{call.scales, call.dispatch.entries, call.x_row_scale, call.h_rows,
-                                                         call.top_k, call.dispatch.shared_first};
+                const GateUpEpilogueResidual<G> epilogue{call.scales,      call.dispatch.entries, call.x_row_scale,
+                                                         call.h_rows,      call.top_k,            call.dispatch.shared_first,
+                                                         call.latent_labels, call.latent_tokens};
                 if (wide_t64(call)) {
                     launch<Matrix::GateUp, WarpTile64<ScheduleResidual<Terms, G>>, G>(call, pass, epilogue, stream);
                 } else {
@@ -1333,13 +1353,16 @@ void run_pass(const Call& call, std::int32_t pass, cudaStream_t stream) {
             if (call.dispatch.shared_first != 0x7FFFFFFF) {
                 launch_a16<A16Matrix<G, Matrix::GateUp, true>>(
                     call, pass,
-                    SharedGateUpEpilogueA16<G>{call.scales, call.dispatch.entries, call.x_emax, call.h_rows,
-                                               call.top_k, call.dispatch.shared_first},
+                    SharedGateUpEpilogueA16<G>{call.scales,       call.dispatch.entries, call.x_emax,
+                                               call.h_rows,       call.top_k,            call.dispatch.shared_first,
+                                               call.latent_labels, call.latent_tokens},
                     stream);
             } else {
                 launch_a16<A16Matrix<G, Matrix::GateUp>>(
                     call, pass,
-                    GateUpEpilogueA16<G>{call.scales, call.dispatch.entries, call.x_emax, call.h_rows, call.top_k},
+                    GateUpEpilogueA16<G>{call.scales,        call.dispatch.entries, call.x_emax,
+                                         call.h_rows,        call.top_k,            call.latent_labels,
+                                         call.latent_tokens},
                     stream);
             }
             encode_h_kernel<G><<<persistent_ctas(), kEncodeWarps * 32, 0, stream>>>(

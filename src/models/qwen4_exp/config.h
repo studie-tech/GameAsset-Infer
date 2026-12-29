@@ -68,6 +68,10 @@ struct MoeConfig {
     std::uint32_t top_k               = 0;
     std::uint32_t intermediate        = 0;
     std::uint32_t shared_intermediate = 0;
+    // Latent MoE (e.g. Edge0-145B): when non-zero, routed experts operate at width `latent_dim`
+    // across `latent_groups` learned D/U projection groups (expert e belongs to latent_labels[e]).
+    std::uint32_t latent_dim          = 0;
+    std::uint32_t latent_groups       = 0;
     // The routed experts' arithmetic (parse_config): W4A16 when the banks carry no activation scales
     // (design §16.2.1), else W4A4 (§16.2); banks whose 4-bit activations are optional run W4A16
     // unless LoadOptions::expert_a4_activations asks for W4A4.
@@ -185,6 +189,9 @@ struct TextConfig {
     }
 
     [[nodiscard]] std::uint32_t residual_width() const noexcept { return hc.streams * hidden_size; }
+    [[nodiscard]] std::uint32_t expert_hidden() const noexcept {
+        return moe.latent_dim != 0 ? moe.latent_dim : hidden_size;
+    }
 };
 
 // A DFlash2 drafter (docs/maintainer/dflash.md) from a companion artifact (--draft-model): its own

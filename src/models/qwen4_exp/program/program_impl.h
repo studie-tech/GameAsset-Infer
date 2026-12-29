@@ -958,7 +958,7 @@ public:
         }
 
         // Staging slots for each layer call's misses (design 8.6), one expert record each.
-        const std::uint64_t shape[] = {c.moe.experts, c.hidden_size, c.moe.intermediate};
+        const std::uint64_t shape[] = {c.moe.experts, c.expert_hidden(), c.moe.intermediate};
         // The largest record (staging, stream-ring and RAM slots): the NVFP4 record's, or an exact
         // bank's largest per-layer record; and the expert cache's average frame (its sizing unit).
         d.record_stride = c.expert_frame_stride != 0
@@ -1068,6 +1068,12 @@ public:
     // or three terms) or ggml-bf16-prefill's (GGUF banks' BF16 stage-decode tiles; the exact layout), in the
     // Forward's order.
     static ops::offloaded_moe::WideA16 wide_a16(const ProgramOptions& o) noexcept {
+        static const bool prefer_prefill_a4r = [] {
+            const char* env = std::getenv("INFERNIX_PREFILL_A4_RESIDUAL");
+            return env != nullptr && env[0] == '1' && env[1] == '\0';
+        }();
+        if (prefer_prefill_a4r && o.fast_paths.expert_a4_terms == 3) { return ops::offloaded_moe::WideA16::kA4Residual3; }
+        if (prefer_prefill_a4r && o.fast_paths.expert_a4_terms == 2) { return ops::offloaded_moe::WideA16::kA4Residual; }
         if (o.fast_paths.a8_experts_wide) { return ops::offloaded_moe::WideA16::kA8; }
         if (o.fast_paths.expert_a4_terms == 3) { return ops::offloaded_moe::WideA16::kA4Residual3; }
         if (o.fast_paths.expert_a4_terms == 2) { return ops::offloaded_moe::WideA16::kA4Residual; }

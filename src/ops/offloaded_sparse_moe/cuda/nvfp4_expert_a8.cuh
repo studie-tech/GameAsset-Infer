@@ -36,15 +36,16 @@ static_assert(moe::nvfp4_a8::kGateUpPartials == 4 * kNvfp4A8Warps && moe::nvfp4_
 // The route's constants at geometry G.
 template <class G>
 struct Nvfp4A8Shape {
-    static constexpr int kXSlices = G::kHidden / 32;       // 80 or 96
-    static constexpr int kHSlices = G::kIntermediate / 32; // 20 or 32
-    static constexpr int kGateUpSteps = kXSlices / moe::nvfp4_a8::kGateUpPartials; // slices per gate/up partial
+    static constexpr int kXSlices = G::kHidden / 32;       // 56, 64, 80 or 96
+    static constexpr int kHSlices = G::kIntermediate / 32; // 16, 20 or 32
+    static constexpr int kGateUpSteps =
+        (kXSlices + moe::nvfp4_a8::kGateUpPartials - 1) / moe::nvfp4_a8::kGateUpPartials; // max slices per gate/up partial
     static constexpr int kDownSteps   = kHSlices / moe::nvfp4_a8::kDownPartials;   // slices per down partial
     static constexpr int kGateUpStageBytes = G::kGateUpBlocks * static_cast<int>(moe::kUnitBytes); // one row group
     static constexpr int kDownStageBytes   = kNvfp4A8Warps * G::kDownBlocks * static_cast<int>(moe::kUnitBytes);
     static constexpr int kXRowBytes        = moe::wide::a8_x_row_bytes(moe::kShapeOf<G>);
-    static_assert(kXSlices % moe::nvfp4_a8::kGateUpPartials == 0 && kHSlices % moe::nvfp4_a8::kDownPartials == 0,
-                  "every partial takes the same number of slices");
+    static_assert(kHSlices % moe::nvfp4_a8::kDownPartials == 0,
+                  "every down partial takes the same number of slices");
     static_assert(G::kGateUpRowGroups * 8 == G::kIntermediate && G::kDownRowGroups % kNvfp4A8Warps == 0,
                   "a gate/up CTA owns eight intermediates, a down CTA four whole row groups");
     static_assert(kXRowBytes == static_cast<int>(a8::column_words(G::kHidden, false)) * 4 && kXRowBytes % 16 == 0,
@@ -62,7 +63,8 @@ __host__ __device__ __forceinline__ bool nvfp4_a8_call(const MoeExpertSource& so
 // Whether a wider call stays on 8-bit activations (WideA16::kA8): its jobs of at most moe::kMaxColumns columns on
 // these kernels, its wider jobs on the wide route's 8-bit grouped GEMM (wide_expert_a8.cuh).
 __host__ __device__ __forceinline__ bool nvfp4_a8_wide_call(const MoeExpertSource& source, int columns) {
-    return source.narrow_a16 == moe::NarrowA16::kA8 && source.wide_a16 == moe::WideA16::kA8 &&
+    return source.narrow_a16 == moe::NarrowA16::kA8 &&
+           (source.wide_a16 == moe::WideA16::kA8 || source.wide_a16 == moe::WideA16::kA4Residual) &&
            source.activation == moe::ExpertActivation::kA16 && !ggml_bank(source) && columns > kA8MaxCallColumns;
 }
 
@@ -155,13 +157,15 @@ __global__ void __launch_bounds__(kNvfp4A8Threads, kNvfp4A8MinBlocks)
     // The down pass (a programmatic dependent in captured graphs) may launch once every CTA has its slice.
     pdl::trigger_dependents();
     __syncthreads();
+    const int latent_off = source.latent_labels != nullptr ? source.latent_labels[expert] * source.latent_tokens : 0;
     for (int pass = 0; pass < count; pass += C) {
         const int n = min(C, count - pass);
         const std::int32_t* xs[C];
 #pragma unroll
         for (int c = 0; c < C; ++c) {
             const int column =
-                c < n ? moe::wide::entry_column(dispatch.entries[first + pass + c], top_k, dispatch.shared_first) : 0;
+                c < n ? moe::wide::entry_column(dispatch.entries[first + pass + c], top_k, dispatch.shared_first) + latent_off
+                      : 0;
             xs[c] = reinterpret_cast<const std::int32_t*>(x_rows + static_cast<std::size_t>(column) * S::kXRowBytes);
         }
         float lo[C], hi[C];
@@ -169,6 +173,7 @@ __global__ void __launch_bounds__(kNvfp4A8Threads, kNvfp4A8MinBlocks)
         for (int c = 0; c < C; ++c) { lo[c] = hi[c] = 0.0F; }
         for (int k = 0; k < S::kGateUpSteps; ++k) { // the partial's slices in ascending order
             const int s              = part + moe::nvfp4_a8::kGateUpPartials * k;
+            if (s >= S::kXSlices) { break; }
             const std::uint8_t* unit = stage + static_cast<std::size_t>(2 * s) * moe::kUnitBytes;
             const Nvfp4A8Rows b0 = nvfp4_a8_rows(unit, i), b1 = nvfp4_a8_rows(unit + moe::kUnitBytes, i);
 #pragma unroll

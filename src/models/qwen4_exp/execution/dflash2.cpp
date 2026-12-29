@@ -194,12 +194,17 @@ void DFlash2::head_candidates(const Tensor& hidden, Tensor& ids, Tensor& scores)
         ops::proposal_remap_token_ids(flat, static_cast<const std::int32_t*>(head.token_ids.data), rows, s);
         return;
     }
-    if (head_ != ProposalHead::Optimized && parameters_.output_head_tiered && parameters_.output_head_tiered->valid() &&
-        columns <= ops::kScreenedHeadMaxColumns) {
+    if (head_ != ProposalHead::Optimized && parameters_.output_head_tiered && parameters_.output_head_tiered->valid()) {
         const Weight empty_q8{};
         const Weight& q8_w   = parameters_.output_head_q8 ? parameters_.output_head_q8->weight : empty_q8;
         const Tensor& bf16_w = parameters_.output_head_q8 ? Tensor{} : parameters_.output_head;
-        ops::tiered_lm_head_topk(hidden, bf16_w, q8_w, *parameters_.output_head_tiered, ids, scores, work_, s);
+        for (std::int32_t c0 = 0; c0 < columns; c0 += ops::kScreenedHeadMaxColumns) {
+            const std::int32_t chunk = std::min(ops::kScreenedHeadMaxColumns, columns - c0);
+            Tensor h_slice           = hidden.slice(1, c0, chunk);
+            Tensor id_slice          = ids.slice(1, c0, chunk);
+            Tensor sc_slice          = scores.slice(1, c0, chunk);
+            ops::tiered_lm_head_topk(h_slice, bf16_w, q8_w, *parameters_.output_head_tiered, id_slice, sc_slice, work_, s);
+        }
         return;
     }
     if (config_.fused_head) {

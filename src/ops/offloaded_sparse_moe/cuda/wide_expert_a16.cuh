@@ -191,10 +191,13 @@ __global__ __launch_bounds__(ScheduleA16::kThreads, ScheduleA16::kMinBlocksPerSm
                     int row;
                     if constexpr (!Shape::kTokenRows) {
                         row = first + c;
-                    } else if constexpr (a16_shared_jobs<Shape>()) {
-                        row = entry_column(call.dispatch.entries[first + c], call.top_k, call.dispatch.shared_first);
                     } else {
-                        row = call.dispatch.entries[first + c] / call.top_k;
+                        if constexpr (a16_shared_jobs<Shape>()) {
+                            row = entry_column(call.dispatch.entries[first + c], call.top_k, call.dispatch.shared_first);
+                        } else {
+                            row = call.dispatch.entries[first + c] / call.top_k;
+                        }
+                        if (call.latent_labels != nullptr) { row += call.latent_labels[expert] * call.latent_tokens; }
                     }
                     rows[i] = (Shape::kTokenRows ? call.x_limbs : call.h_rows) + static_cast<std::size_t>(row) * kRowBytes;
                 }
@@ -364,9 +367,13 @@ struct GateUpEpilogueA16 {
     const std::int32_t* x_emax; // per token
     std::uint8_t* h_rows;
     int top_k;
+    const std::int32_t* latent_labels = nullptr;
+    int latent_tokens                 = 0;
 
     __device__ __forceinline__ void operator()(SumsA16& sums, const TileContext& ctx) const {
-        gate_up_a16_finish<G>(sums, ctx, scales, x_emax, h_rows, [this](int entry) { return entries[entry] / top_k; });
+        const int latent_off = latent_labels != nullptr ? latent_labels[ctx.expert] * latent_tokens : 0;
+        gate_up_a16_finish<G>(sums, ctx, scales, x_emax, h_rows,
+                              [this, latent_off](int entry) { return entries[entry] / top_k + latent_off; });
     }
 };
 
@@ -379,10 +386,14 @@ struct SharedGateUpEpilogueA16 {
     std::uint8_t* h_rows;
     int top_k;
     int shared_first;
+    const std::int32_t* latent_labels = nullptr;
+    int latent_tokens                 = 0;
 
     __device__ __forceinline__ void operator()(SumsA16& sums, const TileContext& ctx) const {
-        gate_up_a16_finish<G>(sums, ctx, scales, x_emax, h_rows,
-                              [this](int entry) { return entry_column(entries[entry], top_k, shared_first); });
+        const int latent_off = latent_labels != nullptr ? latent_labels[ctx.expert] * latent_tokens : 0;
+        gate_up_a16_finish<G>(sums, ctx, scales, x_emax, h_rows, [this, latent_off](int entry) {
+            return entry_column(entries[entry], top_k, shared_first) + latent_off;
+        });
     }
 };
 

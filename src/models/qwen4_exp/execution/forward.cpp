@@ -385,16 +385,28 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
     // A gated call's copy-ahead guess (its routing and dispatch; gated calls are at most the CPU channel's width).
     const std::size_t g = std::min<std::size_t>(t, ops::offloaded_moe::kMaxCpuCallColumns);
     bytes += k * g * 8 + g * 4 + ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * g));
-    bytes += h * k * t * bf + ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)}, dim(c.moe.experts), dim(k * t), std::max(columns, 1),
-                                                               expert_activation(c), wide_a16);
+    const std::size_t eh = c.expert_hidden();
+    const std::int32_t expert_cols =
+        c.moe.latent_dim != 0 ? std::max(columns, 1) * dim(c.moe.latent_groups) : std::max(columns, 1);
+    bytes += eh * k * t * bf +
+             ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(eh), dim(c.moe.intermediate)},
+                                              dim(c.moe.experts), dim(k * t), expert_cols, expert_activation(c),
+                                              wide_a16);
+    if (c.moe.latent_dim != 0) {
+        const std::size_t gl = std::size_t(c.moe.latent_groups) * c.moe.latent_dim;
+        bytes += gl * t * bf * 3 + h * t * bf; // xl_col, xl_slab, z_lat, routed_out
+        bytes += 44ULL << 20;                  // q8_a8 [2560, 14336] batch scratch + side-stream shared_work
+    }
     bytes += 2 * std::size_t(c.moe.shared_intermediate) * t * bf * 3;
     // Linear and GDN scratch (chunked recurrence), plus alignment slack per allocation.
     bytes += ops::gated_delta_net_workspace_capacity_bytes(dim(c.gdn.key_heads), dim(c.gdn.value_heads), 1,
                                                            std::max(columns, 1));
-    // A GGUF import's projections encode their input columns (K up to the GDN/QSA value width).
+    // A GGUF import's projections encode their input columns (K up to the GDN/QSA value width or latent width).
     if (c.ggml_weights) {
-        const std::int32_t k = dim(std::max<std::size_t>({h, std::size_t(c.gdn.value_width()), std::size_t(c.attention.query_width())}));
-        bytes += ops::ggml_linear_workspace_bytes(k, std::max(columns, 1));
+        const std::size_t gl = std::size_t(c.moe.latent_groups) * c.moe.latent_dim;
+        const std::int32_t k_max =
+            dim(std::max<std::size_t>({h, std::size_t(c.gdn.value_width()), std::size_t(c.attention.query_width()), gl}));
+        bytes += ops::ggml_linear_workspace_bytes(k_max, std::max(columns, 1));
     }
     bytes += 64ULL << 20;
     return bytes;
@@ -786,11 +798,22 @@ std::size_t Forward::moe_workspace_bytes(const TextConfig& c, std::int32_t colum
     const std::size_t h = c.hidden_size, k = c.moe.top_k;
     std::size_t bytes = (c.moe.experts + 1) * t * 4 + k * t * 8 + t * 4; // router logits, routing
     bytes += ops::moe_dispatch_bytes(dim(c.moe.experts), dim(k * t));
-    bytes += h * k * t * 2 + ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(c.hidden_size), dim(c.moe.intermediate)}, dim(c.moe.experts), dim(k * t), std::max(columns, 1),
-                                                             expert_activation(c), wide_a16);
+    const std::size_t eh = c.expert_hidden();
+    const std::int32_t expert_cols =
+        c.moe.latent_dim != 0 ? std::max(columns, 1) * dim(c.moe.latent_groups) : std::max(columns, 1);
+    bytes += eh * k * t * 2 +
+             ops::moe_experts_workspace_bytes(ops::offloaded_moe::ExpertShape{dim(eh), dim(c.moe.intermediate)},
+                                              dim(c.moe.experts), dim(k * t), expert_cols, expert_activation(c),
+                                              wide_a16);
+    if (c.moe.latent_dim != 0) {
+        const std::size_t gl = std::size_t(c.moe.latent_groups) * c.moe.latent_dim;
+        bytes += gl * t * 2 * 3 + h * t * 2;
+        bytes += 44ULL << 20; // q8_a8 [2560, 14336] batch scratch + side-stream shared_work
+    }
     bytes += 2 * std::size_t(c.moe.shared_intermediate) * t * 2 * 3 + h * t * 2 * 2; // shared expert, y
-    if (c.ggml_weights) { // the shared expert's projections encode their inputs
-        bytes += ops::ggml_linear_workspace_bytes(dim(h), std::max(columns, 1)) +
+    if (c.ggml_weights) { // the shared expert's and latent projections encode their inputs
+        const std::size_t gl = std::size_t(c.moe.latent_groups) * c.moe.latent_dim;
+        bytes += ops::ggml_linear_workspace_bytes(dim(std::max(h, gl)), std::max(columns, 1)) +
                  ops::ggml_linear_workspace_bytes(dim(c.moe.shared_intermediate), std::max(columns, 1));
     }
     return bytes + (16ULL << 20); // alignment slack
@@ -1116,7 +1139,7 @@ Tensor Forward::gdn(const GdnParameters& p, const Tensor& x, std::uint32_t index
     // from the FP32 projection rather than its BF16 rounding. Verification and prefill stay composed.
     const bool decode     = batch.verify == nullptr && batch.width <= 1;
     const bool fused_conv =
-        fast_.gdn_conv_fused && decode &&
+        fast_.gdn_conv_fused && decode && T <= 8 &&
         ((H == 2560 && C + VW == 16384 &&
           (p.projection.weight.qtype == QType::Q8_G32_FP16 || p.projection.weight.qtype == QType::NVFP4 ||
            is_mxfp6(p.projection.weight.qtype))) ||
@@ -1648,8 +1671,16 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     // route waits until the experts' source is known, so its kernel also plans the CPU-served misses.
     const bool streamed_chunk = eager_chunk_ && batch != nullptr && batch->stream && experts_.stream != nullptr &&
                                 experts_.stream->active();
-    const bool route_plans = route_tap == nullptr && !streamed_chunk;
+    const bool is_latent   = m.latent_dim != 0;
+    const std::int32_t H_e = dim(config_.expert_hidden());
+    const std::int32_t G_l = dim(m.latent_groups);
+    const std::int32_t x_cols = is_latent ? T * G_l : T;
+    const bool route_plans = !is_latent && route_tap == nullptr && !streamed_chunk;
     ops::MoeExpertSource source = expert_source(p, layer);
+    if (is_latent) {
+        source.latent_labels = static_cast<const std::int32_t*>(p.latent_labels.data);
+        source.latent_tokens = T;
+    }
     // --expert-tail-skip acts in generation rounds only; prefill, forced and scored tokens stay exact.
     if (batch != nullptr && batch->decode_round) {
         source.tail_skip_rank = experts_.tail_skip_rank;
@@ -1767,7 +1798,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
             ++i;
         }
     }
-    Tensor outputs = work_.alloc(DType::BF16, {H, K * T});
+    Tensor outputs = work_.alloc(DType::BF16, {H_e, K * T});
     const std::int32_t max_jobs = std::min(E, K * T);
     // --a8-activations' wide route (GGUF and NVFP4 W4A16 banks, beside their 8-bit narrow route) takes a call of
     // more than 128 columns first. The A4 residual routes exist for NVFP4 W4A16 banks only; their layouts carry no
@@ -1777,7 +1808,14 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
                            source.ggml.gate_up_format != QType::FP8_E4M3FN_B128;
     const bool nvfp4_a16 = source.activation == ops::offloaded_moe::ExpertActivation::kA16 &&
                            source.ggml.gate_up_format == QType::NVFP4_MUL;
-    source.wide_a16 = fast_.a8_experts_wide && (ggml_bank || nvfp4_a16) ? ops::offloaded_moe::WideA16::kA8
+    static const bool prefer_prefill_a4r = [] {
+        const char* env = std::getenv("INFERNIX_PREFILL_A4_RESIDUAL");
+        return env != nullptr && env[0] == '1' && env[1] == '\0';
+    }();
+    source.wide_a16 = prefer_prefill_a4r && fast_.expert_a4_terms != 0 && source.ggml.gate_up_format == QType::NVFP4_MUL
+                          ? (fast_.expert_a4_terms == 3 ? ops::offloaded_moe::WideA16::kA4Residual3
+                                                        : ops::offloaded_moe::WideA16::kA4Residual)
+                      : fast_.a8_experts_wide && (ggml_bank || nvfp4_a16) ? ops::offloaded_moe::WideA16::kA8
                       : fast_.expert_a4_terms != 0 && source.ggml.gate_up_format == QType::NVFP4_MUL
                           ? (fast_.expert_a4_terms == 3 ? ops::offloaded_moe::WideA16::kA4Residual3
                                                         : ops::offloaded_moe::WideA16::kA4Residual)
@@ -1789,7 +1827,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     source.narrow_a16 = nvfp4_a16 && fast_.expert_a4_narrow ? ops::offloaded_moe::NarrowA16::kA4Residual
                         : nvfp4_a16 && fast_.a8_experts ? ops::offloaded_moe::NarrowA16::kA8
                                                         : ops::offloaded_moe::NarrowA16::kExact;
-    const DeviceSpan expert_ws  = work_.alloc_bytes(ops::moe_experts_workspace_bytes(source.shape, max_jobs, K * T, T, source.activation,
+    const DeviceSpan expert_ws  = work_.alloc_bytes(ops::moe_experts_workspace_bytes(source.shape, max_jobs, K * T, x_cols, source.activation,
                                                                                  source.wide_a16));
     const std::int32_t I = dim(m.shared_intermediate);
     Tensor product = work_.alloc(DType::BF16, {I, T});
@@ -1804,7 +1842,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     // the route (it followed the route on the call's critical path, ~3 us a layer); a call without one (an NVFP4
     // W4A16 bank) forks nothing: the empty fork and join alone cost Dense8 MTP decode 1.4 %. 16K decode, 3 runs each
     // (2026-10-29): IQ3_S 265.5 -> 267.7 tok/s with the fork, Dense8 243.9 either way.
-    const bool early = side && ops::moe_experts_prepares(x, source, max_jobs, expert_ws.data, outputs);
+    const bool early = !is_latent && side && ops::moe_experts_prepares(x, source, max_jobs, expert_ws.data, outputs);
     if (early) {
         CUDA_CHECK(cudaEventRecord(experts_.shared_events[2], s));
         CUDA_CHECK(cudaStreamWaitEvent(experts_.shared_stream, experts_.shared_events[2], 0));
@@ -1923,7 +1961,7 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
         fast_.expert_a4_omma_narrow && source.activation == ops::offloaded_moe::ExpertActivation::kA4 &&
         source.omma_narrow;
     const bool fused_combine =
-        T > 8 && inject != nullptr &&
+        !is_latent && T > 8 && inject != nullptr &&
         (a4_fused_ok || a4r_fused_ok) &&
         (source.shape == ops::offloaded_moe::kQwen4_35BShape || source.shape == ops::offloaded_moe::kFlashNextShape) &&
         source.staging_slots == 0 && source.fetch.request == nullptr && source.cpu.max_jobs == 0 &&
@@ -1931,6 +1969,53 @@ Tensor Forward::moe(const MoeParameters& p, const Tensor& x, std::uint32_t layer
     if (fused_combine) {
         source.routing_weights    = static_cast<float*>(routing.weights.data);
         source.fused_combine_bf16 = outputs.data;
+    }
+    Tensor routed_out;
+    if (is_latent) {
+        // Latent MoE: x [H, T] -> D_cat [G*H_e, T] -> slab [H_e, T*G] -> NVFP4 experts [H_e, K*T]
+        // -> group-summed [G*H_e, T] -> U_cat [H, T]. Pre-allocate all tensors and a dedicated
+        // non-overlapping sub-arena for `shared_s` so the shared expert runs concurrently with
+        // D_cat + routed experts + U_cat without mutating `work_` concurrently.
+        Tensor xl_col  = work_.alloc(DType::BF16, {G_l * H_e, T});
+        Tensor xl_slab = T == 1 ? Tensor(xl_col.data, DType::BF16, {H_e, G_l})
+                                : work_.alloc(DType::BF16, {H_e, T * G_l});
+        Tensor z_lat   = work_.alloc(DType::BF16, {G_l * H_e, T});
+        routed_out     = work_.alloc(DType::BF16, {H, T});
+        if (side) {
+            const std::size_t shared_ws_bytes =
+                (static_cast<std::size_t>(std::max(H, 2 * I)) * static_cast<std::size_t>(T) * 4U) + (2ULL << 20);
+            WorkspaceArena shared_work(work_.alloc_bytes(shared_ws_bytes));
+            scan_input(x, layer, ActivationScan::Site::SharedInput);
+            shared_swiglu(x, p.shared_gate_up, product, shared_work, shared_s, dense_routes());
+            scan_input(product, layer, ActivationScan::Site::SharedDown);
+            project(product, p.shared_down, shared, shared_work, shared_s, dense_routes());
+        }
+        project(x, *p.latent_down, xl_col, work_, s, dense_routes());
+        if (T > 1) { ops::latent_pack_slabs(xl_col, G_l, xl_slab, s); }
+        ops::moe_experts(xl_slab, dispatch, source, K, max_jobs, expert_ws.data, outputs, s, /*wait_for_cpu=*/false,
+                         /*cpu_planned=*/false, /*x_prepared=*/false);
+        ops::latent_group_combine(outputs, routing, static_cast<const std::int32_t*>(p.latent_labels.data), G_l, z_lat,
+                                  s);
+        project(z_lat, *p.latent_up, routed_out, work_, s, dense_routes());
+        if (streaming != nullptr && batch->release_stream) { streaming->after_experts(layer, s); }
+        if (!side) {
+            scan_input(x, layer, ActivationScan::Site::SharedInput);
+            shared_swiglu(x, p.shared_gate_up, product, work_, shared_s, dense_routes());
+            scan_input(product, layer, ActivationScan::Site::SharedDown);
+            project(product, p.shared_down, shared, work_, shared_s, dense_routes());
+        }
+        ops::moe_experts_cpu_wait(xl_slab, dispatch, source, max_jobs, expert_ws.data, outputs, s);
+        if (side) {
+            CUDA_CHECK(cudaEventRecord(experts_.shared_events[1], shared_s));
+            CUDA_CHECK(cudaStreamWaitEvent(s, experts_.shared_events[1], 0));
+        }
+        if (inject != nullptr) {
+            ops::moe_combine_inject(routed_out, routing, shared, *inject, *residual, s, stream_mean,
+                                    stream_mean_first_column, next_norm_weight, next_norm_out, config_.rms_norm_eps,
+                                    residual_fp8_scale);
+            return Tensor{};
+        }
+        throw std::invalid_argument("Qwen4Exp Latent MoE: non-inject moe_outputs tap is not supported");
     }
     ops::moe_experts(x, dispatch, source, K, max_jobs, expert_ws.data, outputs, s, /*wait_for_cpu=*/false, planned,
                      /*x_prepared=*/early);
