@@ -136,6 +136,8 @@ def main() -> int:
     ap.add_argument("--eval-every", type=int, default=100)
     ap.add_argument("--save-every-min", type=float, default=15.0, help="Eviction-safe periodic checkpoint save interval (minutes)")
     ap.add_argument("--no-a4", action="store_true")
+    ap.add_argument("--restore-dense-from", type=Path, default=None, help="Restore clean BF16 dense+router+fmix weights from this dir while keeping NVFP4 experts from --init-dir")
+    ap.add_argument("--router-lr-scale", type=float, default=0.5, help="LR multiplier for router weights (0.0 freezes router)")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -198,6 +200,42 @@ def main() -> int:
         )
         for l in range(n_layers)
     ])
+
+    if args.restore_dense_from is not None and args.restore_dense_from.is_dir():
+        print(f"[b300-qat] Restoring clean BF16 dense + router + fmix weights from {args.restore_dense_from}...", flush=True)
+        bf_reader = teacher.reader if (teacher is not None and args.restore_dense_from.resolve() == args.bf16_dir.resolve()) else ShardedSafetensorsReader(args.restore_dense_from)
+        with torch.no_grad():
+            fmix_down.copy_(bf_reader.text("hyper_connection_mixer.input_mix_weight_down.weight", device=device, dtype=torch.bfloat16))
+            fmix_up.copy_(bf_reader.text("hyper_connection_mixer.input_mix_weight_up.weight", device=device, dtype=torch.bfloat16))
+            for l, lay in enumerate(layers):
+                p = f"layers.{l}."
+                if lay.has_ple:
+                    lay.ple_key_proj.copy_(bf_reader.text(p + "ple.key_proj.weight", device=device, dtype=torch.bfloat16))
+                    lay.ple_value_proj.copy_(bf_reader.text(p + "ple.value_proj.weight", device=device, dtype=torch.bfloat16))
+                lay.ahc_down.copy_(bf_reader.text(p + "attn_hyper_connection.input_mix_weight_down.weight", device=device, dtype=torch.bfloat16))
+                lay.ahc_up.copy_(bf_reader.text(p + "attn_hyper_connection.input_mix_weight_up.weight", device=device, dtype=torch.bfloat16))
+                lay.ahc_inject.copy_(bf_reader.text(p + "attn_hyper_connection.block_inject_weight.weight", device=device, dtype=torch.bfloat16))
+                if lay.layer_type == "linear":
+                    lay.gdn_qkv.copy_(bf_reader.text(p + "linear_attn.in_proj_qkv.weight", device=device, dtype=torch.bfloat16))
+                    lay.gdn_z.copy_(bf_reader.text(p + "linear_attn.in_proj_z.weight", device=device, dtype=torch.bfloat16))
+                    lay.gdn_out.copy_(bf_reader.text(p + "linear_attn.out_proj.weight", device=device, dtype=torch.bfloat16))
+                else:
+                    lay.qsa_q.copy_(bf_reader.text(p + "self_attn.q_proj.weight", device=device, dtype=torch.bfloat16))
+                    lay.qsa_k.copy_(bf_reader.text(p + "self_attn.k_proj.weight", device=device, dtype=torch.bfloat16))
+                    lay.qsa_v.copy_(bf_reader.text(p + "self_attn.v_proj.weight", device=device, dtype=torch.bfloat16))
+                    lay.qsa_o.copy_(bf_reader.text(p + "self_attn.o_proj.weight", device=device, dtype=torch.bfloat16))
+                lay.mhc_down.copy_(bf_reader.text(p + "mlp_hyper_connection.input_mix_weight_down.weight", device=device, dtype=torch.bfloat16))
+                lay.mhc_up.copy_(bf_reader.text(p + "mlp_hyper_connection.input_mix_weight_up.weight", device=device, dtype=torch.bfloat16))
+                lay.mhc_inject.copy_(bf_reader.text(p + "mlp_hyper_connection.block_inject_weight.weight", device=device, dtype=torch.bfloat16))
+                bf_router = bf_reader.text(p + "mlp.gate.weight", device=device, dtype=torch.float32)
+                if bf_router.shape == lay.router.shape:
+                    lay.router.copy_(bf_router)
+                lay.shared_gate_score.copy_(bf_reader.text(p + "mlp.shared_expert_gate.weight", device=device, dtype=torch.bfloat16))
+                lay.shared_gate.copy_(bf_reader.text(p + "mlp.shared_expert.gate_proj.weight", device=device, dtype=torch.bfloat16))
+                lay.shared_up.copy_(bf_reader.text(p + "mlp.shared_expert.up_proj.weight", device=device, dtype=torch.bfloat16))
+                lay.shared_down.copy_(bf_reader.text(p + "mlp.shared_expert.down_proj.weight", device=device, dtype=torch.bfloat16))
+        print("[b300-qat] Clean BF16 dense+router restored (NVFP4 experts preserved)!", flush=True)
+
     print(f"[b300-qat] Student loaded! Total GPU VRAM allocated: {torch.cuda.memory_allocated()/1e9:.2f} GiB", flush=True)
 
     lora_params, router_params, dense_params = [], [], [fmix_down, fmix_up]
@@ -217,7 +255,12 @@ def main() -> int:
     if lora_params:
         param_groups.append({"params": lora_params, "lr": args.lr})
     if router_params:
-        param_groups.append({"params": router_params, "lr": args.lr * 0.5})
+        if args.router_lr_scale <= 0.0:
+            for p in router_params:
+                p.requires_grad_(False)
+            router_params = []
+        else:
+            param_groups.append({"params": router_params, "lr": args.lr * args.router_lr_scale})
     if dense_params:
         param_groups.append({"params": dense_params, "lr": args.lr * 0.25})
     optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), weight_decay=0.0, fused=True)

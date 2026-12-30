@@ -170,11 +170,28 @@ class DFlash2DraftQAT(nn.Module):
                             int(dc.get("conv_group_size", 16)), self.eps)
             for i in range(self.L)
         ])
-        # Preserve candidate_selector tensors verbatim as non-trainable buffers (untouched by AdamW weight decay!)
-        self.register_buffer("sel_hidden", sd["candidate_selector.hidden_projection.weight"].to(torch.bfloat16))
+        # Keep codebooks frozen while allowing `sel_hidden` to co-adapt gently with `h_tail`!
+        self.sel_hidden = nn.Parameter(sd["candidate_selector.hidden_projection.weight"].to(torch.bfloat16))
         self.register_buffer("sel_pred_cb", sd["candidate_selector.predecessor_codebook"].to(torch.bfloat16))
         self.register_buffer("sel_succ_cb", sd["candidate_selector.successor_codebook"].to(torch.bfloat16))
         self.to(device)
+
+    def selector_edges(
+        self,
+        h_tail: torch.Tensor,         # [B, K, H]
+        unary_cands: torch.Tensor,    # [B, K, C] float32 unary logits for candidate ids
+        prev_ids: torch.Tensor,       # [B, K] int64 predecessor token ids
+        cand_ids: torch.Tensor,       # [B, K, C] int64 candidate token ids
+    ) -> torch.Tensor:
+        """Exact differentiable port of `candidate_selector_path.cu`:
+        edge[c] = unary[c] + <sel_hidden(h_tail), pred_cb[prev] * succ_cb[cand[c]]>.
+        """
+        proj = F.linear(h_tail.to(self.sel_hidden.dtype), self.sel_hidden).float()  # [B, K, R]
+        pred = self.sel_pred_cb[prev_ids].float()                                   # [B, K, R]
+        prod = proj * pred                                                          # [B, K, R]
+        succ = self.sel_succ_cb[cand_ids].float()                                   # [B, K, C, R]
+        corr = (prod.unsqueeze(2) * succ).sum(dim=-1)                               # [B, K, C]
+        return unary_cands + corr
 
     def forward_blocks(
         self,
@@ -187,7 +204,7 @@ class DFlash2DraftQAT(nn.Module):
     ) -> torch.Tensor:
         """Returns draft final hidden states for the K = W-1 masked positions: [B, W-1, H]."""
         B = anchor_ids.shape[0]
-        W = self.block_size
+        W = int(blk_pos.shape[0])
         wfc = w4_ste(self.fc) if nvfp4_qat else self.fc
         ctx_h = rmsnorm_plain(F.linear(ctx_feats, wfc), self.hidden_norm, self.eps)
 

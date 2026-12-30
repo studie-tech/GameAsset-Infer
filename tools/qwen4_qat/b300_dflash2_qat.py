@@ -109,6 +109,8 @@ def main() -> int:
     ap.add_argument("--warmup-steps", type=int, default=100)
     ap.add_argument("--anchor-l2", type=float, default=2e-4, help="Anchor L2 penalty toward stock DFlash2 (prevents OOD drift!)")
     ap.add_argument("--gamma", type=float, default=0.88)
+    ap.add_argument("--block-sizes", type=str, default="8,16", help="Comma-separated block widths W to train (e.g. 8,16 for 7- and 15-draft runtime!)")
+    ap.add_argument("--selector-loss-weight", type=float, default=0.5, help="Weight on exact trilinear candidate_selector conditional KL loss")
     ap.add_argument("--eval-every", type=int, default=200)
     ap.add_argument("--dense-ste-json", type=Path, default=None)
     ap.add_argument("--dense-ste-tier", type=str, default="plus_400MB")
@@ -120,6 +122,8 @@ def main() -> int:
     torch.backends.cuda.enable_cudnn_sdp(False)
     device = torch.device("cuda")
     drafter = DFlash2DraftQAT(args.dflash2_base, device)
+    block_sizes = [int(x) for x in args.block_sizes.split(",") if x.strip()]
+    W_max = max(block_sizes)
     W = drafter.block_size
     K = W - 1
 
@@ -156,8 +160,12 @@ def main() -> int:
         return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
-    pos_weights = torch.tensor([args.gamma ** k for k in range(K)], dtype=torch.float32, device=device)
-    pos_weights = pos_weights / pos_weights.sum()
+    pos_weights_by_k: dict[int, torch.Tensor] = {}
+    for wb in set(block_sizes + [W, 16]):
+        kb = wb - 1
+        pw = torch.tensor([args.gamma ** k for k in range(kb)], dtype=torch.float32, device=device)
+        pos_weights_by_k[kb] = pw / pw.sum()
+    pos_weights = pos_weights_by_k[K]
 
     n_val = min(32, max(6, N_seqs // 20))
     n_train = N_seqs - n_val
@@ -181,35 +189,58 @@ def main() -> int:
     def eval_val(tag: str) -> tuple[float, float, list[float]]:
         drafter.eval()
         kls = []
-        match_by_k = torch.zeros(K, device=device)
+        W_ev = max(W, 16) if 16 in block_sizes else W
+        K_ev = W_ev - 1
+        pw_ev = pos_weights_by_k[K_ev]
+        match_by_k = torch.zeros(K_ev, device=device)
+        sel_match_by_k = torch.zeros(K_ev, device=device)
         cnt = 0
         for si in range(len(val_ids_cpu)):
-            for anchor in range(64, T - W - 1, 96):
+            for anchor in range(64, T - W_ev - 1, 96):
                 ctx_f = val_feats[si : si + 1, :anchor].to(device)
                 ctx_p = torch.arange(anchor, device=device)
                 anc_id = val_ids_cpu[si : si + 1, anchor : anchor + 1].to(device)
-                blk_p = torch.arange(anchor, anchor + W, device=device)
+                blk_p = torch.arange(anchor, anchor + W_ev, device=device)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                     h_tail = drafter.forward_blocks(ctx_f, ctx_p, anc_id, blk_p, target.embed_w, nvfp4_qat=True)
                     logits = F.linear(h_tail.squeeze(0), target.lm_head).float()
                 logp_d = F.log_softmax(logits, dim=-1)
-                ti = val_ti[si, anchor : anchor + K].to(device)
-                tlp = val_tlp[si, anchor : anchor + K].to(device)
+                ti = val_ti[si, anchor : anchor + K_ev].to(device)
+                tlp = val_tlp[si, anchor : anchor + K_ev].to(device)
                 tp = tlp.exp()
                 tp = tp / tp.sum(-1, keepdim=True).clamp_min(1e-8)
                 kl_k = (tp * (tlp - logp_d.gather(-1, ti))).sum(-1)
-                kls.append(float((kl_k * pos_weights).sum().item()))
+                kls.append(float((kl_k * pw_ev).sum().item()))
                 match_by_k += (logits.argmax(dim=-1) == ti[:, 0]).float()
+                # Exact runtime candidate_selector greedy walk over top-16 unary candidates!
+                u_val, u_idx = torch.topk(logits, k=16, dim=-1)  # [K_ev, 16]
+                prev_tok = anc_id[0, 0]
+                for k_i in range(K_ev):
+                    e_i = drafter.selector_edges(
+                        h_tail[:, k_i : k_i + 1, :],
+                        u_val[k_i : k_i + 1].unsqueeze(0),
+                        prev_tok.view(1, 1),
+                        u_idx[k_i : k_i + 1].unsqueeze(0),
+                    )[0, 0]
+                    pick = u_idx[k_i, e_i.argmax()]
+                    if pick == ti[k_i, 0]:
+                        sel_match_by_k[k_i] += 1.0
+                    prev_tok = pick
                 cnt += 1
         acc_k = (match_by_k / max(1, cnt)).cpu().tolist()
+        sel_k = (sel_match_by_k / max(1, cnt)).cpu().tolist()
         exp_acc, prod = 1.0, 1.0
-        for p_j in acc_k:
+        for p_j in sel_k:
             prod *= p_j
             exp_acc += prod
         m_kl = sum(kls) / max(1, len(kls))
-        print(f"[b300-df2][VAL {tag}] NVFP4-KL={m_kl:.4f} | E[L_acc]={exp_acc:.3f} | pos_top1={[round(x,3) for x in acc_k]}", flush=True)
+        print(
+            f"[b300-df2][VAL {tag}] NVFP4-KL={m_kl:.4f} | E[L_sel@W{W_ev}]={exp_acc:.3f} | "
+            f"sel_top1={[round(x,3) for x in sel_k[:8]]} | unary_top1={[round(x,3) for x in acc_k[:8]]}",
+            flush=True,
+        )
         drafter.train()
-        return m_kl, exp_acc, acc_k
+        return m_kl, exp_acc, sel_k
 
     def save_drafter(summary: dict) -> None:
         args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -245,24 +276,40 @@ def main() -> int:
         # Accumulate over `anchors_per_seq` distinct anchors per sequence (amortizes 1 target forward!)
         optimizer.zero_grad(set_to_none=True)
         step_kl = 0.0
-        anchors = torch.randint(64, T - W - 1, (args.anchors_per_seq,)).tolist()
-        for anchor in anchors:
+        anchors = torch.randint(64, T - W_max - 1, (args.anchors_per_seq,)).tolist()
+        for ai, anchor in enumerate(anchors):
+            wb = block_sizes[(step + ai) % len(block_sizes)]
+            kb = wb - 1
+            pw_b = pos_weights_by_k[kb]
             ctx_f = feats_b[:, :anchor]
             ctx_p = torch.arange(anchor, device=device)
             anc_ids = ids_gpu[:, anchor : anchor + 1]
-            blk_p = torch.arange(anchor, anchor + W, device=device)
+            blk_p = torch.arange(anchor, anchor + wb, device=device)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 h_tail = drafter.forward_blocks(ctx_f, ctx_p, anc_ids, blk_p, target.embed_w, nvfp4_qat=True)
-                logits = F.linear(h_tail.reshape(-1, drafter.H), target.lm_head).float().reshape(len(sis), K, -1)
+                logits = F.linear(h_tail.reshape(-1, drafter.H), target.lm_head).float().reshape(len(sis), kb, -1)
             logp_d = F.log_softmax(logits, dim=-1)
-            ti = ti_b[:, anchor : anchor + K]
-            tlp = tlp_b[:, anchor : anchor + K]
+            ti = ti_b[:, anchor : anchor + kb]
+            tlp = tlp_b[:, anchor : anchor + kb]
             tp = tlp.exp()
             tp = tp / tp.sum(-1, keepdim=True).clamp_min(1e-8)
             kl_bk = (tp * (tlp - logp_d.gather(-1, ti))).sum(dim=-1)
-            loss_a = (kl_bk * pos_weights[None, :]).sum(dim=-1).mean() / len(anchors)
+            loss_u = (kl_bk * pw_b[None, :]).sum(dim=-1).mean()
+            if args.selector_loss_weight > 0.0:
+                ti16 = ti[:, :, :16]
+                tlp16 = F.log_softmax(tlp[:, :, :16], dim=-1)
+                tp16 = tlp16.exp()
+                prev_ids = ids_gpu[:, anchor : anchor + kb]
+                unary16 = logits.gather(-1, ti16)
+                edges16 = drafter.selector_edges(h_tail, unary16, prev_ids, ti16)
+                logp_sel = F.log_softmax(edges16, dim=-1)
+                sel_kl = (tp16 * (tlp16 - logp_sel)).sum(dim=-1)
+                loss_s = (sel_kl * pw_b[None, :]).sum(dim=-1).mean()
+                loss_a = (loss_u + args.selector_loss_weight * loss_s) / len(anchors)
+            else:
+                loss_a = loss_u / len(anchors)
             loss_a.backward()
-            step_kl += float(loss_a.item())
+            step_kl += float(loss_u.item()) / len(anchors)
 
         if args.anchor_l2 > 0.0:
             l2_loss = torch.zeros((), device=device, dtype=torch.float32)
