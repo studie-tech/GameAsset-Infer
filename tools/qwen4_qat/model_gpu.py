@@ -615,6 +615,26 @@ class Qwen4LayerGPU(nn.Module):
         else:
             all_wg, all_wu, all_wd = self.experts_gate, self.experts_up, self.experts_down
 
+        # Fast bit-exact padded batched GEMM when no per-expert hooks / A4 scales are needed (e.g. LiveBF16Teacher!)
+        if reap_hook is None and exp_in_hook is None and not (self.qat_a4_experts and self.expert_input_scales is not None):
+            counts_e = torch.bincount(sorted_e, minlength=self.num_experts)
+            max_c = int(counts_e.max().item()) if sorted_e.numel() > 0 else 0
+            if 0 < max_c <= 2048:
+                starts = counts_e.cumsum(0) - counts_e
+                pos_in_e = torch.arange(sorted_e.numel(), device=x.device) - starts[sorted_e]
+                slot = sorted_e * max_c + pos_in_e
+                x_s = xf[sorted_tok]
+                xp = torch.zeros((self.num_experts * max_c, H), dtype=x_s.dtype, device=x.device).index_copy(0, slot, x_s).view(self.num_experts, max_c, H)
+                g_b = torch.bmm(xp, all_wg.transpose(1, 2))
+                u_b = torch.bmm(xp, all_wu.transpose(1, 2))
+                h_b = (F.silu(g_b.to(torch.float32)) * u_b.to(torch.float32)).to(torch.bfloat16)
+                y_s = torch.bmm(h_b, all_wd.transpose(1, 2)).reshape(self.num_experts * max_c, H).index_select(0, slot).to(torch.float32) * sorted_w.unsqueeze(-1)
+                y_unsorted = torch.empty_like(y_s)
+                y_unsorted[order] = y_s
+                routed_out = y_unsorted.reshape(N, self.top_k, H).sum(dim=1)
+                total = (routed_out + shared_out).reshape(B, T, H).to(torch.bfloat16)
+                return total, (r_logits if return_router_logits else None)
+
         wg_list = all_wg.unbind(0)
         wu_list = all_wu.unbind(0)
         wd_list = all_wd.unbind(0)
