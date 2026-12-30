@@ -115,6 +115,8 @@ def main() -> int:
     args = ap.parse_args()
 
     t0 = time.time()
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
     device = torch.device("cuda")
     drafter = DFlash2DraftQAT(args.dflash2_base, device)
     W = drafter.block_size

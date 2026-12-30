@@ -139,6 +139,8 @@ def main() -> int:
     args = ap.parse_args()
 
     t0 = time.time()
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
     device = torch.device("cuda")
     reader = ShardedSafetensorsReader(args.init_dir)
     tc = reader.text_config
@@ -304,6 +306,11 @@ def main() -> int:
 
     def export_checkpoint(target_out: Path, summary: dict) -> None:
         target_out.mkdir(parents=True, exist_ok=True)
+        aux_name = (
+            "model-aux.safetensors"
+            if (args.init_dir / "model-aux.safetensors").is_file()
+            else "model-nonlayer.safetensors"
+        )
         for p_item in args.init_dir.iterdir():
             dst = target_out / p_item.name
             if p_item.name.startswith("model-layer-") and p_item.name.endswith(".safetensors"):
@@ -313,12 +320,12 @@ def main() -> int:
                     dst.symlink_to(p_item.resolve())
             elif p_item.is_dir():
                 shutil.copytree(p_item, dst, dirs_exist_ok=True)
-            elif p_item.name != "model-nonlayer.safetensors":
+            elif p_item.name != aux_name:
                 shutil.copy2(p_item, dst)
-        nonlayer = load_file(str(args.init_dir / "model-nonlayer.safetensors"))
+        nonlayer = load_file(str(args.init_dir / aux_name))
         nonlayer[reader.prefix + "hyper_connection_mixer.input_mix_weight_down.weight"] = fmix_down.detach().cpu().to(torch.bfloat16)
         nonlayer[reader.prefix + "hyper_connection_mixer.input_mix_weight_up.weight"] = fmix_up.detach().cpu().to(torch.bfloat16)
-        save_file(nonlayer, str(target_out / "model-nonlayer.safetensors"))
+        save_file(nonlayer, str(target_out / aux_name))
         for l, lay in enumerate(layers):
             save_file(lay.export_folded_shard(reader.prefix), str(target_out / f"model-layer-{l:02d}.safetensors"))
         (target_out / "b300_qat_summary.json").write_text(json.dumps(summary, indent=2))
