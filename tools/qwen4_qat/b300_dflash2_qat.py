@@ -100,6 +100,8 @@ def main() -> int:
     ap.add_argument("--target-dir", type=Path, required=True, help="Finished Track 1 or Track 2 NVFP4-QAT dir")
     ap.add_argument("--ngram-volume", type=Path, required=True)
     ap.add_argument("--corpus", type=Path, required=True, help="Large multi-domain corpus .pt (50M-150M tokens on B300)")
+    ap.add_argument("--onpolicy-corpus", type=Path, default=None, help="Optional on-policy Qwen4 <think> rollouts .pt blended 50/50 into training + tracked separately in VAL!")
+    ap.add_argument("--onpolicy-frac", type=float, default=0.5, help="Fraction of batch sequences drawn from --onpolicy-corpus when provided")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--steps", type=int, default=4000, help="Optimizer steps (e.g. 4000 x 8 seqs x 8 anchors = 256K blocks!)")
     ap.add_argument("--batch-seqs", type=int, default=8, help="Target sequences per batch")
@@ -143,6 +145,16 @@ def main() -> int:
     positions = torch.arange(T, device=device, dtype=torch.long)
     ngram = MmapNgramVolume(args.ngram_volume, target.tc)
 
+    onp_ids: torch.Tensor | None = None
+    onp_val_ids: torch.Tensor | None = None
+    if args.onpolicy_corpus is not None and args.onpolicy_corpus.is_file():
+        onp_raw = torch.load(args.onpolicy_corpus, map_location="cpu")["input_ids"].to(torch.long)
+        if onp_raw.shape[1] == T and len(onp_raw) >= 16:
+            n_onp_val = min(16, max(4, len(onp_raw) // 10))
+            onp_ids = onp_raw[:-n_onp_val]
+            onp_val_ids = onp_raw[-n_onp_val:]
+            print(f"[b300-df2] Loaded on-policy <think> rollouts: {len(onp_ids)} train + {len(onp_val_ids)} val seqs (frac={args.onpolicy_frac})", flush=True)
+
     # Promote drafter to FP32 master + snapshot frozen stock anchor params for Anchor L2 regularization!
     anchor_params: list[torch.Tensor] = []
     train_params: list[nn.Parameter] = []
@@ -172,6 +184,8 @@ def main() -> int:
 
     # Pre-extract held-out validation features ONCE so validation takes <1.5s!
     val_ids_cpu = input_ids[n_train:N_seqs]
+    if onp_val_ids is not None:
+        val_ids_cpu = torch.cat([val_ids_cpu[:16], onp_val_ids], dim=0)
     val_feats_list, val_ti_list, val_tlp_list = [], [], []
     for s0 in range(0, len(val_ids_cpu), args.batch_seqs):
         sub_cpu = val_ids_cpu[s0 : s0 + args.batch_seqs]
@@ -258,17 +272,28 @@ def main() -> int:
 
     cursor = 0
     perm = torch.randperm(n_train).tolist()
+    onp_cursor = 0
+    onp_perm = torch.randperm(len(onp_ids)).tolist() if onp_ids is not None else []
     drafter.train()
 
     for step in range(1, args.steps + 1):
         t_step = time.time()
-        if cursor + args.batch_seqs > n_train:
+        n_onp_b = int(round(args.batch_seqs * args.onpolicy_frac)) if onp_ids is not None else 0
+        n_cor_b = args.batch_seqs - n_onp_b
+        if cursor + n_cor_b > n_train:
             perm = torch.randperm(n_train).tolist()
             cursor = 0
-        sis = perm[cursor : cursor + args.batch_seqs]
-        cursor += args.batch_seqs
-
-        ids_cpu = input_ids[sis]
+        sis = perm[cursor : cursor + n_cor_b]
+        cursor += n_cor_b
+        ids_parts = [input_ids[sis]] if n_cor_b > 0 else []
+        if n_onp_b > 0 and onp_ids is not None:
+            if onp_cursor + n_onp_b > len(onp_ids):
+                onp_perm = torch.randperm(len(onp_ids)).tolist()
+                onp_cursor = 0
+            ois = onp_perm[onp_cursor : onp_cursor + n_onp_b]
+            onp_cursor += n_onp_b
+            ids_parts.append(onp_ids[ois])
+        ids_cpu = torch.cat(ids_parts, dim=0)
         ids_gpu = ids_cpu.to(device)
         ple_gpu = ngram.lookup(ids_cpu, ple_index=0, device=device)
         feats_b, ti_b, tlp_b = target.extract_batch(ids_gpu, ple_gpu, positions, top_k=args.top_k)
@@ -287,7 +312,7 @@ def main() -> int:
             blk_p = torch.arange(anchor, anchor + wb, device=device)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 h_tail = drafter.forward_blocks(ctx_f, ctx_p, anc_ids, blk_p, target.embed_w, nvfp4_qat=True)
-                logits = F.linear(h_tail.reshape(-1, drafter.H), target.lm_head).float().reshape(len(sis), kb, -1)
+                logits = F.linear(h_tail.reshape(-1, drafter.H), target.lm_head).float().reshape(len(ids_cpu), kb, -1)
             logp_d = F.log_softmax(logits, dim=-1)
             ti = ti_b[:, anchor : anchor + kb]
             tlp = tlp_b[:, anchor : anchor + kb]
@@ -323,7 +348,7 @@ def main() -> int:
 
         if step == 1 or step % 25 == 0 or step == args.steps:
             dt_s = time.time() - t_step
-            blks_s = (len(sis) * len(anchors)) / max(dt_s, 1e-6)
+            blks_s = (len(ids_cpu) * len(anchors)) / max(dt_s, 1e-6)
             print(
                 f"[b300-df2] step {step:4d}/{args.steps} | NVFP4-KL={step_kl:.4f} | "
                 f"lr={scheduler.get_last_lr()[0]:.2e} | {blks_s:.1f} blk/s ({dt_s:.2f}s/step)",
