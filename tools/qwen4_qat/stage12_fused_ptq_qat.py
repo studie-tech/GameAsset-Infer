@@ -316,8 +316,11 @@ def main() -> int:
     ap.add_argument("--batch-seqs", type=int, default=4, help="Microbatch size in sequences")
     ap.add_argument("--keep-experts", type=int, default=256, help="256 for Track 1 (35B), 192 for Track 2 (REAP 27B)")
     ap.add_argument("--reap-file", type=Path, default=None, help="Optional precomputed reap_saliency.pt for Track 2")
+    ap.add_argument("--reap-domain-beta", type=float, default=0.5, help="Min-max domain specialist protection weight: S = mean_d(s_d) + beta * max_d(s_d)")
+    ap.add_argument("--merge-pruned", action="store_true", help="Track 2 ablation: merge pruned experts into most similar surviving expert by weight cosine similarity before Stage-3A")
     ap.add_argument("--save-reap", type=Path, default=None, help="Where to save reap_saliency.pt (Track 1)")
-    ap.add_argument("--save-teacher", type=Path, default=None, help="Where to save BF16 teacher top-64 logprobs .pt")
+    ap.add_argument("--save-teacher", type=Path, default=None, help="Where to save BF16 teacher top-K logprobs .pt")
+    ap.add_argument("--save-teacher-k", type=int, default=64, help="Top-K BF16 teacher logprobs to cache (64 or 128)")
     ap.add_argument("--no-gptq", action="store_true", help="Disable MR-GPTQ (ablation)")
     ap.add_argument("--layer-qat-steps", type=int, default=100, help="Stage-3A layer-wise W4A4 QAT steps per layer (0=PTQ only)")
     ap.add_argument("--layer-qat-lr", type=float, default=2e-4)
@@ -339,9 +342,13 @@ def main() -> int:
 
     corpus = torch.load(args.corpus, map_location="cpu")
     input_ids = corpus["input_ids"][: args.num_seqs].to(torch.long)  # [N, T]
+    seq_domains = list((corpus.get("domains") or ["general"] * len(input_ids))[: args.num_seqs])
+    unique_domains = sorted(set(seq_domains))
+    dom_to_id = {d: i for i, d in enumerate(unique_domains)}
+    n_doms = len(unique_domains)
     N_seqs, T = input_ids.shape
     positions = torch.arange(T, device=device, dtype=torch.long)
-    print(f"[stage12] Loaded corpus: {N_seqs} seqs x {T} tokens = {N_seqs * T:,} tokens | keep_experts={keep_e}/{e_full}")
+    print(f"[stage12] Loaded corpus: {N_seqs} seqs x {T} tokens = {N_seqs * T:,} tokens | domains={unique_domains} | keep_experts={keep_e}/{e_full}", flush=True)
 
     # Lookup PLE n-gram embeddings once via mmap!
     ngram = MmapNgramVolume(args.ngram_volume, tc)
@@ -358,6 +365,8 @@ def main() -> int:
 
     reap_pre = torch.load(args.reap_file, map_location="cpu") if args.reap_file and args.reap_file.is_file() else None
     reap_scores = torch.zeros((n_layers, e_full), dtype=torch.float64)
+    reap_balanced_scores = torch.zeros((n_layers, e_full), dtype=torch.float64)
+    reap_domain_scores = torch.zeros((n_layers, n_doms, e_full), dtype=torch.float64)
     reap_counts = torch.zeros((n_layers, e_full), dtype=torch.int64)
     kept_indices_all: list[list[int]] = []
 
@@ -378,6 +387,8 @@ def main() -> int:
         H_moe_global = torch.zeros((H, H), dtype=torch.float32, device=device)
         exp_counts = torch.zeros(e_full, dtype=torch.int64, device=device)
         exp_reap = torch.zeros(e_full, dtype=torch.float64, device=device)
+        exp_reap_dom = torch.zeros((n_doms, e_full), dtype=torch.float64, device=device)
+        cur_batch_dom_ids: list[int] = []
         x_samples: list[list[torch.Tensor]] = [[] for _ in range(e_full)]
         h_samples: list[list[torch.Tensor]] = [[] for _ in range(e_full)]
         max_samples_per_exp = 256
@@ -397,7 +408,10 @@ def main() -> int:
         def _hook_reap(e: int, w_e: torch.Tensor, y_e: torch.Tensor):
             # REAP saliency = sum(router_prob * ||expert_output||_2)
             norms = y_e.to(torch.float32).norm(dim=-1)
-            exp_reap[e] += (w_e.to(torch.float32) * norms).sum().to(torch.float64)
+            sal_sum = (w_e.to(torch.float32) * norms).sum().to(torch.float64)
+            exp_reap[e] += sal_sum
+            if len(cur_batch_dom_ids) == 1:
+                exp_reap_dom[cur_batch_dom_ids[0], e] += sal_sum
             exp_counts[e] += w_e.numel()
 
         def _hook_exp_io(e: int, x_e: torch.Tensor, h_e: torch.Tensor):
@@ -418,14 +432,22 @@ def main() -> int:
             "expert_io": _hook_exp_io,
         }
 
+        # Group batch indices by domain so per-domain REAP saliency is 100% exact at full batch_seqs speed!
+        dom_buckets: dict[int, list[int]] = {}
+        for si in range(N_seqs):
+            dom_buckets.setdefault(dom_to_id[seq_domains[si]], []).append(si)
+
         R_out_bf16 = torch.empty_like(R_bf16)
         with torch.no_grad():
-            for s0 in range(0, N_seqs, args.batch_seqs):
-                s1 = min(N_seqs, s0 + args.batch_seqs)
-                rb = R_bf16[s0:s1].to(device)
-                pb = ple_emb_cpu[s0:s1].to(device) if layer_bf16.has_ple else None
-                out_b, _ = layer_bf16(rb, positions, ple_emb=pb, hooks=hooks)
-                R_out_bf16[s0:s1] = out_b.cpu()
+            for d_id, idxs in dom_buckets.items():
+                cur_batch_dom_ids.clear()
+                cur_batch_dom_ids.append(d_id)
+                for b0 in range(0, len(idxs), args.batch_seqs):
+                    batch_i = idxs[b0 : b0 + args.batch_seqs]
+                    rb = R_bf16[batch_i].to(device)
+                    pb = ple_emb_cpu[batch_i].to(device) if layer_bf16.has_ple else None
+                    out_b, _ = layer_bf16(rb, positions, ple_emb=pb, hooks=hooks)
+                    R_out_bf16[batch_i] = out_b.cpu()
 
         xm_all_cpu = torch.cat(xm_chunks, dim=0)
         ym_all_cpu = torch.cat(ym_chunks, dim=0)
@@ -433,18 +455,76 @@ def main() -> int:
 
         reap_scores[l] = (exp_reap / float(N_seqs * T)).cpu()
         reap_counts[l] = exp_counts.cpu()
+        # Domain-balanced Min-Max Protected REAP Saliency:
+        # S_bal(e) = mean_d(s_d(e)) + beta * max_d(s_d(e)), where s_d(e) = S_d(e) / mean_e'(S_d(e'))
+        dom_s = exp_reap_dom.cpu()
+        dom_norm = torch.zeros_like(dom_s)
+        valid_d = 0
+        for d_id in range(n_doms):
+            m_d = float(dom_s[d_id].mean().item())
+            if m_d > 0:
+                dom_norm[d_id] = dom_s[d_id] / m_d
+                valid_d += 1
+        reap_domain_scores[l] = dom_norm
+        if valid_d > 0:
+            reap_balanced_scores[l] = dom_norm.mean(dim=0) + args.reap_domain_beta * dom_norm.max(dim=0).values
+        else:
+            reap_balanced_scores[l] = reap_scores[l]
         t_bf16 = time.time() - t0
         if l == 0:
-            print(f"[L00] bf16 pass done in {t_bf16:.1f}s", flush=True)
+            print(f"[L00] bf16 pass done in {t_bf16:.1f}s (domain-balanced REAP beta={args.reap_domain_beta})", flush=True)
 
-        # 2. Decide which experts survive (Track 1: all 256; Track 2: top `keep_e` by REAP saliency)
+        # 2. Decide which experts survive (Track 1: all 256; Track 2: top `keep_e` by Domain-Balanced Protected REAP!)
         if keep_e < e_full:
-            sal = reap_pre["reap_scores"][l] if reap_pre is not None else reap_scores[l]
+            if reap_pre is not None:
+                if "reap_domain_scores" in reap_pre and args.reap_domain_beta > 0:
+                    dn = reap_pre["reap_domain_scores"][l]
+                    sal = dn.mean(dim=0) + args.reap_domain_beta * dn.max(dim=0).values
+                else:
+                    sal = reap_pre.get("reap_balanced_scores", reap_pre["reap_scores"])[l]
+            else:
+                sal = reap_balanced_scores[l] if args.reap_domain_beta > 0 else reap_scores[l]
             keep_idx = torch.topk(sal, k=keep_e, largest=True).indices.sort().values.tolist()
             kept_indices_all.append(keep_idx)
-            # Slice layer & accumulators down to surviving `keep_e` experts!
             idx_gpu = torch.tensor(keep_idx, dtype=torch.long, device=device)
             layer_work = Qwen4LayerGPU(l, tc, reader, device=device, expert_indices=keep_idx, load_experts=True)
+
+            # Optional Cosine-Similarity Functional Expert Merging (merges pruned experts into nearest surviving neighbor!)
+            if args.merge_pruned:
+                with torch.no_grad():
+                    keep_set = set(keep_idx)
+                    prune_idx = [i for i in range(e_full) if i not in keep_set]
+                    # Compute router-vector + down_proj weight cosine similarity between pruned and surviving experts
+                    r_full = F.normalize(layer_bf16.router.float(), dim=-1)  # [E_full, H]
+                    r_keep = r_full[idx_gpu]                                 # [keep_e, H]
+                    p_gpu = torch.tensor(prune_idx, dtype=torch.long, device=device)
+                    r_prune = r_full[p_gpu]                                  # [P, H]
+                    sim = r_prune @ r_keep.T                                 # [P, keep_e]
+                    best_sim, best_s = sim.max(dim=-1)                       # [P]
+
+                    sal_gpu = sal.to(device=device, dtype=torch.float32).clamp_min(1e-8)
+                    w_sum = sal_gpu[idx_gpu].clone()                         # [keep_e]
+                    eg = layer_work.experts_gate.float() * w_sum[:, None, None]
+                    eu = layer_work.experts_up.float() * w_sum[:, None, None]
+                    ed = layer_work.experts_down.float() * w_sum[:, None, None]
+                    merged_cnt = 0
+                    for pi, orig_p in enumerate(prune_idx):
+                        c_val = float(best_sim[pi].item())
+                        if c_val <= 0.15:
+                            continue  # never destructively merge dissimilar experts
+                        si_local = int(best_s[pi].item())
+                        alpha = c_val * float(sal_gpu[orig_p].item())
+                        eg[si_local].add_(layer_bf16.experts_gate[orig_p].float(), alpha=alpha)
+                        eu[si_local].add_(layer_bf16.experts_up[orig_p].float(), alpha=alpha)
+                        ed[si_local].add_(layer_bf16.experts_down[orig_p].float(), alpha=alpha)
+                        w_sum[si_local] += alpha
+                        merged_cnt += 1
+                    layer_work.experts_gate.data.copy_((eg / w_sum[:, None, None]).to(torch.bfloat16))
+                    layer_work.experts_up.data.copy_((eu / w_sum[:, None, None]).to(torch.bfloat16))
+                    layer_work.experts_down.data.copy_((ed / w_sum[:, None, None]).to(torch.bfloat16))
+                    if l == 0:
+                        print(f"[L00] Merged {merged_cnt}/{len(prune_idx)} pruned experts into nearest surviving neighbors (avg sim={best_sim.mean().item():.3f})", flush=True)
+
             H_in_sub = H_in_all[idx_gpu]
             H_down_sub = H_down_all[idx_gpu]
             cnt_sub = exp_counts[idx_gpu]
@@ -545,19 +625,27 @@ def main() -> int:
         gc.collect()
         torch.cuda.empty_cache()
 
-    # Save REAP saliency scores for Track 2!
+    # Save REAP saliency scores (raw + per-domain + balanced!) for Track 2!
     if args.save_reap is not None:
         args.save_reap.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({"reap_scores": reap_scores, "reap_counts": reap_counts}, args.save_reap)
-        print(f"[stage12] Saved REAP saliency to {args.save_reap}")
+        torch.save({
+            "reap_scores": reap_scores,
+            "reap_balanced_scores": reap_balanced_scores,
+            "reap_domain_scores": reap_domain_scores,
+            "domains": unique_domains,
+            "reap_domain_beta": args.reap_domain_beta,
+            "reap_counts": reap_counts,
+        }, args.save_reap)
+        print(f"[stage12] Saved Domain-Balanced REAP saliency to {args.save_reap}")
 
-    # Cache exact BF16 Teacher Top-64 Logprobs for Stage-3B End-to-End Forward-KL QAT!
+    # Cache exact BF16 Teacher Top-K Logprobs for Stage-3B End-to-End Forward-KL QAT!
     if args.save_teacher is not None:
-        print("[stage12] Computing BF16 teacher top-64 logprobs...")
+        tk = args.save_teacher_k
+        print(f"[stage12] Computing BF16 teacher top-{tk} logprobs...")
         t_head = time.time()
         lm_head = reader.get("lm_head.weight", device=device, dtype=torch.bfloat16)
-        top64_idx = torch.empty((N_seqs, T, 64), dtype=torch.int32)
-        top64_logp = torch.empty((N_seqs, T, 64), dtype=torch.float16)
+        top64_idx = torch.empty((N_seqs, T, tk), dtype=torch.int32)
+        top64_logp = torch.empty((N_seqs, T, tk), dtype=torch.float16)
         bf16_nll_sum = 0.0
         bf16_tok_cnt = 0
         with torch.no_grad():
@@ -566,7 +654,7 @@ def main() -> int:
                 xf = _hc_final_mix(R_bf16[s0:s1].to(device), reader, eps, hc, H, device)
                 logits = F.linear(xf, lm_head).to(torch.float32)  # [B, T, V]
                 logp = F.log_softmax(logits, dim=-1)
-                vals, idxs = torch.topk(logp, k=64, dim=-1)
+                vals, idxs = torch.topk(logp, k=tk, dim=-1)
                 top64_idx[s0:s1] = idxs.to(torch.int32).cpu()
                 top64_logp[s0:s1] = vals.to(torch.float16).cpu()
                 # Also compute BF16 teacher calibration NLL
@@ -579,11 +667,12 @@ def main() -> int:
         args.save_teacher.parent.mkdir(parents=True, exist_ok=True)
         torch.save({
             "input_ids": input_ids.to(torch.int32),
+            "domains": seq_domains,
             "top64_idx": top64_idx,
             "top64_logp": top64_logp,
             "bf16_calib_ppl": math.exp(bf16_nll_sum / max(1, bf16_tok_cnt)),
         }, args.save_teacher)
-        print(f"[stage12] Saved BF16 teacher top-64 logprobs to {args.save_teacher} (calib PPL={math.exp(bf16_nll_sum/bf16_tok_cnt):.4f}, {time.time()-t_head:.1f}s)")
+        print(f"[stage12] Saved BF16 teacher top-{tk} logprobs to {args.save_teacher} (calib PPL={math.exp(bf16_nll_sum/bf16_tok_cnt):.4f}, {time.time()-t_head:.1f}s)")
 
     # Write non-layer weights (embeddings, lm_head, final_mixer, PLE ngram hash buffers + FP8 ngram shards, vision, mtp)
     print("[stage12] Copying remaining non-layer weights & metadata into ModelOpt HF checkpoint...")

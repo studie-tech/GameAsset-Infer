@@ -1140,6 +1140,67 @@ def qwen4_35b_a3b_gameasset_mxfp6(model, recipe, sources):
                 recipe.assign(name, format=MXFP6_E3M2, method=mxfp6_mse, source=parameter.source, activation_policy="A16Only")
 
 
+def qwen4_35b_a3b_gameasset_custom(model, recipe, sources):
+    """GameAsset-dev data-driven Pareto dense precision recipe for Qwen4-35B-A3B & REAP-27B:
+    reads per-layer dense assignments (`q8`, `mxfp6_e3m2`, `mxfp6_e2m3`, `nvfp4_rht16`, `nvfp4_plain`)
+    from env `GAMEASSET_DENSE_MAP_JSON` (and optional `GAMEASSET_DENSE_TIER`, e.g. `plus_400MB`),
+    falling back to `qwen4_35b_a3b_gameasset_qat` when unset."""
+
+    import json
+    import os
+    from pathlib import Path
+
+    map_path = os.environ.get("GAMEASSET_DENSE_MAP_JSON", "").strip()
+    if not map_path:
+        qwen4_35b_a3b_gameasset_qat(model, recipe, sources)
+        return
+    data = json.loads(Path(map_path).read_text())
+    tier = os.environ.get("GAMEASSET_DENSE_TIER", "plus_400MB").strip()
+    if "pareto" in data and tier in data["pareto"]:
+        assigns = dict(data["pareto"][tier]["assignments"])
+    elif "assignments" in data:
+        assigns = dict(data["assignments"])
+    else:
+        assigns = dict(data)
+
+    qwen4_35b_a3b_nvfp4(model, recipe, sources)
+
+    def _apply_fmt(name, source, fmt):
+        if fmt == "q8":
+            recipe.assign(name, format=Q8, method=grouped_mse, source=source, activation_policy="A16Only")
+        elif fmt == "mxfp6_e3m2":
+            recipe.assign(name, format=MXFP6_E3M2, method=mxfp6_mse, source=source, activation_policy="A16Only")
+        elif fmt == "mxfp6_e2m3":
+            recipe.assign(name, format=MXFP6_E2M3, method=mxfp6_mse, source=source, activation_policy="A16Only")
+        elif fmt == "nvfp4_plain":
+            recipe.assign(name, format="nvfp4", method=nvfp4_mse, source=source, activation_policy="A16Only")
+        elif fmt == "nvfp4_rht16":
+            recipe.assign(
+                name, format="nvfp4", layout="block_scale_k16_m128x4_rht16_v1",
+                method=nvfp4_rht16_mse, source=source, activation_policy="A16Only",
+            )
+        else:
+            raise ValueError(f"Unknown dense format {fmt!r} for {name}")
+
+    for name, parameter in model.parameters.items():
+        if not name.startswith("text/"):
+            continue
+        if name == "text/output_head" or name.endswith(_QWEN4_HC_TARGETS):
+            recipe.assign(name, format=Q8, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
+            continue
+        if not name.startswith("text/layers/"):
+            continue
+        layer_idx = int(name.split("/")[2])
+        if name.endswith(_QWEN4_QSA_TARGETS):
+            recipe.assign(name, format=Q8, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
+        elif name.endswith("/gdn/output"):
+            _apply_fmt(name, parameter.source, assigns.get(f"{layer_idx}:gdn_out", "nvfp4_rht16"))
+        elif name.endswith(_QWEN4_GDN_QKVZ_TARGETS):
+            _apply_fmt(name, parameter.source, assigns.get(f"{layer_idx}:gdn_qkvz", "nvfp4_rht16"))
+        elif name.endswith(_QWEN4_SHARED_TARGETS):
+            _apply_fmt(name, parameter.source, assigns.get(f"{layer_idx}:shared_mlp", "nvfp4_rht16"))
+
+
 def nemochonk_nanobf16(model, recipe, sources):
     """Faithful BF16 conversion of NemoChonk (Mistral 5 Nano): every BF16 tensor keeps its dtype
     (the router biases keep FP32) and the checkpoint's pre-packed MXFP4 routed experts keep their
@@ -1663,6 +1724,7 @@ RECIPES = {
     "qwen4_35b_a3b_rht16_all": qwen4_35b_a3b_rht16_all,
     "qwen4_35b_a3b_gameasset_qat": qwen4_35b_a3b_gameasset_qat,
     "qwen4_35b_a3b_gameasset_mxfp6": qwen4_35b_a3b_gameasset_mxfp6,
+    "qwen4_35b_a3b_gameasset_custom": qwen4_35b_a3b_gameasset_custom,
     "qwen4_35b_a3b_dense8": qwen4_35b_a3b_dense8,
     "qwen4_35b_a3b_mxfp6_e3m2": qwen4_35b_a3b_mxfp6_e3m2,
     "qwen4_35b_a3b_mxfp6_e2m3": qwen4_35b_a3b_mxfp6_e2m3,

@@ -75,6 +75,46 @@ def rht16_w4_ste(w: torch.Tensor) -> torch.Tensor:
     return w + (wq - w).detach()
 
 
+def mxfp6_w6_ste(w: torch.Tensor, format_name: str = "mxfp6_e3m2_g32_e8m0") -> torch.Tensor:
+    """Fast, bit-exact analytic OCP MXFP6-E2M3 / E3M2 STE (zero bucketize, pure GPU elementwise!)."""
+    with torch.no_grad():
+        x = w.to(torch.float32)
+        rows, k = x.shape
+        groups = x.reshape(rows, k // 32, 32)
+        abs_g = groups.abs()
+        amax = abs_g.amax(dim=-1, keepdim=True)
+        is_e2m3 = "e2m3" in format_name
+        code_max = 7.5 if is_e2m3 else 28.0
+        # Tightest UE8M0 power-of-two block scale covering group amax
+        exp = torch.ceil(torch.log2(amax.clamp_min(2.0**-126) / code_max))
+        scale = torch.where(amax == 0, torch.ones_like(exp), torch.exp2(exp.clamp(-126.0, 127.0)))
+        v = (abs_g / scale).clamp(max=code_max)
+        if is_e2m3:
+            # E2M3: subnormal+exp0 [0,2) step 0.125; [2,4) step 0.25; [4,7.5] step 0.5
+            step = torch.where(v < 2.0, 0.125, torch.where(v < 4.0, 0.25, 0.5))
+        else:
+            # E3M2: subnormal+exp0 [0,0.5) step 0.0625; normal [2^e, 2^(e+1)) step 2^(e-2)
+            ev = torch.floor(torch.log2(v.clamp_min(0.25))).clamp(-2.0, 4.0)
+            step = torch.exp2(ev - 2.0)
+        q_abs = (torch.round(v / step) * step).clamp(max=code_max) * scale
+        wq = torch.where(groups < 0, -q_abs, q_abs).reshape(rows, k).to(w.dtype)
+    return w + (wq - w).detach()
+
+
+def _apply_dense_fmt_ste(w: torch.Tensor, fmt: str) -> torch.Tensor:
+    if fmt == "q8" or not fmt:
+        return w
+    if fmt == "nvfp4_rht16":
+        return rht16_w4_ste(w)
+    if fmt == "nvfp4_plain":
+        return w4_ste(w)
+    if fmt == "mxfp6_e3m2":
+        return mxfp6_w6_ste(w, "mxfp6_e3m2_g32_e8m0")
+    if fmt == "mxfp6_e2m3":
+        return mxfp6_w6_ste(w, "mxfp6_e2m3_g32_e8m0")
+    raise ValueError(f"Unknown dense STE format: {fmt}")
+
+
 # Exact spike-layer sets from tools/convert/official_recipes.py (`qwen4_35b_a3b_gameasset_qat`)
 _GAMEASSET_Q8_GDN_OUT = frozenset({0, 17, 18, 21, 22, 25, 26, 29, 33, 36})
 _GAMEASSET_Q8_GDN_QKVZ = frozenset({17, 21, 22, 25, 26, 29, 33})
@@ -88,10 +128,11 @@ class PackedNvfp4ExpertLayerQAT(nn.Module):
 
     def __init__(self, layer_idx: int, tc: dict, reader: ShardedSafetensorsReader,
                  device: torch.device, lora_rank: int = 16, a4_experts: bool = True,
-                 dense_rht16_ste: bool = False):
+                 dense_rht16_ste: bool = False, dense_ste_map: dict[str, str] | None = None):
         super().__init__()
         self.layer_idx = layer_idx
         self.dense_rht16_ste = dense_rht16_ste
+        self.dense_ste_map = dense_ste_map or {}
         self.c = tc
         self.H = int(tc["hidden_size"])
         self.I = int(tc["moe_intermediate_size"])
@@ -239,7 +280,15 @@ class PackedNvfp4ExpertLayerQAT(nn.Module):
         qkv_w = self.gdn_qkv
         z_w = self.gdn_z
         out_w = self.gdn_out
-        if self.dense_rht16_ste:
+        if self.dense_ste_map:
+            f_qkvz = self.dense_ste_map.get(f"{self.layer_idx}:gdn_qkvz", "q8")
+            if f_qkvz != "q8":
+                qkvz_q = _apply_dense_fmt_ste(torch.cat([qkv_w, z_w], dim=0), f_qkvz)
+                qkv_w, z_w = qkvz_q[: qkv_w.shape[0]], qkvz_q[qkv_w.shape[0] :]
+            f_out = self.dense_ste_map.get(f"{self.layer_idx}:gdn_out", "q8")
+            if f_out != "q8":
+                out_w = _apply_dense_fmt_ste(out_w, f_out)
+        elif self.dense_rht16_ste:
             if self.layer_idx not in _GAMEASSET_Q8_GDN_QKVZ:
                 # Combined QKVZ parent (matches converter fusion!)
                 qkvz_q = rht16_w4_ste(torch.cat([qkv_w, z_w], dim=0))
@@ -289,9 +338,15 @@ class PackedNvfp4ExpertLayerQAT(nn.Module):
         top_vals, top_idx = torch.topk(probs, k=self.top_k, dim=-1, sorted=True)
         top_w = top_vals / top_vals.sum(dim=-1, keepdim=True)
 
-        # Shared expert (with exact RHT16-NVFP4 STE when --dense-rht16-ste is active!)
+        # Shared expert (with exact dense STE when --dense-ste-map or --dense-rht16-ste is active!)
         sg_w, su_w, sd_w = self.shared_gate, self.shared_up, self.shared_down
-        if self.dense_rht16_ste and self.layer_idx not in _GAMEASSET_Q8_SHARED:
+        if self.dense_ste_map:
+            f_sh = self.dense_ste_map.get(f"{self.layer_idx}:shared_mlp", "q8")
+            if f_sh != "q8":
+                sgu_q = _apply_dense_fmt_ste(torch.cat([sg_w, su_w], dim=0), f_sh)
+                sg_w, su_w = sgu_q[: sg_w.shape[0]], sgu_q[sg_w.shape[0] :]
+                sd_w = _apply_dense_fmt_ste(sd_w, f_sh)
+        elif self.dense_rht16_ste and self.layer_idx not in _GAMEASSET_Q8_SHARED:
             sgu_q = rht16_w4_ste(torch.cat([sg_w, su_w], dim=0))
             sg_w, su_w = sgu_q[: sg_w.shape[0]], sgu_q[sg_w.shape[0] :]
             sd_w = rht16_w4_ste(sd_w)
@@ -307,7 +362,7 @@ class PackedNvfp4ExpertLayerQAT(nn.Module):
         flat_tok = torch.arange(N, device=x.device).repeat_interleave(self.top_k)
         flat_w = top_w.reshape(-1)
 
-        order = torch.argsort(flat_e)
+        order = torch.argsort(flat_e, stable=True)
         sorted_e = flat_e[order]
         sorted_tok = flat_tok[order]
         sorted_w = flat_w[order]
@@ -353,7 +408,10 @@ class PackedNvfp4ExpertLayerQAT(nn.Module):
             offset += cnt
             y_list.append(F.linear(hd, wd_l[e]).float())
         y_all = torch.cat(y_list, dim=0) * sorted_w.unsqueeze(-1)
-        routed_out.index_add_(0, sorted_tok, y_all)
+        # Deterministic gather-reduce (avoids CUDA atomicAdd non-determinism in index_add_!)
+        y_unsorted = torch.empty_like(y_all)
+        y_unsorted[order] = y_all
+        routed_out = y_unsorted.reshape(N, self.top_k, H).sum(dim=1)
 
         # Routing temporal locality auxiliary loss (encourages adjacent tokens to reuse expert sets!)
         probs_bt = probs.reshape(B, T, self.E)
@@ -458,10 +516,15 @@ def main() -> int:
     ap.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation steps")
     ap.add_argument("--lora-rank", type=int, default=16)
     ap.add_argument("--lr", type=float, default=1.5e-4)
+    ap.add_argument("--warmup-steps", type=int, default=20)
     ap.add_argument("--ce-weight", type=float, default=0.05)
+    ap.add_argument("--reverse-kl-weight", type=float, default=0.10, help="Fraction of Reverse-KL in skewed KL: (1-w)*FwdKL + w*RevKL (sharpens greedy STEM argmax)")
     ap.add_argument("--route-loc-weight", type=float, default=0.0, help="Gentle routing locality regularization (0.0=pure max quality)")
     ap.add_argument("--no-a4", action="store_true", help="Disable W4A4 activation STE")
     ap.add_argument("--dense-rht16-ste", action="store_true", help="Apply exact RHT16-NVFP4 STE to non-spike dense GDN/shared projections matching qwen4_35b_a3b_gameasset_qat")
+    ap.add_argument("--dense-ste-json", type=Path, default=None, help="Optional Stage-1 sensitivity JSON + --dense-ste-tier key for exact mixed RHT16/MXFP6/Q8 STE")
+    ap.add_argument("--dense-ste-tier", type=str, default="plus_400MB", help="Pareto tier key inside --dense-ste-json")
+    ap.add_argument("--eval-every", type=int, default=25)
     args = ap.parse_args()
 
     t0 = time.time()
@@ -475,11 +538,23 @@ def main() -> int:
 
     cache = torch.load(args.teacher_cache, map_location="cpu")
     input_ids = cache["input_ids"].to(torch.long)     # [N, T]
-    t_idx = cache["top64_idx"]                         # [N, T, 64] int32
-    t_logp = cache["top64_logp"]                       # [N, T, 64] fp16
+    seq_domains = list(cache.get("domains") or ["general"] * len(input_ids))
+    t_idx = cache["top64_idx"]                         # [N, T, K] int32
+    t_logp = cache["top64_logp"]                       # [N, T, K] fp16
     N_seqs, T = input_ids.shape
     positions = torch.arange(T, device=device, dtype=torch.long)
-    print(f"[stage3b] Loaded teacher cache: {N_seqs} seqs x {T} tok | BF16 calib PPL={cache.get('bf16_calib_ppl', 0):.4f}")
+    print(f"[stage3b] Loaded teacher cache: {N_seqs} seqs x {T} tok (top-{t_idx.shape[-1]}) | BF16 calib PPL={cache.get('bf16_calib_ppl', 0):.4f} | rev_kl_w={args.reverse_kl_weight}", flush=True)
+
+    dense_ste_map: dict[str, str] | None = None
+    if args.dense_ste_json is not None and args.dense_ste_json.is_file():
+        sdata = json.loads(args.dense_ste_json.read_text())
+        if "pareto" in sdata and args.dense_ste_tier in sdata["pareto"]:
+            dense_ste_map = dict(sdata["pareto"][args.dense_ste_tier]["assignments"])
+        elif "assignments" in sdata:
+            dense_ste_map = dict(sdata["assignments"])
+        else:
+            dense_ste_map = dict(sdata)
+        print(f"[stage3b] Loaded custom dense STE map ({len(dense_ste_map)} entries, tier={args.dense_ste_tier})", flush=True)
 
     # Pre-lookup PLE embeddings for all teacher sequences once
     ngram = MmapNgramVolume(args.ngram_volume, tc)
@@ -496,7 +571,8 @@ def main() -> int:
 
     layers = nn.ModuleList([
         PackedNvfp4ExpertLayerQAT(l, tc, reader, device=device, lora_rank=args.lora_rank,
-                                  a4_experts=(not args.no_a4), dense_rht16_ste=args.dense_rht16_ste)
+                                  a4_experts=(not args.no_a4), dense_rht16_ste=args.dense_rht16_ste,
+                                  dense_ste_map=dense_ste_map)
         for l in range(n_layers)
     ])
     alloc_gb = torch.cuda.memory_allocated() / 1e9
@@ -532,10 +608,16 @@ def main() -> int:
         weight_decay=0.0,
         fused=True,
     )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.steps, eta_min=args.lr * 0.05)
+    def _lr_lambda(step_idx: int) -> float:
+        if args.warmup_steps > 0 and step_idx < args.warmup_steps:
+            return max(0.05, float(step_idx + 1) / float(args.warmup_steps))
+        prog = float(step_idx - args.warmup_steps) / float(max(1, args.steps - args.warmup_steps))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
-    # Split last 8 seqs as held-out validation for exact Forward-KL tracking!
-    n_val = min(8, max(2, N_seqs // 16))
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
+
+    # Split last min(24, N_seqs // 12) seqs as held-out multi-domain validation for exact Forward-KL tracking!
+    n_val = min(24, max(6, N_seqs // 12))
     n_train_seqs = N_seqs - n_val
 
     def forward_kl_batch(seq_idxs: list[int], need_grad: bool) -> tuple[torch.Tensor, float, float, float]:
@@ -562,34 +644,49 @@ def main() -> int:
 
         kl_acc = torch.zeros((), device=device, dtype=torch.float32)
         ce_acc = torch.zeros((), device=device, dtype=torch.float32)
+        per_seq_fwd_kl: list[float] = []
         for bi, si in enumerate(seq_idxs):
-            ti = t_idx[si].to(device=device, dtype=torch.long)       # [T, 64]
-            tlp = t_logp[si].to(device=device, dtype=torch.float32)  # [T, 64]
+            ti = t_idx[si].to(device=device, dtype=torch.long)       # [T, K]
+            tlp = t_logp[si].to(device=device, dtype=torch.float32)  # [T, K]
             tp = tlp.exp()
             tp_norm = tp / tp.sum(dim=-1, keepdim=True).clamp_min(1e-8)
 
             logits = F.linear(xf[bi], lm_head).float()               # [T, V]
             logp_s = F.log_softmax(logits, dim=-1)                   # [T, V]
-            s_top64 = logp_s.gather(-1, ti)                          # [T, 64]
-            kl_acc = kl_acc + (tp_norm * (tlp - s_top64)).sum(dim=-1).mean() / B
+            s_top = logp_s.gather(-1, ti)                            # [T, K]
+            fwd_kl = (tp_norm * (tlp - s_top)).sum(dim=-1).mean()
+            per_seq_fwd_kl.append(float(fwd_kl.item()))
+            if args.reverse_kl_weight > 0.0 and need_grad:
+                # Skewed Reverse KL on top-K support: sharpens greedy STEM/math argmax!
+                sp = s_top.exp()
+                sp_norm = sp / sp.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                rev_kl = (sp_norm * (s_top - tlp)).sum(dim=-1).mean()
+                seq_kl = (1.0 - args.reverse_kl_weight) * fwd_kl + args.reverse_kl_weight * rev_kl
+            else:
+                seq_kl = fwd_kl
+            kl_acc = kl_acc + seq_kl / B
             ce_acc = ce_acc + F.nll_loss(logp_s[:-1], ids[bi, 1:]) / B
 
         loc_mean = loc_sum / n_layers
         loss = kl_acc + args.ce_weight * ce_acc + args.route_loc_weight * loc_mean
-        return loss, float(kl_acc.item()), float(ce_acc.item()), float(loc_mean.item())
+        return loss, float(sum(per_seq_fwd_kl) / len(per_seq_fwd_kl)), float(ce_acc.item()), float(loc_mean.item()), per_seq_fwd_kl
 
     @torch.no_grad()
     def eval_val(tag: str) -> tuple[float, float]:
         val_idxs = list(range(n_train_seqs, N_seqs))
         kls, ces = [], []
+        dom_kls: dict[str, list[float]] = {}
         for s0 in range(0, len(val_idxs), args.batch_seqs):
             chunk = val_idxs[s0 : s0 + args.batch_seqs]
-            _, kl_v, ce_v, _ = forward_kl_batch(chunk, need_grad=False)
+            _, kl_v, ce_v, _, per_seq = forward_kl_batch(chunk, need_grad=False)
             kls.append(kl_v * len(chunk))
             ces.append(ce_v * len(chunk))
+            for si, kv in zip(chunk, per_seq):
+                dom_kls.setdefault(seq_domains[si], []).append(kv)
         m_kl = sum(kls) / len(val_idxs)
         m_ppl = math.exp(sum(ces) / len(val_idxs))
-        print(f"[stage3b][VAL {tag}] held-out top64 Forward-KL = {m_kl:.5f} nats | val PPL = {m_ppl:.4f}", flush=True)
+        dom_str = " ".join(f"{d[:4]}={sum(v)/len(v):.4f}" for d, v in sorted(dom_kls.items()))
+        print(f"[stage3b][VAL {tag}] held-out Forward-KL = {m_kl:.5f} nats | val PPL = {m_ppl:.4f} | {dom_str}", flush=True)
         return m_kl, m_ppl
 
     init_kl, init_ppl = eval_val("before_e2e_qat")
@@ -605,7 +702,7 @@ def main() -> int:
         step_kl, step_ce, step_loc = 0.0, 0.0, 0.0
         for g in range(args.grad_accum):
             sis = torch.randint(0, n_train_seqs, (args.batch_seqs,)).tolist()
-            loss, kl_v, ce_v, loc_v = forward_kl_batch(sis, need_grad=True)
+            loss, kl_v, ce_v, loc_v, _ = forward_kl_batch(sis, need_grad=True)
             (loss / args.grad_accum).backward()
             step_kl += kl_v / args.grad_accum
             step_ce += ce_v / args.grad_accum
@@ -623,7 +720,7 @@ def main() -> int:
                 f"lr={scheduler.get_last_lr()[0]:.2e} | {tok_s:.0f} tok/s ({dt_s:.1f}s/step)",
                 flush=True,
             )
-        if step % 25 == 0 or step == args.steps:
+        if step % args.eval_every == 0 or step == args.steps:
             v_kl, v_ppl = eval_val(f"step_{step}")
             if v_kl < best_val_kl:
                 best_val_kl = v_kl
