@@ -888,7 +888,9 @@ void launch(const Call& call, std::int32_t pass, const Epilogue& epilogue, cudaS
     }();
     (void)configured;
     const int dynamic        = detail::nvfp4_prepare_shared<bytes, kernel, true>();
-    constexpr int kRowBlocks = MatrixShape<M, G>::kRowGroups / S::kRowGroups;
+    // Launch a full resident wave on all SMs: idle CTAs exit immediately on `blockIdx.x >= work`,
+    // whereas capping at `2 * kRowBlocks` (16/32 CTAs) starves 33-67% of GB10's 48 SMs when
+    // multi-row speculative verify (c=4/c=8, mean_job_columns <= 1) activates >= 3 wide experts.
     const int ctas           = persistent_ctas();
 #ifdef _WIN32
     kernel<<<ctas, S::kThreads, dynamic, stream>>>(static_cast<const Descriptors*>(call.descriptors),
