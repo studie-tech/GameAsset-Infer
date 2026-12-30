@@ -361,7 +361,7 @@ void launch_recurrent_record_conv(const RecordConvInputs& inputs, std::int32_t q
                     recurrent_record_conv_kernel<false, State, MaxWidth>, access));
             }
         };
-        const bool use_wide = (deferred == nullptr || deferred->device == nullptr) && valid_columns == nullptr;
+        const bool use_wide = valid_columns == nullptr;
         if (use_wide && width <= 8) {
             dispatch_wide.template operator()<8>();
         } else if (use_wide && width <= 16) {

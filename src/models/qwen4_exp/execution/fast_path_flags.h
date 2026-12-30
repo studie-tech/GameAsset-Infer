@@ -53,6 +53,6 @@ struct ForwardFastPaths {
 
 // router-mma's narrowest call: c=4 decode/verification (T >= 9) and prefill/walk chunks;
 // T = 1..8 (c=1 and narrow single-row) stay on projection_kernel.
-inline constexpr std::int32_t kRouterMmaMinColumns = 9;
+inline constexpr std::int32_t kRouterMmaMinColumns = 4;
 
 } // namespace infernix::models::qwen4_exp::execution

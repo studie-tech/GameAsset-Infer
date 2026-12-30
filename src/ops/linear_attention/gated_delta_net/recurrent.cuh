@@ -1187,7 +1187,7 @@ __global__ void __launch_bounds__(kWarpSize* kRecordWideWarps, 4)
     recurrent_record_conv_wide_kernel(const __grid_constant__ RecordConvAccess<State> access) {
     static_assert(MaxWidth <= 16);
     __shared__ __align__(16) RecordConvWideShared<MaxWidth> sm;
-    const RecordAccess<false, State>& record = access.record;
+    RecordAccess<false, State> record        = access.record;
     const std::int32_t width                 = record.width;
     const int tid                            = static_cast<int>(threadIdx.y) * kWarpSize + static_cast<int>(threadIdx.x);
     const int tile                           = static_cast<int>(blockIdx.x) % kRecordWideTiles;
@@ -1202,8 +1202,9 @@ __global__ void __launch_bounds__(kWarpSize* kRecordWideWarps, 4)
         const int group             = static_cast<int>(threadIdx.x) / kRecordWideLanes;
         const std::uint32_t dv_base = static_cast<std::uint32_t>(
             tile * kRecordWideDv + static_cast<int>(threadIdx.y) * 4 + group * kRecordWideRows);
+        const std::int32_t slot = record.initial_slots[batch];
         const State* state_base =
-            record.states + static_cast<std::int64_t>(record.initial_slots[batch]) * record.state_slot_stride +
+            record.states + static_cast<std::int64_t>(slot) * record.state_slot_stride +
             static_cast<std::int64_t>(head) * kStateDim * kStateDim;
 #pragma unroll
         for (int r = 0; r < kRecordWideRows; ++r) {
@@ -1214,6 +1215,88 @@ __global__ void __launch_bounds__(kWarpSize* kRecordWideWarps, 4)
                 load_qk_lane(chunk, state_base + static_cast<std::int64_t>(dv_base + r) * kStateDim, col);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) { state[r][p * 4 + j] = chunk[j]; }
+            }
+        }
+        if (access.deferred != nullptr) {
+            const std::int32_t p_cols =
+                (slot >= 0 && slot < kGdnMaxDeferredSlots) ? access.deferred->pending_cols[slot] : 0;
+            if (p_cols > 0) {
+                const unsigned sub_mask    = 0xFFFFU << (group * kRecordWideLanes);
+                const std::int32_t p_row   = access.deferred->pending_row[slot];
+                const std::int32_t p_width = access.deferred->pending_width[slot];
+                const std::int32_t p_bank  = access.deferred->pending_bank[slot];
+                const std::int64_t col0 =
+                    (static_cast<std::int64_t>(access.layer_index) * access.record_capacity + p_row) * p_width;
+                const __nv_bfloat16* p_keys = access.all_key_bank0 +
+                                              static_cast<std::int64_t>(p_bank) * access.key_bank_stride +
+                                              col0 * record.heads.H_qk * kStateDim;
+                const __nv_bfloat16* p_vals = access.all_value_bank0 +
+                                              static_cast<std::int64_t>(p_bank) * access.value_bank_stride +
+                                              col0 * record.heads.H_v * kStateDim;
+                const uint2* p_gates = access.all_gate_bank0 +
+                                       static_cast<std::int64_t>(p_bank) * access.gate_bank_stride +
+                                       col0 * record.heads.H_v;
+                for (std::int32_t pt = 0; pt < p_cols; ++pt) {
+                    const __nv_bfloat16* kr =
+                        p_keys + (static_cast<std::int64_t>(pt) * record.heads.H_qk + qk_head) * kStateDim;
+                    __align__(16) float kv[kRecordWideCols];
+                    float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+                    for (int p = 0; p < kRecordWideCols / 4; ++p) {
+                        float ch[4];
+                        load_qk_lane(ch, kr, static_cast<std::uint32_t>(lane * 4 + p * kRecordWideLanes * 4));
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) { kv[p * 4 + j] = ch[j]; }
+                    }
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        s0 += kv[j] * kv[j];
+                        s1 += kv[j + 4] * kv[j + 4];
+                    }
+                    const float inv = rsqrtf(warp_sum<kRecordWideLanes>(s0 + s1, sub_mask) + kQkL2NormEps);
+#pragma unroll
+                    for (int j = 0; j < kRecordWideCols; ++j) { kv[j] *= inv; }
+                    const uint2 gp          = p_gates[static_cast<std::int64_t>(pt) * record.heads.H_v + head];
+                    const float alpha       = expf(__uint_as_float(gp.x));
+                    const float beta        = __uint_as_float(gp.y);
+                    const __nv_bfloat16* vr =
+                        p_vals + (static_cast<std::int64_t>(pt) * record.heads.H_v + head) * kStateDim;
+#pragma unroll
+                    for (int r = 0; r < kRecordWideRows; ++r) {
+                        const float value = __bfloat162float(vr[dv_base + r]);
+                        float d0 = 0.0f, d1 = 0.0f;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            d0 += state[r][j] * kv[j];
+                            d1 += state[r][j + 4] * kv[j + 4];
+                        }
+                        const float delta = beta * (value - alpha * warp_sum<kRecordWideLanes>(d0 + d1, sub_mask));
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            state[r][j]     = alpha * state[r][j] + delta * kv[j];
+                            state[r][j + 4] = alpha * state[r][j + 4] + delta * kv[j + 4];
+                        }
+                    }
+                }
+                State* write_base = access.ssm_states_write +
+                                    static_cast<std::int64_t>(slot) * record.state_slot_stride +
+                                    static_cast<std::int64_t>(head) * kStateDim * kStateDim;
+#pragma unroll
+                for (int r = 0; r < kRecordWideRows; ++r) {
+#pragma unroll
+                    for (int p = 0; p < kRecordWideCols / 4; ++p) {
+                        const std::uint32_t col = static_cast<std::uint32_t>(lane * 4 + p * kRecordWideLanes * 4);
+                        float chunk[4] = {state[r][p * 4 + 0], state[r][p * 4 + 1], state[r][p * 4 + 2],
+                                          state[r][p * 4 + 3]};
+                        store_qk_lane(chunk, write_base + static_cast<std::int64_t>(dv_base + r) * kStateDim, col);
+                    }
+                }
+            }
+            const std::int32_t cur_bank = access.deferred->cur_bank;
+            if (cur_bank != 0) {
+                record.key_record += static_cast<std::int64_t>(cur_bank) * access.key_bank_stride;
+                record.value_record += static_cast<std::int64_t>(cur_bank) * access.value_bank_stride;
+                record.gate_record += static_cast<std::int64_t>(cur_bank) * access.gate_bank_stride;
             }
         }
     }

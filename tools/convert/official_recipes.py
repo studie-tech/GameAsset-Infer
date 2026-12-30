@@ -1182,17 +1182,26 @@ def qwen4_35b_a3b_gameasset_custom(model, recipe, sources):
         else:
             raise ValueError(f"Unknown dense format {fmt!r} for {name}")
 
+    hc_fmt = os.environ.get("GAMEASSET_HC_FMT", "q8").strip()
+    qsa_fmt = os.environ.get("GAMEASSET_QSA_FMT", "q8").strip()
+
     for name, parameter in model.parameters.items():
         if not name.startswith("text/"):
             continue
-        if name == "text/output_head" or name.endswith(_QWEN4_HC_TARGETS):
+        if name == "text/output_head":
             recipe.assign(name, format=Q8, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
+            continue
+        if name.endswith(_QWEN4_HC_TARGETS):
+            if hc_fmt == "q4":
+                recipe.assign(name, format=Q4, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
+            else:
+                recipe.assign(name, format=Q8, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
             continue
         if not name.startswith("text/layers/"):
             continue
         layer_idx = int(name.split("/")[2])
         if name.endswith(_QWEN4_QSA_TARGETS):
-            recipe.assign(name, format=Q8, method=grouped_mse, source=parameter.source, activation_policy="A16Only")
+            _apply_fmt(name, parameter.source, qsa_fmt)
         elif name.endswith("/gdn/output"):
             _apply_fmt(name, parameter.source, assigns.get(f"{layer_idx}:gdn_out", "nvfp4_rht16"))
         elif name.endswith(_QWEN4_GDN_QKVZ_TARGETS):
