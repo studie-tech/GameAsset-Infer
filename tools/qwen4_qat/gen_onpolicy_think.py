@@ -36,6 +36,24 @@ PROMPT_TEMPLATES = [
     "Walk through the complete physical and mathematical derivation of {topic}, highlighting every assumption and where the approximation breaks down.",
     # 5. Multi-paragraph technical storytelling & critique
     "You are reviewing a complex architecture proposal about {topic}. Identify five subtle bottlenecks, quantify their impact, and propose exact mitigations.",
+    # 6. Long-form literary, historical & analytical prose (matches diverse prose + reasoning distributions)
+    "Write a richly detailed historical and analytical narrative about {humanities_topic}, tracing causes, turning points, primary debates among scholars, and long-term legacy.",
+    "Compose an extended literary and philosophical essay reflecting on {humanities_topic}. Develop the argument through vivid imagery, concrete historical analogies, and careful counterarguments.",
+]
+
+HUMANITIES_TOPICS = [
+    "the invention of marine chronometers and the quest to measure longitude at sea in the eighteenth century",
+    "the transition from manuscript scriptoria to movable-type printing presses in Renaissance Europe",
+    "how ancient Mediterranean trade networks shaped astronomy, cartography, and mathematical notation",
+    "the architectural acoustics of classical amphitheaters and Gothic cathedrals",
+    "the interplay of stoic ethics, rhetoric, and civic institutions in the late Roman Republic",
+    "the history of botanical illustration and global plant expeditions during the Age of Enlightenment",
+    "dramatic structure, tragic irony, and political succession in early modern Elizabethan theater",
+    "the development of counterpoint, equal temperament, and acoustic instrument craft in Baroque music",
+    "how canal engineering, rail timetables, and telegraphy transformed human perception of distance and time",
+    "the evolution of public libraries, encyclopedias, and classification systems from Alexandria to the modern era",
+    "cartographic projection paradoxes and how mapmakers negotiated geometry, navigation, and empire",
+    "philosophical debates between rationalism and empiricism on the nature of perception and scientific law",
 ]
 
 TOPICS = [
@@ -100,6 +118,7 @@ def build_prompts(n_prompts: int, seed: int) -> list[str]:
         sa, sb = rng.choice(STEM_PAIRS)
         p = tmpl.format(
             topic=rng.choice(TOPICS),
+            humanities_topic=rng.choice(HUMANITIES_TOPICS),
             code_task=rng.choice(CODE_TASKS),
             stem_a=sa,
             stem_b=sb,

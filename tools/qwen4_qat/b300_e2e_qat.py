@@ -138,6 +138,7 @@ def main() -> int:
     ap.add_argument("--no-a4", action="store_true")
     ap.add_argument("--restore-dense-from", type=Path, default=None, help="Restore clean BF16 dense+router+fmix weights from this dir while keeping NVFP4 experts from --init-dir")
     ap.add_argument("--router-lr-scale", type=float, default=0.5, help="LR multiplier for router weights (0.0 freezes router)")
+    ap.add_argument("--qsa-ste", type=str, default="q8", help="STE format for QSA attention projections (q8, nvfp4_rht16, mxfp6_e3m2)")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -197,6 +198,7 @@ def main() -> int:
         PackedNvfp4ExpertLayerQAT(
             l, tc, reader, device=device, lora_rank=args.lora_rank,
             a4_experts=(not args.no_a4), dense_rht16_ste=False, dense_ste_map=dense_ste_map,
+            qsa_ste_fmt=args.qsa_ste,
         )
         for l in range(n_layers)
     ])

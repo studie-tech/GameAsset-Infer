@@ -1184,6 +1184,7 @@ def qwen4_35b_a3b_gameasset_custom(model, recipe, sources):
 
     hc_fmt = os.environ.get("GAMEASSET_HC_FMT", "q8").strip()
     qsa_fmt = os.environ.get("GAMEASSET_QSA_FMT", "q8").strip()
+    qsa_idx_fmt = os.environ.get("GAMEASSET_QSA_INDEX_FMT", qsa_fmt).strip()
 
     for name, parameter in model.parameters.items():
         if not name.startswith("text/"):
@@ -1200,7 +1201,9 @@ def qwen4_35b_a3b_gameasset_custom(model, recipe, sources):
         if not name.startswith("text/layers/"):
             continue
         layer_idx = int(name.split("/")[2])
-        if name.endswith(_QWEN4_QSA_TARGETS):
+        if name.endswith(("/attention/index_query", "/attention/index_key")):
+            _apply_fmt(name, parameter.source, qsa_idx_fmt)
+        elif name.endswith(_QWEN4_QSA_TARGETS):
             _apply_fmt(name, parameter.source, qsa_fmt)
         elif name.endswith("/gdn/output"):
             _apply_fmt(name, parameter.source, assigns.get(f"{layer_idx}:gdn_out", "nvfp4_rht16"))

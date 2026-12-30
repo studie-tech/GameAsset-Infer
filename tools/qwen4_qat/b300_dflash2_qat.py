@@ -37,7 +37,7 @@ class LiveNVFP4Target(nn.Module):
     """Resident packed-NVFP4 Qwen4 target (~22 GiB) extracting exact causal DFlash2 tap features + top-K logprobs."""
 
     def __init__(self, target_dir: Path, target_layer_ids: list[int], device: torch.device,
-                 dense_ste_map: dict[str, str] | None = None):
+                 dense_ste_map: dict[str, str] | None = None, qsa_ste_fmt: str = "q8"):
         super().__init__()
         self.reader = ShardedSafetensorsReader(target_dir)
         self.tc = self.reader.text_config
@@ -56,7 +56,7 @@ class LiveNVFP4Target(nn.Module):
         self.layers = nn.ModuleList([
             PackedNvfp4ExpertLayerQAT(
                 l, self.tc, self.reader, device=device, lora_rank=0,
-                a4_experts=True, dense_ste_map=dense_ste_map,
+                a4_experts=True, dense_ste_map=dense_ste_map, qsa_ste_fmt=qsa_ste_fmt,
             ).eval()
             for l in range(self.n_layers)
         ])
@@ -111,11 +111,12 @@ def main() -> int:
     ap.add_argument("--warmup-steps", type=int, default=100)
     ap.add_argument("--anchor-l2", type=float, default=2e-4, help="Anchor L2 penalty toward stock DFlash2 (prevents OOD drift!)")
     ap.add_argument("--gamma", type=float, default=0.88)
-    ap.add_argument("--block-sizes", type=str, default="8,16", help="Comma-separated block widths W to train (e.g. 8,16 for 7- and 15-draft runtime!)")
+    ap.add_argument("--block-sizes", type=str, default="6,8,13,16", help="Comma-separated block widths W to train (e.g. 6,8,13,16 for c10/c4/c2/c1!)")
     ap.add_argument("--selector-loss-weight", type=float, default=0.5, help="Weight on exact trilinear candidate_selector conditional KL loss")
     ap.add_argument("--eval-every", type=int, default=200)
     ap.add_argument("--dense-ste-json", type=Path, default=None)
     ap.add_argument("--dense-ste-tier", type=str, default="plus_400MB")
+    ap.add_argument("--qsa-ste", type=str, default="q8", help="STE format for QSA attention projections in live target")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -135,8 +136,8 @@ def main() -> int:
         if "pareto" in sdata and args.dense_ste_tier in sdata["pareto"]:
             dense_ste_map = dict(sdata["pareto"][args.dense_ste_tier]["assignments"])
 
-    print(f"[b300-df2] Loading live NVFP4-QAT target from {args.target_dir}...", flush=True)
-    target = LiveNVFP4Target(args.target_dir, drafter.target_layer_ids, device, dense_ste_map=dense_ste_map)
+    print(f"[b300-df2] Loading live NVFP4-QAT target from {args.target_dir} (qsa_ste={args.qsa_ste})...", flush=True)
+    target = LiveNVFP4Target(args.target_dir, drafter.target_layer_ids, device, dense_ste_map=dense_ste_map, qsa_ste_fmt=args.qsa_ste)
     print(f"[b300-df2] Target + Drafter loaded: {torch.cuda.memory_allocated()/1e9:.2f} GiB VRAM", flush=True)
 
     corpus = torch.load(args.corpus, map_location="cpu")
@@ -208,6 +209,7 @@ def main() -> int:
         pw_ev = pos_weights_by_k[K_ev]
         match_by_k = torch.zeros(K_ev, device=device)
         sel_match_by_k = torch.zeros(K_ev, device=device)
+        t1_accept_by_k = torch.zeros(K_ev, device=device)
         cnt = 0
         for si in range(len(val_ids_cpu)):
             for anchor in range(64, T - W_ev - 1, 96):
@@ -226,7 +228,7 @@ def main() -> int:
                 kl_k = (tp * (tlp - logp_d.gather(-1, ti))).sum(-1)
                 kls.append(float((kl_k * pw_ev).sum().item()))
                 match_by_k += (logits.argmax(dim=-1) == ti[:, 0]).float()
-                # Exact runtime candidate_selector greedy walk over top-16 unary candidates!
+                # Exact runtime candidate_selector greedy walk + exact temp=1.0 TV-overlap acceptance!
                 u_val, u_idx = torch.topk(logits, k=16, dim=-1)  # [K_ev, 16]
                 prev_tok = anc_id[0, 0]
                 for k_i in range(K_ev):
@@ -236,6 +238,11 @@ def main() -> int:
                         prev_tok.view(1, 1),
                         u_idx[k_i : k_i + 1].unsqueeze(0),
                     )[0, 0]
+                    q_sel = F.softmax(e_i, dim=-1)  # [16] temp=1.0 selector proposal distribution
+                    # Exact temp=1.0 target mass on those 16 candidates (from cached top-64 target probs)
+                    matches = (u_idx[k_i][:, None] == ti[k_i][None, :])  # [16, top_k]
+                    p_on_u = (matches.float() * tp[k_i][None, :]).sum(dim=-1)  # [16]
+                    t1_accept_by_k[k_i] += torch.minimum(p_on_u, q_sel).sum()
                     pick = u_idx[k_i, e_i.argmax()]
                     if pick == ti[k_i, 0]:
                         sel_match_by_k[k_i] += 1.0
@@ -243,18 +250,23 @@ def main() -> int:
                 cnt += 1
         acc_k = (match_by_k / max(1, cnt)).cpu().tolist()
         sel_k = (sel_match_by_k / max(1, cnt)).cpu().tolist()
+        t1_k = (t1_accept_by_k / max(1, cnt)).cpu().tolist()
         exp_acc, prod = 1.0, 1.0
         for p_j in sel_k:
             prod *= p_j
             exp_acc += prod
+        exp_t1, prod1 = 1.0, 1.0
+        for p_j in t1_k:
+            prod1 *= p_j
+            exp_t1 += prod1
         m_kl = sum(kls) / max(1, len(kls))
         print(
-            f"[b300-df2][VAL {tag}] NVFP4-KL={m_kl:.4f} | E[L_sel@W{W_ev}]={exp_acc:.3f} | "
-            f"sel_top1={[round(x,3) for x in sel_k[:8]]} | unary_top1={[round(x,3) for x in acc_k[:8]]}",
+            f"[b300-df2][VAL {tag}] NVFP4-KL={m_kl:.4f} | E[L_t1@W{W_ev}]={exp_t1:.3f} | E[L_sel@W{W_ev}]={exp_acc:.3f} | "
+            f"t1_acc={[round(x,3) for x in t1_k[:8]]} | sel_top1={[round(x,3) for x in sel_k[:8]]}",
             flush=True,
         )
         drafter.train()
-        return m_kl, exp_acc, sel_k
+        return m_kl, 0.65 * exp_t1 + 0.35 * exp_acc, sel_k
 
     def save_drafter(summary: dict) -> None:
         args.out_dir.mkdir(parents=True, exist_ok=True)

@@ -128,11 +128,13 @@ class PackedNvfp4ExpertLayerQAT(nn.Module):
 
     def __init__(self, layer_idx: int, tc: dict, reader: ShardedSafetensorsReader,
                  device: torch.device, lora_rank: int = 16, a4_experts: bool = True,
-                 dense_rht16_ste: bool = False, dense_ste_map: dict[str, str] | None = None):
+                 dense_rht16_ste: bool = False, dense_ste_map: dict[str, str] | None = None,
+                 qsa_ste_fmt: str = "q8"):
         super().__init__()
         self.layer_idx = layer_idx
         self.dense_rht16_ste = dense_rht16_ste
         self.dense_ste_map = dense_ste_map or {}
+        self.qsa_ste_fmt = qsa_ste_fmt
         self.c = tc
         self.H = int(tc["hidden_size"])
         self.I = int(tc["moe_intermediate_size"])
@@ -316,10 +318,17 @@ class PackedNvfp4ExpertLayerQAT(nn.Module):
     def _qsa(self, x, positions):
         B, T, _ = x.shape
         nh, nkv, d = int(self.c["num_attention_heads"]), int(self.c["num_key_value_heads"]), int(self.c["head_dim"])
-        qg = F.linear(x, self.qsa_q).reshape(B, T, nh, 2 * d)
+        qw, kw, vw, ow = self.qsa_q, self.qsa_k, self.qsa_v, self.qsa_o
+        f_qsa = self.dense_ste_map.get(f"{self.layer_idx}:qsa", self.qsa_ste_fmt)
+        if f_qsa and f_qsa != "q8":
+            qkv_cat = _apply_dense_fmt_ste(torch.cat([qw, kw, vw], dim=0), f_qsa)
+            n_q, n_k = qw.shape[0], kw.shape[0]
+            qw, kw, vw = qkv_cat[:n_q], qkv_cat[n_q : n_q + n_k], qkv_cat[n_q + n_k :]
+            ow = _apply_dense_fmt_ste(ow, f_qsa)
+        qg = F.linear(x, qw).reshape(B, T, nh, 2 * d)
         q, gate = qg[..., :d], qg[..., d:].reshape(B, T, nh * d)
-        k = F.linear(x, self.qsa_k).reshape(B, T, nkv, d)
-        v = F.linear(x, self.qsa_v).reshape(B, T, nkv, d)
+        k = F.linear(x, kw).reshape(B, T, nkv, d)
+        v = F.linear(x, vw).reshape(B, T, nkv, d)
         q = apply_partial_rope(rmsnorm_1p(q, self.qsa_q_norm, self.eps), positions, self.theta, self.rotary)
         k = apply_partial_rope(rmsnorm_1p(k, self.qsa_k_norm, self.eps), positions, self.theta, self.rotary)
         rep = nh // nkv
@@ -328,7 +337,7 @@ class PackedNvfp4ExpertLayerQAT(nn.Module):
             v.repeat_interleave(rep, dim=2).transpose(1, 2), is_causal=True
         )
         o = (attn_out.transpose(1, 2).reshape(B, T, nh * d).float() * torch.sigmoid(gate.float())).to(torch.bfloat16)
-        return F.linear(o, self.qsa_o).to(torch.bfloat16)
+        return F.linear(o, ow).to(torch.bfloat16)
 
     def _moe(self, x):
         B, T, H = x.shape
