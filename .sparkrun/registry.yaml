@@ -1,0 +1,4 @@
+registries:
+  - name: gameasset
+    description: GameAsset-Infer recipes for NVIDIA DGX Spark (GB10) using ghcr.io/studie-tech/gameasset-infer:latest and public Hugging Face .infernix checkpoints. Maintained by Studie-Tech ApS (gameasset.dev).
+    recipes: sparkrun-recipes

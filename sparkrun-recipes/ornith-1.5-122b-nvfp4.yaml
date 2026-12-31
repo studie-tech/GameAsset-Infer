@@ -1,0 +1,43 @@
+recipe_version: "2"
+model: wallawalla47/Ornith-1.5-122B-NVFP4-Infernix
+runtime: infernix
+container: ghcr.io/studie-tech/gameasset-infer:latest
+min_nodes: 1
+max_nodes: 1
+
+metadata:
+  description: >-
+    Ornith-1.5-122B NVFP4 on a single NVIDIA DGX Spark (GB10 sm_121a) using
+    elastic KV, exclusive VRAM expert cache, FP16 GDN state, and native MTP
+    speculative decoding.
+  maintainer: Studie-Tech ApS <gameasset.dev>
+  category: agent
+  model_params: 122B
+  model_dtype: nvfp4
+  quantization: nvfp4
+  kv_dtype: fp8
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  model_file: Ornith-1.5-122B-NVFP4-Infernix-00001-of-00003.infernix
+  expert_ram_layout: exclusive
+  vram_headroom_mib: 6144
+  max_model_len: 110000
+  kv_capacity: auto
+  kv_cache_dtype: fp8
+  max_num_seqs: 8
+  pending_timeout_ms: 600000
+  prefill_chunk: 16384
+  host_context_mib: 4096
+  decode_share: 0.0
+  fast_path:
+    - fp16-gdn-state
+  spec: mtp
+  draft_tokens: auto
+  reasoning_effort: medium
+
+env:
+  INFERNIX_ADAPTIVE_GAMMA: "1"
+  INFERNIX_DRAFT_EXPERT_PRUNE: "0.15"
+  INFERNIX_DRAFT_TEMP_CAP: "0.35"

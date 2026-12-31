@@ -1,0 +1,48 @@
+recipe_version: "2"
+model: wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix
+runtime: infernix
+container: ghcr.io/studie-tech/gameasset-infer:latest
+min_nodes: 1
+max_nodes: 1
+
+metadata:
+  description: >-
+    wallawalla47 Qwen4-35B-A3B NVFP4 on a single NVIDIA DGX Spark (GB10 sm_121a)
+    with DFlash2 speculative decoding, A8 expert/dense activations, FP16 GDN
+    state, and FP8 paged KV cache.
+  maintainer: Studie-Tech ApS <gameasset.dev>
+  category: agent
+  model_params: 35B
+  model_dtype: nvfp4
+  quantization: nvfp4
+  kv_dtype: fp8
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  max_model_len: 110000
+  kv_capacity: 1050000
+  kv_cache_dtype: fp8
+  max_num_seqs: 8
+  pending_timeout_ms: 600000
+  prefill_chunk: 16384
+  host_context_mib: 4096
+  decode_share: 0.0
+  a8_activations: true
+  lm_head_draft: true
+  fast_path:
+    - fp16-gdn-state
+  spec: dflash2
+  draft_model: eugene-kamenev/Qwen4-35B-A3B-Dflash2-Infernix
+  draft_tokens: auto
+  ngram_draft_tokens: 63
+  ngram_min_match: 8
+  reasoning_effort: medium
+
+env:
+  INFERNIX_ADAPTIVE_GAMMA: "1"
+  INFERNIX_DRAFT_EXPERT_PRUNE: "0.15"
+  INFERNIX_DRAFT_TEMP_CAP: "0.35"
+  INFERNIX_PREFILL_MOE_A4_TERMS: "1"
+  INFERNIX_PREFILL_NVFP4_A4_TERMS: "1"
+  INFERNIX_PREFILL_MOE_MASS_CAP: "0.10"

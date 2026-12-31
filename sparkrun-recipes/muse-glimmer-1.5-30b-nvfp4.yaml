@@ -1,0 +1,35 @@
+recipe_version: "2"
+model: wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix
+runtime: infernix
+container: ghcr.io/studie-tech/gameasset-infer:latest
+min_nodes: 1
+max_nodes: 1
+
+metadata:
+  description: >-
+    Muse Glimmer 1.5 30B NVFP4 on a single NVIDIA DGX Spark (GB10 sm_121a)
+    with bundled DFlash2 speculative decoding and FP8 paged KV cache.
+  maintainer: Studie-Tech ApS <gameasset.dev>
+  category: general
+  model_params: 30B
+  model_dtype: nvfp4
+  quantization: nvfp4
+  kv_dtype: fp8
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  max_model_len: 110000
+  kv_capacity: 1050000
+  kv_cache_dtype: fp8
+  max_num_seqs: 8
+  pending_timeout_ms: 600000
+  prefill_chunk: 2048
+  host_context_mib: 4096
+  decode_share: 0.0
+  spec: dflash2
+  draft_tokens: auto
+  reasoning_effort: medium
+
+env:
+  INFERNIX_DRAFT_TEMP_CAP: "0.35"

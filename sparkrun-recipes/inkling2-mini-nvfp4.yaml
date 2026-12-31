@@ -1,0 +1,42 @@
+recipe_version: "2"
+model: wallawalla47/Inkling-2-Mini-Infernix
+runtime: infernix
+container: ghcr.io/studie-tech/gameasset-infer:latest
+min_nodes: 1
+max_nodes: 1
+
+metadata:
+  description: >-
+    Inkling-2-Mini NVFP4 on a single NVIDIA DGX Spark (GB10 sm_121a) with
+    co-located DFlash2 NVFP4 MLP drafter, 2.62M-token FP8 KV pool, and
+    24 GiB host prefix cache.
+  maintainer: Studie-Tech ApS <gameasset.dev>
+  category: agent
+  model_dtype: nvfp4
+  quantization: nvfp4
+  kv_dtype: fp8
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  model_file: Inkling-2-Mini-Infernix.infernix
+  max_model_len: 131072
+  kv_capacity: 2621440
+  kv_cache_dtype: fp8
+  max_num_seqs: 10
+  pending_timeout_ms: 600000
+  prefill_chunk: 8064
+  host_context_mib: 24576
+  decode_share: 0.0
+  w4_weights: true
+  reasoning_loop: "off"
+  preserve_thinking: true
+  spec: dflash2
+  draft_model: wallawalla47/Inkling-2-Mini-Infernix
+  draft_model_file: drafter/Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix
+  draft_tokens: auto
+  ngram_draft_tokens: 7
+  ngram_min_match: 4
+
+env:
+  INFERNIX_DRAFT_EXPERT_PRUNE: "0.18"

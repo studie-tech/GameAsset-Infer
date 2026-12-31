@@ -1,0 +1,71 @@
+recipe_version: "2"
+model: eugene-kamenev/Qwen4-35B-A3B-NVFP4-FastQ-RHT16-Infernix
+runtime: infernix
+container: ghcr.io/studie-tech/gameasset-infer:latest
+min_nodes: 3
+max_nodes: 3
+
+metadata:
+  description: >-
+    3-node data-parallel Qwen4-35B-A3B NVFP4 FastQ-RHT16 on NVIDIA DGX Spark
+    (GB10 sm_121a) using GameAsset-Infer. Launches one independent infernix-serve
+    replica per host (front with sparkrun proxy or an HTTP router).
+  maintainer: Studie-Tech ApS <gameasset.dev>
+  category: agent
+  model_params: 35B
+  model_dtype: nvfp4
+  quantization: nvfp4
+  kv_dtype: fp8
+
+defaults:
+  port: 8000
+  host: 0.0.0.0
+  data_parallel: 3
+  max_model_len: 262144
+  kv_capacity: 786432
+  kv_cache_dtype: fp8
+  max_num_seqs: 6
+  prefill_chunk: 4096
+  host_context_mib: 12288
+  default_max_tokens: 65536
+  decode_share: 0.0
+  expert_a4_activations: true
+  a8_activations: true
+  fast_path:
+    - screened-lm-head
+    - hc-i8-residual
+    - qsa-blk8-pool
+    - fp16-gdn-state
+    - block-verification
+  spec: dflash2
+  draft_model: agostino-code/Qwen4-35B-A3B-DFlash2-IncoAI-Infernix
+  draft_tokens: auto
+  ngram_residency: ram
+  ngram_draft_tokens: 63
+  ngram_min_match: 8
+  reasoning_effort: high
+  temperature: 1.0
+  top_p: 0.95
+  top_k: 20
+  min_p: 0.01
+
+env:
+  INFERNIX_EXPERTS_ON_GPU: "1"
+  INFERNIX_TIERED_LM_HEAD: "1"
+  INFERNIX_DRAFT_LM_HEAD_HOT_ONLY: "1"
+  INFERNIX_DRAFT_LM_HEAD_HOT_MIN_T: "1"
+  INFERNIX_TIERED_HOT_ROWS: "32768"
+  INFERNIX_TMP_SCREENED_VERIFY: "0"
+  INFERNIX_ADAPTIVE_GAMMA: "1"
+  INFERNIX_DFLASH_TRIM_W: "1"
+  INFERNIX_DEFERRED_GDN_FOLD: "1"
+  INFERNIX_OMMA_MAX16: "0"
+  INFERNIX_Q8_A8_MIN_TOKENS: "48"
+  INFERNIX_DRAFT_EXPERT_PRUNE: "0.20"
+  INFERNIX_PREFILL_MOE_MASS_CAP: "0.10"
+  INFERNIX_DFLASH_PAIR_MAX_DRAFTS: "7"
+  INFERNIX_MULTIROW_MAX_DRAFTS: "5"
+  INFERNIX_MULTIROW_WIDTH_COST: "0.08"
+  INFERNIX_HETERO_MIN_REACH: "0.20"
+  INFERNIX_DFLASH_DRAFT_COST: "0.15"
+  INFERNIX_DFLASH_NVFP4: "1"
